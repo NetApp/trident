@@ -791,8 +791,13 @@ func (d *NASStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volum
 		return err
 	}
 
-	if d.Config.NASType == sa.SMB {
-		if err = d.DestroySMBShare(ctx, name); err != nil {
+	// Non-secure volumes on a configured backend share have no per-volume CIFS share.
+	// Otherwise delete the share Import and CreateFollowup created. A renamed managed
+	// import keeps the original name. A clone, secure SMB, or an empty ImportOriginalName
+	// uses the internal name.
+	if d.Config.NASType == sa.SMB && (volConfig.SecureSMBEnabled || d.Config.SMBShare == "") {
+		shareName, _ := smbShareNameAndPath(volConfig, volConfig.ImportOriginalName, "")
+		if err = d.DestroySMBShare(ctx, shareName); err != nil {
 			return err
 		}
 	}
@@ -930,14 +935,9 @@ func (d *NASStorageDriver) Import(
 			}
 		}
 
-		shareName := originalName
-		sharePath := "/" + originalName
-
 		if flexvol.JunctionPath != "" {
-			// If secure SMB is enabled, create a new share with the internal name
-			if volConfig.SecureSMBEnabled {
-				shareName = volConfig.InternalName
-			}
+			// Use the junction path from backend, a managed import will have an unchanged junction path
+			shareName, sharePath := smbShareNameAndPath(volConfig, originalName, flexvol.JunctionPath)
 			if err := d.EnsureSMBShare(ctx, shareName, sharePath,
 				volConfig.SMBShareACL, volConfig.SecureSMBEnabled); err != nil {
 				return err
@@ -1675,7 +1675,6 @@ func (d *NASStorageDriver) CreatePrepare(ctx context.Context, volConfig *storage
 }
 
 func (d *NASStorageDriver) CreateFollowup(ctx context.Context, volConfig *storage.VolumeConfig) error {
-	var accessPath string
 	var flexvol *api.Volume
 	var err error
 
@@ -1697,73 +1696,89 @@ func (d *NASStorageDriver) CreateFollowup(ctx context.Context, volConfig *storag
 		volConfig.FileSystem = sa.NFS
 	}
 
-	// Set correct junction path
-	// If it's a RO clone, get source volume
+	// A read-only clone has no FlexVol. Publish the source snapshot path and leave share
+	// creation to CreateClone.
 	if volConfig.ReadOnlyClone {
 		flexvol, err = d.API.VolumeInfo(ctx, volConfig.CloneSourceVolumeInternal)
 		if err != nil {
 			return err
 		}
-	} else {
-		flexvol, err = d.API.VolumeInfo(ctx, volConfig.InternalName)
-		if err != nil {
-			return err
-		}
-	}
-
-	if flexvol.JunctionPath == "" {
-		if flexvol.AccessType == "rw" || flexvol.AccessType == "dp" {
-			// Flexvol will not be mounted in the following scenarios, we need to mount it,
-			// 1. During Import of volume without Junction path.
-			// 2. During Create/CreateClone there is a failure and mount is not performed.
-
-			if d.Config.NASType == sa.SMB {
-				volConfig.AccessInfo.SMBPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
-					volConfig.InternalName, volConfig, sa.SMB)
-				// Overwriting mount path, mounting at root instead of admin share
-				volConfig.AccessInfo.SMBPath = "/" + volConfig.InternalName
-				accessPath = volConfig.AccessInfo.SMBPath
-			} else {
-				volConfig.AccessInfo.NfsPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
-					volConfig.InternalName, volConfig, sa.NFS)
-				accessPath = volConfig.AccessInfo.NfsPath
-			}
-
-			err = d.MountVolume(ctx, volConfig.InternalName, accessPath, flexvol)
-			if err != nil {
-				return err
-			}
-
-			// If smbShare is omitted in the backend configuration then,
-			// Trident tries to create smbShare with the same name as volume InternalName.
-			// This check ensures that volume is mounted before the share is created.
-			if d.Config.NASType == sa.SMB {
-				if err := d.EnsureSMBShare(ctx, volConfig.InternalName, "/"+volConfig.InternalName,
-					volConfig.SMBShareACL, volConfig.SecureSMBEnabled); err != nil {
-					return err
-				}
-			}
-		}
-	} else {
 		if d.Config.NASType == sa.SMB {
 			volConfig.AccessInfo.SMBPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
 				flexvol.JunctionPath, volConfig, sa.SMB)
+			return nil
+		}
+		// An imported NFS clone mounts through the source junction. There is nothing to publish
+		// until that junction exists, and the clone name is not a volume to mount.
+		if flexvol.JunctionPath == "" && volConfig.ImportOriginalName != "" {
+			return fmt.Errorf("volume %s has no junction path for read-only clone", volConfig.CloneSourceVolumeInternal)
+		}
+		volConfig.AccessInfo.NfsPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
+			flexvol.JunctionPath, volConfig, sa.NFS)
+		return nil
+	}
 
-			// The volume already exists and is mounted, which happens on a CSI retry after the initial
-			// Create returned VolumeExistsError before reaching SMB share creation. Ensure the share
-			// exists here so the volume is not left without an SMB share. EnsureSMBShare is idempotent.
-			// Read-only clones are skipped; their share handling is done in CreateClone.
-			if !volConfig.ReadOnlyClone {
-				if err := d.EnsureSMBShare(ctx, volConfig.InternalName, "/"+volConfig.InternalName,
-					volConfig.SMBShareACL, volConfig.SecureSMBEnabled); err != nil {
-					return err
+	flexvol, err = d.API.VolumeInfo(ctx, volConfig.InternalName)
+	if err != nil {
+		return err
+	}
+
+	if flexvol.JunctionPath == "" && (flexvol.AccessType == "rw" || flexvol.AccessType == "dp") {
+		// Flexvol will not be mounted in the following scenarios, we need to mount it,
+		// 1. During Import of volume without Junction path.
+		// 2. During Create/CreateClone there is a failure and mount is not performed.
+		if d.Config.NASType == sa.SMB {
+			// Ask ONTAP to mount at /InternalName. The share uses the junction reported after
+			// that mount, which can differ from the path we requested.
+			// MountVolume swallows the expected error for a DP volume that is not snapmirrored
+			// yet. That volume stays unmounted until the mirror initializes, so an empty junction
+			// is success. A read-write volume is retried instead.
+			uninitializedDP := flexvol.DPVolume || flexvol.AccessType == "dp"
+			err = d.MountVolume(ctx, volConfig.InternalName, "/"+volConfig.InternalName, flexvol)
+			if err != nil {
+				return err
+			}
+			flexvol, err = d.API.VolumeInfo(ctx, volConfig.InternalName)
+			if err != nil {
+				return err
+			}
+			if flexvol.JunctionPath == "" {
+				if uninitializedDP {
+					return nil
 				}
+				return fmt.Errorf("volume %s is not mounted", volConfig.InternalName)
 			}
 		} else {
 			volConfig.AccessInfo.NfsPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
-				flexvol.JunctionPath, volConfig, sa.NFS)
+				volConfig.InternalName, volConfig, sa.NFS)
+			return d.MountVolume(ctx, volConfig.InternalName, volConfig.AccessInfo.NfsPath, flexvol)
 		}
 	}
+
+	if d.Config.NASType != sa.SMB {
+		if flexvol.JunctionPath != "" {
+			volConfig.AccessInfo.NfsPath = ConstructOntapNASVolumeAccessPath(ctx, d.Config.SMBShare,
+				flexvol.JunctionPath, volConfig, sa.NFS)
+		}
+		return nil
+	}
+
+	if flexvol.JunctionPath == "" {
+		return nil
+	}
+
+	// The volume is mounted. This also runs on a CSI retry after Create returned VolumeExistsError
+	// before share creation, and on every publish. EnsureSMBShare is idempotent. SMBPath is the
+	// share name Attach appends to \\server. Publishing the junction would overwrite that path
+	// whenever the junction is not /{shareName}.
+	shareName, sharePath := smbShareNameAndPath(volConfig, volConfig.ImportOriginalName, flexvol.JunctionPath)
+	if err = d.EnsureSMBShare(ctx, shareName, sharePath,
+		volConfig.SMBShareACL, volConfig.SecureSMBEnabled); err != nil {
+		return err
+	}
+	volConfig.AccessInfo.SMBPath = smbPublishedPath(
+		d.Config.SMBShare, shareName, flexvol.JunctionPath, volConfig.SecureSMBEnabled,
+	)
 	return nil
 }
 
@@ -2145,6 +2160,27 @@ func (d *NASStorageDriver) MountVolume(
 		}
 	}
 	return nil
+}
+
+// smbPublishedPath is the suffix Attach appends to \\server. A dedicated share is addressed
+// by its name. A configured backend share is rooted at / and the volume is the junction under it.
+func smbPublishedPath(backendShare, shareName, junctionPath string, secureSMB bool) string {
+	if !secureSMB && backendShare != "" {
+		path := tridentconfig.WindowsPathSeparator + backendShare + junctionPath
+		return strings.ReplaceAll(path, tridentconfig.UnixPathSeparator, tridentconfig.WindowsPathSeparator)
+	}
+	return tridentconfig.WindowsPathSeparator + shareName
+}
+
+// smbShareNameAndPath returns the CIFS share name and path for a volume that is already mounted.
+// Non-secure imports keep the original share name. Secure SMB uses the Trident internal name.
+// A clone keeps its own share, so a copied ImportOriginalName is ignored.
+func smbShareNameAndPath(volConfig *storage.VolumeConfig, originalName, junctionPath string) (string, string) {
+	shareName := originalName
+	if volConfig.SecureSMBEnabled || shareName == "" || volConfig.CloneSourceVolume != "" {
+		shareName = volConfig.InternalName
+	}
+	return shareName, junctionPath
 }
 
 // EnsureSMBShare ensures that required SMB share is made available.

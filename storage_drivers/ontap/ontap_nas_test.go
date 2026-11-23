@@ -2428,6 +2428,53 @@ func TestOntapNasStorageDriverSMBDestroy_Fail(t *testing.T) {
 	assert.Error(t, result)
 }
 
+func TestOntapNasStorageDriverSMBDestroy_ConfiguredShare(t *testing.T) {
+	svmName := "SVM1"
+	volName := "testVol"
+	volNameInternal := volName + "Internal"
+
+	tests := []struct {
+		name               string
+		secureSMBEnabled   bool
+		smbShare           string
+		importOriginalName string
+		cloneSourceVolume  string
+		shareName          string
+	}{
+		{"shared share skips per-volume lookup", false, "fsxshare", "", "", ""},
+		{"secure SMB still deletes its share", true, "fsxshare", "", "", volNameInternal},
+		{"non-secure import deletes original share", false, "", "originalvol", "", "originalvol"},
+		{"non-secure clone deletes its own share", false, "", "originalvol", "sourcevol", volNameInternal},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockAPI, driver := newMockOntapNASDriverWithSVM(t, svmName)
+			volConfig := &storage.VolumeConfig{
+				Size:               "1g",
+				Name:               volName,
+				InternalName:       volNameInternal,
+				Encryption:         "false",
+				FileSystem:         "xfs",
+				SecureSMBEnabled:   test.secureSMBEnabled,
+				ImportOriginalName: test.importOriginalName,
+				CloneSourceVolume:  test.cloneSourceVolume,
+			}
+			driver.Config.NASType = sa.SMB
+			driver.Config.SMBShare = test.smbShare
+
+			mockAPI.EXPECT().VolumeExists(ctx, volNameInternal).Return(true, nil)
+			mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, volNameInternal, svmName).Return(nil)
+			mockAPI.EXPECT().SnapmirrorRelease(ctx, volNameInternal, svmName).Return(nil)
+			mockAPI.EXPECT().VolumeDestroy(ctx, volNameInternal, true, false).Return(nil)
+			if test.shareName != "" {
+				mockAPI.EXPECT().SMBShareExists(ctx, test.shareName).Return(false, nil)
+			}
+
+			assert.NoError(t, driver.Destroy(ctx, volConfig))
+		})
+	}
+}
+
 func TestOntapNasStorageDriverVolumeRename(t *testing.T) {
 	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
 	mockAPI.EXPECT().VolumeRename(ctx, "volInternal", "newVolInternal").Return(nil)
@@ -3379,6 +3426,9 @@ func TestOntapNasStorageDriverCreateFollowup_SMBCreateScenarios(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&flexVol, nil)
 			mockAPI.EXPECT().VolumeMount(ctx, "vol1", "/vol1").Return(nil)
+			mounted := flexVol
+			mounted.JunctionPath = "/vol1"
+			mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&mounted, nil)
 			mockAPI.EXPECT().SMBShareExists(ctx, "vol1").Return(false, nil)
 
 			if tt.expectError {
@@ -3474,6 +3524,57 @@ func TestOntapNasStorageDriverCreateFollowup_MountScenarios(t *testing.T) {
 	}
 }
 
+func TestOntapNasStorageDriverCreateFollowup_UninitializedDPVolumeSkipsSMBShare(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:                "1g",
+		Encryption:          "false",
+		FileSystem:          "cifs",
+		InternalName:        "vol1",
+		IsMirrorDestination: true,
+	}
+	flexVol := api.Volume{
+		Name:         "vol1",
+		JunctionPath: "",
+		AccessType:   "dp",
+		DPVolume:     true,
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&flexVol, nil)
+	mockAPI.EXPECT().VolumeMount(ctx, "vol1", "/vol1").Return(api.ApiError("dp volume not initialized"))
+	mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&flexVol, nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Empty(t, volConfig.AccessInfo.SMBPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_UnmountedSMBVolumeWithoutJunctionReturnsError(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:         "1g",
+		Encryption:   "false",
+		FileSystem:   "cifs",
+		InternalName: "vol1",
+	}
+	flexVol := api.Volume{
+		Name:         "vol1",
+		JunctionPath: "",
+		AccessType:   "rw",
+	}
+	mounted := flexVol
+
+	mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&flexVol, nil)
+	mockAPI.EXPECT().VolumeMount(ctx, "vol1", "/vol1").Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, "vol1").Return(&mounted, nil)
+
+	assert.Error(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Empty(t, volConfig.AccessInfo.SMBPath)
+}
+
 func TestOntapNasStorageDriverCreateFollowup_WithJunctionPath_NASType_None(t *testing.T) {
 	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
 	volConfig := &storage.VolumeConfig{
@@ -3554,7 +3655,7 @@ func TestOntapNasStorageDriverCreateFollowup_WithJunctionPath_NASType_SMB(t *tes
 	flexVol := api.Volume{
 		Name:         "flexvol",
 		Comment:      "flexvol",
-		JunctionPath: "\\vol1",
+		JunctionPath: "/vol1",
 		AccessType:   "rw",
 	}
 
@@ -3563,6 +3664,219 @@ func TestOntapNasStorageDriverCreateFollowup_WithJunctionPath_NASType_SMB(t *tes
 	// must be ensured idempotently so a CSI retry does not leave the volume without a share.
 	mockAPI.EXPECT().SMBShareExists(ctx, "vol1").Return(false, nil)
 	mockAPI.EXPECT().SMBShareCreate(ctx, "vol1", "/vol1").Return(nil)
+
+	result := driver.CreateFollowup(ctx, volConfig)
+
+	assert.NoError(t, result)
+	assert.Equal(t, `\vol1`, volConfig.AccessInfo.SMBPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_ImportedVolumeKeepsOriginalJunction(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:               "1g",
+		Encryption:         "false",
+		FileSystem:         "cifs",
+		InternalName:       "ci_trident_renamed",
+		ImportOriginalName: "originalvol",
+	}
+	flexVol := api.Volume{
+		Name:         "ci_trident_renamed",
+		JunctionPath: "/originalvol",
+		AccessType:   "rw",
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.InternalName).Return(&flexVol, nil)
+	mockAPI.EXPECT().SMBShareExists(ctx, volConfig.ImportOriginalName).Return(false, nil)
+	mockAPI.EXPECT().SMBShareCreate(ctx, volConfig.ImportOriginalName, flexVol.JunctionPath).Return(nil)
+
+	result := driver.CreateFollowup(ctx, volConfig)
+
+	assert.NoError(t, result)
+	assert.Equal(t, `\`+volConfig.ImportOriginalName, volConfig.AccessInfo.SMBPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_UnmountedImportUsesOriginalShareName(t *testing.T) {
+	svmName := "SVM1"
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, svmName)
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:               "1g",
+		Encryption:         "false",
+		FileSystem:         "cifs",
+		InternalName:       "ci_trident_renamed",
+		ImportOriginalName: "originalvol",
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.InternalName,
+		JunctionPath: "",
+		AccessType:   "rw",
+	}
+	mountPath := "/" + volConfig.InternalName
+	reportedJunction := "/data/" + volConfig.ImportOriginalName
+	mounted := flexVol
+	mounted.JunctionPath = reportedJunction
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.InternalName).Return(&flexVol, nil)
+	mockAPI.EXPECT().VolumeMount(ctx, volConfig.InternalName, mountPath).Return(nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.InternalName).Return(&mounted, nil)
+	mockAPI.EXPECT().SMBShareExists(ctx, volConfig.ImportOriginalName).Return(false, nil)
+	mockAPI.EXPECT().SMBShareCreate(ctx, volConfig.ImportOriginalName, reportedJunction).Return(nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Equal(t, `\`+volConfig.ImportOriginalName, volConfig.AccessInfo.SMBPath)
+
+	// Publish calls CreateFollowup again after the volume is mounted. The junction is not
+	// the share name, and the published UNC must stay the share name.
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.InternalName).Return(&mounted, nil)
+	mockAPI.EXPECT().SMBShareExists(ctx, volConfig.ImportOriginalName).Return(true, nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Equal(t, `\`+volConfig.ImportOriginalName, volConfig.AccessInfo.SMBPath)
+
+	mockAPI.EXPECT().VolumeExists(ctx, volConfig.InternalName).Return(true, nil)
+	mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, volConfig.InternalName, svmName).Return(nil)
+	mockAPI.EXPECT().SnapmirrorRelease(ctx, volConfig.InternalName, svmName).Return(nil)
+	mockAPI.EXPECT().VolumeDestroy(ctx, volConfig.InternalName, true, false).Return(nil)
+	mockAPI.EXPECT().SMBShareExists(ctx, volConfig.ImportOriginalName).Return(true, nil)
+	mockAPI.EXPECT().SMBShareDestroy(ctx, volConfig.ImportOriginalName).Return(nil)
+
+	assert.NoError(t, driver.Destroy(ctx, volConfig))
+}
+
+func TestOntapNasStorageDriverCreateFollowup_UnmountedReadOnlyCloneKeepsSnapshotPath(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:                      "1g",
+		Encryption:                "false",
+		FileSystem:                "cifs",
+		InternalName:              "ci_trident_roclone",
+		ImportOriginalName:        "originalvol",
+		CloneSourceVolume:         "sourcevol",
+		CloneSourceVolumeInternal: "ci_trident_renamed",
+		CloneSourceSnapshot:       "snap1",
+		ReadOnlyClone:             true,
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.CloneSourceVolumeInternal,
+		JunctionPath: "",
+		AccessType:   "rw",
+	}
+
+	// The source has no junction. CreateFollowup must not mount the clone or create a share.
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.CloneSourceVolumeInternal).Return(&flexVol, nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Equal(t,
+		`\`+volConfig.CloneSourceVolumeInternal+`\~snapshot\`+volConfig.CloneSourceSnapshot,
+		volConfig.AccessInfo.SMBPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_UnmountedNFSReadOnlyCloneKeepsSnapshotPath(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+
+	volConfig := &storage.VolumeConfig{
+		Size:                      "1g",
+		Encryption:                "false",
+		FileSystem:                "nfs",
+		InternalName:              "ci_trident_roclone",
+		CloneSourceVolume:         "sourcevol",
+		CloneSourceVolumeInternal: "ci_trident_source",
+		CloneSourceSnapshot:       "snap1",
+		ReadOnlyClone:             true,
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.CloneSourceVolumeInternal,
+		JunctionPath: "",
+		AccessType:   "rw",
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.CloneSourceVolumeInternal).Return(&flexVol, nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Equal(t,
+		"/"+volConfig.CloneSourceVolumeInternal+"/.snapshot/"+volConfig.CloneSourceSnapshot,
+		volConfig.AccessInfo.NfsPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_UnmountedNFSImportReadOnlyCloneRequiresJunction(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+
+	volConfig := &storage.VolumeConfig{
+		Size:                      "1g",
+		Encryption:                "false",
+		FileSystem:                "nfs",
+		InternalName:              "ci_trident_roclone",
+		ImportOriginalName:        "originalvol",
+		CloneSourceVolume:         "sourcevol",
+		CloneSourceVolumeInternal: "ci_trident_renamed",
+		CloneSourceSnapshot:       "snap1",
+		ReadOnlyClone:             true,
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.CloneSourceVolumeInternal,
+		JunctionPath: "",
+		AccessType:   "rw",
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.CloneSourceVolumeInternal).Return(&flexVol, nil)
+
+	assert.Error(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Empty(t, volConfig.AccessInfo.NfsPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_MountedNFSImportReadOnlyCloneUsesJunction(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+
+	volConfig := &storage.VolumeConfig{
+		Size:                      "1g",
+		Encryption:                "false",
+		FileSystem:                "nfs",
+		InternalName:              "ci_trident_roclone",
+		ImportOriginalName:        "originalvol",
+		CloneSourceVolume:         "sourcevol",
+		CloneSourceVolumeInternal: "ci_trident_renamed",
+		CloneSourceSnapshot:       "snap1",
+		ReadOnlyClone:             true,
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.CloneSourceVolumeInternal,
+		JunctionPath: "/originalvol",
+		AccessType:   "rw",
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.CloneSourceVolumeInternal).Return(&flexVol, nil)
+
+	assert.NoError(t, driver.CreateFollowup(ctx, volConfig))
+	assert.Equal(t, "/"+flexVol.JunctionPath+"/.snapshot/"+volConfig.CloneSourceSnapshot, volConfig.AccessInfo.NfsPath)
+}
+
+func TestOntapNasStorageDriverCreateFollowup_CloneIgnoresImportOriginalName(t *testing.T) {
+	mockAPI, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.NASType = sa.SMB
+
+	volConfig := &storage.VolumeConfig{
+		Size:               "1g",
+		Encryption:         "false",
+		FileSystem:         "cifs",
+		InternalName:       "ci_trident_clone",
+		ImportOriginalName: "originalvol",
+		CloneSourceVolume:  "sourcevol",
+	}
+	flexVol := api.Volume{
+		Name:         volConfig.InternalName,
+		JunctionPath: "/" + volConfig.InternalName,
+		AccessType:   "rw",
+	}
+
+	mockAPI.EXPECT().VolumeInfo(ctx, volConfig.InternalName).Return(&flexVol, nil)
+	mockAPI.EXPECT().SMBShareExists(ctx, volConfig.InternalName).Return(false, nil)
+	mockAPI.EXPECT().SMBShareCreate(ctx, volConfig.InternalName, flexVol.JunctionPath).Return(nil)
 
 	result := driver.CreateFollowup(ctx, volConfig)
 
@@ -5628,7 +5942,7 @@ func TestOntapNasStorageDriverVolumeImport_SMBShareCreateFail(t *testing.T) {
 	mockAPI.EXPECT().VolumeRename(ctx, "vol1", "vol2").Return(nil)
 	mockAPI.EXPECT().VolumeModifyUnixPermissions(ctx, "vol2", "vol1", "vol1-uuid", DefaultUnixPermissions).Return(nil)
 	mockAPI.EXPECT().SMBShareExists(ctx, "vol1").Return(false, nil)
-	mockAPI.EXPECT().SMBShareCreate(ctx, "vol1", "/vol1").Return(errors.New("error creating SMB share"))
+	mockAPI.EXPECT().SMBShareCreate(ctx, "vol1", flexVol.JunctionPath).Return(errors.New("error creating SMB share"))
 
 	result := driver.Import(ctx, volConfig, "vol1")
 	assert.Error(t, result)
@@ -6043,9 +6357,10 @@ func TestOntapNasStorageDriverVolumeImport_NoRename(t *testing.T) {
 			mockAPI.EXPECT().VolumeModifyUnixPermissions(ctx, "vol1", "vol1", "vol1-uuid", DefaultUnixPermissions).Return(nil)
 
 			if tt.nasType == sa.SMB {
-				// SMB requires additional mock expectations
+				// SMB requires additional mock expectations. The share path is the reported junction,
+				// which is not assumed to be /{volume name}.
 				mockAPI.EXPECT().SMBShareExists(ctx, "vol1").Return(false, nil)
-				mockAPI.EXPECT().SMBShareCreate(ctx, "vol1", "/vol1").Return(nil)
+				mockAPI.EXPECT().SMBShareCreate(ctx, "vol1", flexVol.JunctionPath).Return(nil)
 			}
 
 			result := driver.Import(ctx, volConfig, "vol1")

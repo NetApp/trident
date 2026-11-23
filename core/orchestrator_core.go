@@ -2811,6 +2811,11 @@ func (o *TridentOrchestrator) cloneVolumeInitial(
 	cloneConfig.Namespace = volumeConfig.Namespace
 	cloneConfig.RequestName = volumeConfig.RequestName
 
+	// If the clone is not a readOnlyClone, clear the ImportOriginalName field.
+	if !cloneConfig.ReadOnlyClone {
+		cloneConfig.ImportOriginalName = ""
+	}
+
 	// If skipRecoveryQueue is set for the clone, use it. If not, default to the source volume's setting.
 	if volumeConfig.SkipRecoveryQueue != "" {
 		cloneConfig.SkipRecoveryQueue = volumeConfig.SkipRecoveryQueue
