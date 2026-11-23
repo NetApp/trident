@@ -4557,6 +4557,20 @@ func TestResizeFlexvol_WithErrorInApiOperation(t *testing.T) {
 	assert.Error(t, result2, "Expected error when api failed to set size for flexvol, got nil")
 }
 
+func TestReconcileNodeAccessNilNodeDoesNotPanic(t *testing.T) {
+	_, driver := newMockOntapNasQtreeDriver(t)
+	driver.Config.AutoExportPolicy = false
+	nodes := []*models.Node{
+		nil,
+		{Name: "node-a", IPs: []string{"1.1.1.1"}},
+	}
+
+	assert.NotPanics(t, func() {
+		err := driver.ReconcileNodeAccess(ctx, nodes, BackendUUID, "")
+		assert.NoError(t, err)
+	})
+}
+
 func TestReconcileNodeAccess(t *testing.T) {
 	backendPolicy := getExportPolicyName(BackendUUID)
 

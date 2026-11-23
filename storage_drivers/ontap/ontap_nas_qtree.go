@@ -2969,11 +2969,18 @@ func (d *NASQtreeStorageDriver) resizeFlexvol(ctx context.Context, flexvol strin
 func (d *NASQtreeStorageDriver) ReconcileNodeAccess(
 	ctx context.Context, nodes []*models.Node, backendUUID, _ string,
 ) error {
-	nodeNames := make([]string, 0)
-	nodeMap := make(map[string]*models.Node)
+	validNodes := make([]*models.Node, 0, len(nodes))
 	for _, n := range nodes {
+		if n == nil {
+			Logc(ctx).Warning("Skipping nil node during NAS qtree node access reconcile.")
+			continue
+		}
+		validNodes = append(validNodes, n)
+	}
+
+	nodeNames := make([]string, 0, len(validNodes))
+	for _, n := range validNodes {
 		nodeNames = append(nodeNames, n.Name)
-		nodeMap[n.Name] = n
 	}
 	fields := LogFields{
 		"Method": "ReconcileNodeAccess",
@@ -2986,7 +2993,7 @@ func (d *NASQtreeStorageDriver) ReconcileNodeAccess(
 	// We set the backend policy for parent flex-vol and for legacy qtrees.
 	// Reconcile backend policy to make sure it has the correct ip addresses.
 	backendPolicyName := getExportPolicyName(backendUUID)
-	return reconcileNASNodeAccess(ctx, nodes, &d.Config, d.API, backendPolicyName)
+	return reconcileNASNodeAccess(ctx, validNodes, &d.Config, d.API, backendPolicyName)
 }
 
 func (d *NASQtreeStorageDriver) ReconcileVolumeNodeAccess(ctx context.Context, volConfig *storage.VolumeConfig, nodes []*models.Node) error {

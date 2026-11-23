@@ -1908,8 +1908,14 @@ func (d *NASStorageDriver) Resize(
 func (d *NASStorageDriver) ReconcileNodeAccess(
 	ctx context.Context, nodes []*models.Node, backendUUID, _ string,
 ) error {
-	nodeNames := make([]string, 0)
+	validNodes := make([]*models.Node, 0, len(nodes))
+	nodeNames := make([]string, 0, len(nodes))
 	for _, node := range nodes {
+		if node == nil {
+			Logc(ctx).Warning("Skipping nil node during NAS node access reconcile.")
+			continue
+		}
+		validNodes = append(validNodes, node)
 		nodeNames = append(nodeNames, node.Name)
 	}
 
@@ -1925,7 +1931,7 @@ func (d *NASStorageDriver) ReconcileNodeAccess(
 
 	policyName := getExportPolicyName(backendUUID)
 
-	return d.reconcileNodeAccessForBackendPolicy(ctx, nodes, policyName)
+	return d.reconcileNodeAccessForBackendPolicy(ctx, validNodes, policyName)
 }
 
 func (d *NASStorageDriver) reconcileNodeAccessForBackendPolicy(

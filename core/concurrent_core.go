@@ -1354,7 +1354,7 @@ func (o *ConcurrentTridentOrchestrator) reconcileNodeAccessOnBackend(ctx context
 	var nodes []*models.Node
 
 	if b.CanEnablePublishEnforcement() {
-		nodes = publishedNodesForBackend(b, allVolumePublications, allNodes)
+		nodes = publishedNodesForBackend(ctx, b, allVolumePublications, allNodes)
 	} else {
 		nodes = allNodes
 	}
@@ -1418,25 +1418,54 @@ func (o *ConcurrentTridentOrchestrator) updateLastNodeRegistrationTime() {
 	o.lastNodeRegistrationTime = time.Now()
 }
 
-// publishedNodesForBackend returns the nodes that a backend has published volumes to
-func publishedNodesForBackend(b storage.Backend, allVolumePublications []*models.VolumePublication,
+// publishedNodesForBackend returns the nodes that a backend has published volumes to.
+// Publications whose node no longer exists are skipped so reconcile does not dereference a nil node.
+func publishedNodesForBackend(ctx context.Context, b storage.Backend, allVolumePublications []*models.VolumePublication,
 	allNodes []*models.Node,
 ) []*models.Node {
 	nodesByName := make(map[string]*models.Node, len(allNodes))
 	for _, n := range allNodes {
+		if n == nil {
+			continue
+		}
 		nodesByName[n.Name] = n
 	}
 
 	volumes := b.Volumes()
-	m := make(map[string]*models.Node)
+	published := make(map[string]*models.Node)
+	missingVolumes := make(map[string]map[string]struct{})
 	for _, pub := range allVolumePublications {
-		if _, ok := volumes.Load(pub.VolumeName); ok {
-			m[pub.NodeName] = nodesByName[pub.NodeName]
+		if _, ok := volumes.Load(pub.VolumeName); !ok {
+			continue
 		}
+		node, found := nodesByName[pub.NodeName]
+		if !found || node == nil {
+			vols, ok := missingVolumes[pub.NodeName]
+			if !ok {
+				vols = make(map[string]struct{})
+				missingVolumes[pub.NodeName] = vols
+			}
+			vols[pub.VolumeName] = struct{}{}
+			continue
+		}
+		published[pub.NodeName] = node
 	}
 
-	nodes := make([]*models.Node, 0, len(m))
-	for _, n := range m {
+	for name, volSet := range missingVolumes {
+		vols := make([]string, 0, len(volSet))
+		for vol := range volSet {
+			vols = append(vols, vol)
+		}
+		sort.Strings(vols)
+		Logc(ctx).WithFields(LogFields{
+			"backend": b.Name(),
+			"node":    name,
+			"volumes": vols,
+		}).Warning("Volume publication references a node that does not exist; skipping it during node access reconcile.")
+	}
+
+	nodes := make([]*models.Node, 0, len(published))
+	for _, n := range published {
 		nodes = append(nodes, n)
 	}
 	return nodes

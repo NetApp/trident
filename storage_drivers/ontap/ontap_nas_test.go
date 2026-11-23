@@ -3997,6 +3997,20 @@ func TestOntapNasStorageDriverGetCommonConfig(t *testing.T) {
 	assert.NotNil(t, result)
 }
 
+func TestOntapNasStorageDriverReconcileNodeAccessNilNodeDoesNotPanic(t *testing.T) {
+	_, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
+	driver.Config.AutoExportPolicy = false
+	nodes := []*models.Node{
+		nil,
+		{Name: "node-a", IPs: []string{"1.1.1.1"}},
+	}
+
+	assert.NotPanics(t, func() {
+		err := driver.ReconcileNodeAccess(ctx, nodes, "1234", "")
+		assert.NoError(t, err)
+	})
+}
+
 func TestOntapNasStorageDriverReconcileNodeAccess(t *testing.T) {
 	_, driver := newMockOntapNASDriverWithSVM(t, "SVM1")
 	nodes := make([]*models.Node, 0)

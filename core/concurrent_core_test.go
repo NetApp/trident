@@ -4059,6 +4059,27 @@ func Test_UpdateBackendByBackendUUIDConcurrentCore(t *testing.T) {
 	}
 }
 
+func TestPublishedNodesForBackendSkipsMissingNode(t *testing.T) {
+	backend := getFakeBackend("vsim-nas-eco", "eco-uuid", nil)
+	backend.Volumes().Store("vol1", &storage.Volume{
+		Config: &storage.VolumeConfig{Name: "vol1"},
+	})
+	backend.Volumes().Store("vol2", &storage.Volume{
+		Config: &storage.VolumeConfig{Name: "vol2"},
+	})
+	live := &models.Node{Name: "node-a", IPs: []string{"10.0.0.10"}}
+	pubs := []*models.VolumePublication{
+		{VolumeName: "vol1", NodeName: "node-a"},
+		{VolumeName: "vol1", NodeName: "node-gone"},
+		{VolumeName: "vol2", NodeName: "node-gone"},
+	}
+
+	got := publishedNodesForBackend(context.Background(), backend, pubs, []*models.Node{live})
+
+	require.Len(t, got, 1)
+	assert.Equal(t, "node-a", got[0].Name)
+}
+
 // TestUpsertBackend_NodeAccessReconciledBeforeVolumesRestored is a regression test for a bug where,
 // during a backend update, node access (e.g. ONTAP export policy rules) is reconciled against a
 // brand-new backend object whose Volumes() map is still empty. updateBackend() unconditionally
@@ -4114,7 +4135,7 @@ func TestUpsertBackend_NodeAccessReconciledBeforeVolumesRestored(t *testing.T) {
 	// Sanity check on the test setup: the node is genuinely published to a volume on this backend, so
 	// a correct reconcile must preserve its node/export access.
 	require.Len(t,
-		publishedNodesForBackend(originalBackend, []*models.VolumePublication{pub}, []*models.Node{node}), 1,
+		publishedNodesForBackend(context.Background(), originalBackend, []*models.VolumePublication{pub}, []*models.Node{node}), 1,
 		"test setup sanity check: node should be published")
 
 	newBackendConfig := map[string]interface{}{
