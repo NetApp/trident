@@ -2775,6 +2775,9 @@ func getVolumePublicationAPIExtension(t *testing.T) apiextensionsv1.CustomResour
 					Served:  true,
 					Storage: true,
 					Schema:  &schema,
+					SelectableFields: []apiextensionsv1.SelectableField{
+						{JSONPath: ".nodeID"},
+					},
 					AdditionalPrinterColumns: []apiextensionsv1.CustomResourceColumnDefinition{
 						{
 							Name:        "Volume",

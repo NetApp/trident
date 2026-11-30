@@ -469,6 +469,8 @@ func TestDiscoverStalePublications_DeltaComputation(t *testing.T) {
 
 func TestPerformNodeCleanup_DesiredStateErrorWrapped(t *testing.T) {
 	core, mocks := newTestCore(t)
+	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).
+		Return(map[string]*models.VolumeTrackingInfo{}, nil)
 	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
 		Return(nil, errors.New("controller boom"))
 
@@ -479,13 +481,26 @@ func TestPerformNodeCleanup_DesiredStateErrorWrapped(t *testing.T) {
 
 func TestPerformNodeCleanup_ActualStateErrorWrapped(t *testing.T) {
 	core, mocks := newTestCore(t)
-	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
-		Return(nil, nil)
+	// The desired state is not read when the actual state cannot be.
 	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).Return(nil, errors.New("disk boom"))
 
 	err := core.performNodeCleanup(context.Background())
 	require.Error(t, err)
 	assert.True(t, errors.IsReconcileFailedError(err))
+}
+
+func TestPerformNodeCleanup_ReadsActualStateBeforeDesiredState(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	gomock.InOrder(
+		mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).
+			Return(map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}, nil),
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil),
+	)
+
+	err := core.performNodeCleanup(context.Background())
+	assert.NoError(t, err)
 }
 
 func TestPerformNodeCleanup_NoStalePublications_NoCleanupCalled(t *testing.T) {
@@ -503,8 +518,9 @@ func TestPerformNodeCleanup_StalePublicationCleaned(t *testing.T) {
 	core, mocks := newTestCore(t)
 
 	trackingInfo := sampleTrackingInfo(NFS)
+	// The desired state is read once to find stale candidates and again to confirm them before cleanup.
 	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
-		Return(nil, nil)
+		Return(nil, nil).Times(2)
 	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).
 		Return(map[string]*models.VolumeTrackingInfo{"vol1": trackingInfo}, nil)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(sampleTrackingInfo(NFS), nil)
@@ -512,6 +528,63 @@ func TestPerformNodeCleanup_StalePublicationCleaned(t *testing.T) {
 
 	err := core.performNodeCleanup(context.Background())
 	assert.NoError(t, err)
+}
+
+func TestPerformNodeCleanup_PublicationAppearsOnReread_NotDetached(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	gomock.InOrder(
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(nil, nil),
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil),
+	)
+	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).
+		Return(map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}, nil)
+	// No tracking-file reads, unmounts, or detach: the volume is not stale once its publication is visible.
+
+	err := core.performNodeCleanup(context.Background())
+	assert.NoError(t, err)
+}
+
+func TestPerformNodeCleanup_OnlyConfirmedStaleVolumesCleaned(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	// One read finds the candidates; each candidate is then re-read under its volume lock.
+	gomock.InOrder(
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(nil, nil),
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(map[string]*models.VolumePublicationExternal{"vol-live": {VolumeName: "vol-live"}}, nil).
+			Times(2),
+	)
+	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).Return(map[string]*models.VolumeTrackingInfo{
+		"vol-live":  sampleTrackingInfo(NFS),
+		"vol-stale": sampleTrackingInfo(NFS),
+	}, nil)
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol-stale").Return(sampleTrackingInfo(NFS), nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "vol-stale").Return(nil)
+
+	err := core.performNodeCleanup(context.Background())
+	assert.NoError(t, err)
+}
+
+func TestPerformNodeCleanup_RereadErrorLeavesVolumesAttached(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	gomock.InOrder(
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(nil, nil),
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(nil, errors.New("controller boom")),
+	)
+	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).
+		Return(map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}, nil)
+	// No tracking-file reads or detach: an unreadable desired state must never trigger cleanup.
+
+	err := core.performNodeCleanup(context.Background())
+	require.Error(t, err)
+	assert.True(t, errors.IsReconcileFailedError(err))
 }
 
 //
@@ -528,6 +601,7 @@ func TestCleanStalePublications_HappyPath_NoPublishedPaths(t *testing.T) {
 
 	stale := map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}
 
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").Return(nil, nil)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(sampleTrackingInfo(NFS), nil)
 	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "vol1").Return(nil)
 
@@ -543,6 +617,7 @@ func TestCleanStalePublications_MultipleStaleVolumes_AllSucceed(t *testing.T) {
 		"vol-b": sampleTrackingInfo(NFS),
 	}
 
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").Return(nil, nil).Times(2)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol-a").Return(sampleTrackingInfo(NFS), nil)
 	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "vol-a").Return(nil)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol-b").Return(sampleTrackingInfo(NFS), nil)
@@ -560,6 +635,7 @@ func TestCleanStalePublications_ErrorFromOneVolumeIsNotSwallowed(t *testing.T) {
 		"vol-bad":  sampleTrackingInfo(NFS),
 	}
 
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").Return(nil, nil).Times(2)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol-good").Return(sampleTrackingInfo(NFS), nil)
 	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "vol-good").Return(nil)
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol-bad").Return(sampleTrackingInfo(NFS), nil)
@@ -579,6 +655,7 @@ func TestCleanStalePublications_PublishedPathsAreUnpublishedFirst(t *testing.T) 
 	ti.PublishedPaths = map[string]struct{}{targetPath: {}}
 	stale := map[string]*models.VolumeTrackingInfo{"vol1": ti}
 
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").Return(nil, nil)
 	mocks.OsUtils.EXPECT().IsLikelyDir(targetPath).Return(true, nil)
 	mocks.Mount.EXPECT().IsLikelyNotMountPoint(gomock.Any(), targetPath).Return(true, nil)
 	mocks.OsUtils.EXPECT().DeleteResourceAtPath(gomock.Any(), targetPath).Return(nil)
@@ -589,6 +666,29 @@ func TestCleanStalePublications_PublishedPathsAreUnpublishedFirst(t *testing.T) 
 
 	err := core.cleanStalePublications(context.Background(), stale)
 	assert.NoError(t, err)
+}
+
+func TestCleanStalePublications_PublicationAppearsUnderLock_NotDetached(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	stale := map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil)
+	// No unmounts, tracking-file reads, or detach: the publication is visible once the lock is held.
+
+	err := core.cleanStalePublications(context.Background(), stale)
+	assert.NoError(t, err)
+}
+
+func TestCleanStalePublications_RecheckErrorLeavesVolumeAttached(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	stale := map[string]*models.VolumeTrackingInfo{"vol1": sampleTrackingInfo(NFS)}
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(nil, errors.New("controller boom"))
+
+	err := core.cleanStalePublications(context.Background(), stale)
+	require.Error(t, err)
 }
 
 func TestUpdateNodePublicationState_NotCleanable_NoOp(t *testing.T) {

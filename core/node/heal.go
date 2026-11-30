@@ -489,20 +489,24 @@ func (c *Core) reconcileNodePublicationState(ctx context.Context) error {
 func (c *Core) performNodeCleanup(ctx context.Context) error {
 	Logc(ctx).Debug("Performing node cleanup.")
 
+	// Discover the actual publication state before the desired state. The controller records a publication before
+	// the node can stage the volume and write its tracking file, so every volume found here already has a
+	// publication by the time the desired state is read below. Reading in the opposite order could miss a
+	// publication created in between and treat a volume that is being published as stale.
+	actualPublicationState, err := c.discoverActualPublicationState(ctx)
+	if err != nil {
+		return errors.WrapWithReconcileFailedError(err, "reconcile failed")
+	}
+
 	// Discover the desired publication state.
 	desiredPublicationState, err := c.discoverDesiredPublicationState(ctx)
 	if err != nil {
 		return errors.WrapWithReconcileFailedError(err, "reconcile failed")
 	}
 
-	// Discover the actual publication state.
-	actualPublicationState, err := c.discoverActualPublicationState(ctx)
-	if err != nil {
-		return errors.WrapWithReconcileFailedError(err, "reconcile failed")
-	}
-
 	// Check for stale publication records. If any exist, clean them.
 	stalePublications := c.discoverStalePublications(ctx, actualPublicationState, desiredPublicationState)
+
 	if len(stalePublications) != 0 {
 		if err = c.cleanStalePublications(ctx, stalePublications); err != nil {
 			return errors.WrapWithReconcileFailedError(err, "reconcile failed")
@@ -583,6 +587,18 @@ func (c *Core) cleanStalePublications(
 				return lockErr
 			}
 			defer release()
+
+			// Confirm the volume is still stale now that its lock is held. A publication created since the
+			// candidates were discovered is visible on this read, and no Attach can stage the volume while the
+			// lock is held. If the desired state cannot be read, leave the volume attached.
+			desiredPublicationState, readErr := c.discoverDesiredPublicationState(ctx)
+			if readErr != nil {
+				return readErr
+			}
+			if _, ok := desiredPublicationState[volumeID]; ok {
+				Logc(ctx).WithField("volumeID", volumeID).Debug("Volume publication found under lock; not stale.")
+				return nil
+			}
 
 			var forceDetachErr error
 			var fields LogFields
