@@ -1055,7 +1055,7 @@ func isValidAccessControlPermission(permission string) bool {
 // IsEphemeralPVC checks whether a PVC being provisioned is an ephemeral one that is part of a backup workflow.
 func IsEphemeralPVC(pvc *v1.PersistentVolumeClaim) bool {
 	return IsVeeamKastenEphemeralPVC(pvc) || IsTrilioEphemeralPVC(pvc) || IsCohesityEphemeralPVC(pvc) ||
-		IsCommVaultEphemeralPVC(pvc) || IsRubrikEphemeralPVC(pvc)
+		IsCommVaultEphemeralPVC(pvc) || IsRubrikEphemeralPVC(pvc) || IsNetBackupEphemeralPVC(pvc)
 }
 
 // IsVeeamKastenEphemeralPVC checks if a PVC is part of a Veeam Kasten workflow.
@@ -1111,6 +1111,17 @@ func IsRubrikEphemeralPVC(pvc *v1.PersistentVolumeClaim) bool {
 	// Check for the well-known Rubrik backup label on the PVC.
 	_, exists := pvc.Labels[LabelRubrikBackup]
 	return exists
+}
+
+// IsNetBackupEphemeralPVC checks if a PVC is part of a NetBackup workflow.
+func IsNetBackupEphemeralPVC(pvc *v1.PersistentVolumeClaim) bool {
+	if pvc == nil {
+		return false
+	}
+
+	// Check for the well-known NetBackup component label on the PVC.
+	value, exists := pvc.Labels[LabelNetBackupComponentKey]
+	return exists && value == LabelNetBackupComponentValue
 }
 
 const tridentNodeRegistrationRejectedReason = "TridentNodeRegistrationRejected"

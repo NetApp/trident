@@ -105,6 +105,8 @@ const (
 	LabelCohesityTaskIDKey          = "cohesity/task-id"
 	LabelCommVaultBackup            = "cv-backup-admin"
 	LabelRubrikBackup               = "rubrik.com/job"
+	LabelNetBackupComponentKey      = "component"
+	LabelNetBackupComponentValue    = "netbackup"
 
 	// Red Hat OpenShift Migration Toolkit for Virtualization
 	AnnRedHatMTV = "forklift.konveyor.io/netapp-shift"
