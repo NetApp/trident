@@ -4423,10 +4423,15 @@ func (o *ConcurrentTridentOrchestrator) importVolume(ctx context.Context,
 		return nil, err
 	}
 
+	// Drivers overwrite Size, so keep the requested value.
+	requestedSize := volumeConfig.Size
 	volume, importErr = backend.ImportVolume(ctx, volumeConfig)
 	if importErr != nil {
 		importErr = fmt.Errorf("failed to import volume %s on backend %s: %v", volumeConfig.ImportOriginalName,
 			volumeConfig.ImportBackendUUID, importErr)
+		return nil, importErr
+	}
+	if importErr = reportedImportSizeBelowRequest(requestedSize, volume.Config.Size); importErr != nil {
 		return nil, importErr
 	}
 

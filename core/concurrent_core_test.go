@@ -4307,6 +4307,7 @@ func TestImportVolumeConcurrentCore(t *testing.T) {
 						Config: &storage.VolumeConfig{
 							Name:         "testVolume",
 							InternalName: "originalBackendVolume",
+							Size:         "100",
 						},
 					}, nil).Times(1)
 
@@ -4938,6 +4939,71 @@ func TestImportVolumeConcurrentCore(t *testing.T) {
 			},
 		},
 		{
+			name: "ReportedSizeBelowRequest_RollsBackWithoutDeleting",
+			volumeConfig: &storage.VolumeConfig{
+				Name:               "testVolume",
+				ImportBackendUUID:  "backend-uuid1",
+				ImportOriginalName: "originalVolume",
+				StorageClass:       "gold",
+				Size:               "1092616192",
+				VolumeMode:         config.Filesystem,
+				AccessMode:         config.ReadWriteMany,
+				Protocol:           config.File,
+			},
+			bootstrapErr: nil,
+			setupMocks: func(volConfig *storage.VolumeConfig, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient, o *ConcurrentTridentOrchestrator) {
+				originalBackendVol := &storage.VolumeExternal{
+					Config: &storage.VolumeConfig{
+						InternalName: "originalVolume",
+						Size:         "1092616192",
+					},
+				}
+				fakeStorageClass := getFakeStorageClass("gold")
+
+				fakePool1 := storage.NewStoragePool(nil, "pool1")
+				fakePool1.AddStorageClass("gold")
+
+				mockBackend := getMockBackendWithMap(mockCtrl, []storage.Pool{fakePool1}, map[string]string{
+					"name":       "testBackend1",
+					"uuid":       "backend-uuid1",
+					"driverName": "ontap-san",
+					"state":      string(storage.Online),
+					"protocol":   string(config.File),
+				})
+				mockBackend.EXPECT().GetVolumeForImport(gomock.Any(), "originalVolume").Return(originalBackendVol, nil).Times(1)
+				mockBackend.EXPECT().ImportVolume(gomock.Any(), gomock.Any()).Return(
+					&storage.Volume{
+						Config: &storage.VolumeConfig{
+							Name:         "testVolume",
+							InternalName: "testVolume",
+							Size:         "1073741824",
+						},
+					}, nil).Times(1)
+
+				volConfig.InternalName = "testVolume"
+
+				mockBackend.EXPECT().RenameVolume(gomock.Any(), gomock.Any(), "originalVolume").Return(nil).Times(1)
+				mockBackend.EXPECT().RemoveCachedVolume("testVolume").Times(1)
+
+				addStorageClassesToCache(t, fakeStorageClass)
+				addBackendsToCache(t, mockBackend)
+
+				o.RebuildStorageClassPoolMap(testCtx)
+
+				mockStoreClient.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+				mockStoreClient.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				mockStoreClient.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			},
+			verifyError: func(err error) {
+				assert.ErrorContains(t, err, "imported volume size 1073741824 is less than requested size 1092616192")
+				ok, _ := errors.HasUnsupportedCapacityRangeError(err)
+				assert.True(t, ok)
+			},
+			verifyResult: func(result *storage.VolumeExternal) {
+				assert.Nil(t, result)
+			},
+		},
+		{
 			name: "AddVolumeToStoreError_CleanupSuccess",
 			volumeConfig: &storage.VolumeConfig{
 				Name:               "testVolume",
@@ -4976,6 +5042,7 @@ func TestImportVolumeConcurrentCore(t *testing.T) {
 						Config: &storage.VolumeConfig{
 							Name:         "testVolume",
 							InternalName: "testVolume",
+							Size:         "100",
 						},
 					}, nil).Times(1)
 
@@ -5080,6 +5147,7 @@ func TestImportVolumeConcurrentCore(t *testing.T) {
 						Config: &storage.VolumeConfig{
 							Name:         "testVolume",
 							InternalName: "testVolume",
+							Size:         "100",
 						},
 					}, nil).Times(1)
 

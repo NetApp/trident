@@ -3166,6 +3166,24 @@ func (o *TridentOrchestrator) validateImportVolume(ctx context.Context, volumeCo
 	return nil
 }
 
+// reportedImportSizeBelowRequest fails imports the provisioner would otherwise delete.
+func reportedImportSizeBelowRequest(requestedSize, reportedSize string) error {
+	requested, err := convert.ToInt64(requestedSize)
+	if err != nil {
+		return fmt.Errorf("could not determine requested size to import: %w", err)
+	}
+	reported, err := convert.ToInt64(reportedSize)
+	if err != nil {
+		return fmt.Errorf("could not determine reported size of imported volume: %w", err)
+	}
+
+	if reported < requested {
+		return errors.UnsupportedCapacityRangeError(fmt.Errorf(
+			"imported volume size %d is less than requested size %d", reported, requested))
+	}
+	return nil
+}
+
 func (o *TridentOrchestrator) ImportVolume(
 	ctx context.Context, volumeConfig *storage.VolumeConfig,
 ) (externalVol *storage.VolumeExternal, err error) {
@@ -3219,10 +3237,15 @@ func (o *TridentOrchestrator) ImportVolume(
 		err = o.importVolumeCleanup(ctx, err, volumeConfig, volTxn)
 	}()
 
+	// Drivers overwrite Size, so keep the requested value.
+	requestedSize := volumeConfig.Size
 	volume, err := backend.ImportVolume(ctx, volumeConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to import volume %s on backend %s: %v", volumeConfig.ImportOriginalName,
 			volumeConfig.ImportBackendUUID, err)
+	}
+	if err = reportedImportSizeBelowRequest(requestedSize, volume.Config.Size); err != nil {
+		return nil, err
 	}
 
 	// Resolve the effective Autogrow policy for the volume and associate the volume with the Autogrow policy

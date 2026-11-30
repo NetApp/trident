@@ -4156,6 +4156,31 @@ func importVolumeSetup(
 	return orchestrator, volumeConfig
 }
 
+func TestReportedImportSizeBelowRequest(t *testing.T) {
+	const (
+		oneGiB         = "1073741824"
+		oneGiBPlusLUKS = "1092616192" // 1 GiB + 18 MiB LUKS metadata
+	)
+
+	err := reportedImportSizeBelowRequest(oneGiB, oneGiB)
+	assert.NoError(t, err)
+
+	err = reportedImportSizeBelowRequest(oneGiB, oneGiBPlusLUKS)
+	assert.NoError(t, err)
+
+	err = reportedImportSizeBelowRequest(oneGiBPlusLUKS, oneGiB)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "imported volume size 1073741824 is less than requested size 1092616192")
+	ok, _ := errors.HasUnsupportedCapacityRangeError(err)
+	assert.True(t, ok)
+
+	err = reportedImportSizeBelowRequest(oneGiB, "not-a-size")
+	assert.ErrorContains(t, err, "could not determine reported size of imported volume")
+
+	err = reportedImportSizeBelowRequest("not-a-size", oneGiB)
+	assert.ErrorContains(t, err, "could not determine requested size to import")
+}
+
 func TestImportVolume(t *testing.T) {
 	const (
 		backendName     = "backend02"
