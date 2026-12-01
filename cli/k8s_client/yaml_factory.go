@@ -3058,6 +3058,8 @@ spec:
               - volumeID
               - nodeID
               - readOnly
+      selectableFields:
+        - jsonPath: .nodeID
       additionalPrinterColumns:
         - name: Volume
           type: string

@@ -2,7 +2,7 @@
 
 package tridentcontroller
 
-//go:generate mockgen -destination=../../../mocks/mock_frontend/mock_csi/mock_tridentcontroller/mock_tridentcontroller.go github.com/netapp/trident/frontend/csi/tridentcontroller Client,ChangeNotifier
+//go:generate mockgen -destination=../../../mocks/mock_frontend/mock_csi/mock_tridentcontroller/mock_tridentcontroller.go github.com/netapp/trident/frontend/csi/tridentcontroller Client
 
 import (
 	"context"
@@ -29,12 +29,6 @@ type Client interface {
 	// passphrase names before a format or rotation) aborts that change on failure; otherwise
 	// failure is non-fatal.
 	UpdateVolume(ctx context.Context, volumeName string, update *models.NodeVolumeUpdate) error
-}
-
-// ChangeNotifier is optional: CRD mode can push publication/cleanup changes; plain REST uses polling.
-type ChangeNotifier interface {
-	// StartNodeCleanupWatch delivers a coalesced signal channel when publication or cleanup state changes.
-	StartNodeCleanupWatch(ctx context.Context, nodeName string) (<-chan struct{}, func(), error)
 }
 
 // ClientFactory builds a transport-specific controller client for the active node helper.

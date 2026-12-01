@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -17,7 +19,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	clik8sclient "github.com/netapp/trident/cli/k8s_client"
-	"github.com/netapp/trident/config"
 	"github.com/netapp/trident/frontend/csi/tridentcontroller"
 	. "github.com/netapp/trident/logging"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
@@ -34,13 +35,41 @@ var (
 	ackInformerSyncTimeout = 30 * time.Second
 )
 
-// Client implements tridentcontroller.Client and ChangeNotifier via TridentNode / publication CRDs.
+// Publication list tuning. These are vars (not const) so unit tests can shrink pages and waits.
+var (
+	// publicationListPageSize bounds how many publications one list request returns.
+	publicationListPageSize int64 = 500
+	// publicationListRetryInterval is the initial wait before repeating a list after a transient failure; later
+	// waits grow exponentially.
+	publicationListRetryInterval = time.Second
+)
+
+const (
+	// publicationNodeIDField is the TridentVolumePublication field the CRD declares as selectable.
+	publicationNodeIDField = "nodeID"
+	// maxPublicationListAttempts bounds how often a publication list is repeated after transient failures.
+	maxPublicationListAttempts = 3
+)
+
+// How a node lists its publications. The strategy is decided by the first successful or rejected list.
+const (
+	publicationListUnresolved int32 = iota
+	// publicationListSelector asks the API server to return only this node's publications.
+	publicationListSelector
+	// publicationListPaged lists all publications in pages and filters on the node.
+	publicationListPaged
+)
+
+// Client implements tridentcontroller.Client via TridentNode / publication CRDs.
 type Client struct {
 	kubeConfigPath   string
 	tridentClient    clientset.Interface
 	tridentNamespace string
 	kubeClient       kubernetes.Interface
 	clientMutex      sync.Mutex
+
+	// publicationListStrategy holds one of the publicationList* values.
+	publicationListStrategy atomic.Int32
 }
 
 // NewClient returns a CRD-backed controller client for node-side use. The Kubernetes client is created lazily.
@@ -271,70 +300,87 @@ func (c *Client) nextBackupAckPollInterval() time.Duration {
 	return backupAckPollBase + offset
 }
 
-func notifyNodeCleanupEvent(ch chan struct{}) {
-	select {
-	case ch <- struct{}{}:
-	default:
+// isTransientPublicationListError reports whether a publication list can succeed if it is simply repeated: the
+// API server is briefly (re)initializing storage for the resource, or a paged list's continue token expired.
+func isTransientPublicationListError(err error) bool {
+	return apierrors.IsTooManyRequests(err) || apierrors.IsResourceExpired(err) || apierrors.IsGone(err)
+}
+
+// listPublicationPages lists TridentVolumePublication CRs in pages and returns those whose NodeID equals nodeName.
+// Only matching entries are retained, so memory is bounded by one page plus the node's own publications.
+func (c *Client) listPublicationPages(
+	ctx context.Context, fieldSelector, nodeName string,
+) ([]*tridentv1.TridentVolumePublication, error) {
+	var matched []*tridentv1.TridentVolumePublication
+	opts := metav1.ListOptions{FieldSelector: fieldSelector, Limit: publicationListPageSize}
+	for {
+		page, err := c.tridentClient.TridentV1().TridentVolumePublications(c.tridentNamespace).List(ctx, opts)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if page.Items[i].NodeID == nodeName {
+				matched = append(matched, page.Items[i])
+			}
+		}
+		if page.Continue == "" {
+			return matched, nil
+		}
+		opts.Continue = page.Continue
 	}
 }
 
-// StartNodeCleanupWatch watches TridentNode and publication CRs for cleanup-related changes.
-func (c *Client) StartNodeCleanupWatch(ctx context.Context, nodeName string) (<-chan struct{}, func(), error) {
-	if err := c.ensureTridentClient(); err != nil {
-		return nil, nil, err
+// listPublications runs listPublicationPages, repeating the whole list with exponential backoff, up to
+// maxPublicationListAttempts attempts in total, when the failure is transient. A list is never returned partially.
+func (c *Client) listPublications(
+	ctx context.Context, fieldSelector, nodeName string,
+) ([]*tridentv1.TridentVolumePublication, error) {
+	var publications []*tridentv1.TridentVolumePublication
+	list := func() error {
+		var err error
+		publications, err = c.listPublicationPages(ctx, fieldSelector, nodeName)
+		if err != nil && !isTransientPublicationListError(err) {
+			return backoff.Permanent(err)
+		}
+		return err
 	}
 
-	events := make(chan struct{}, 1)
-	stopWatch := make(chan struct{})
-	var stopOnce sync.Once
-	stopFn := func() {
-		stopOnce.Do(func() {
-			close(stopWatch)
-		})
+	listBackoff := backoff.NewExponentialBackOff()
+	listBackoff.InitialInterval = publicationListRetryInterval
+	listBackoff.MaxElapsedTime = 0
+	retryBackoff := backoff.WithMaxRetries(backoff.WithContext(listBackoff, ctx), maxPublicationListAttempts-1)
+	if err := backoff.Retry(list, retryBackoff); err != nil {
+		return nil, err
 	}
+	return publications, nil
+}
 
-	nodeFactory := tridentinformers.NewSharedInformerFactoryWithOptions(
-		c.tridentClient, 0,
-		tridentinformers.WithNamespace(c.tridentNamespace),
-		tridentinformers.WithTweakListOptions(func(opts *metav1.ListOptions) {
-			opts.FieldSelector = fields.OneTermEqualSelector("metadata.name", tridentv1.NameFix(nodeName)).String()
-		}),
-	)
-	pubFactory := tridentinformers.NewSharedInformerFactoryWithOptions(
-		c.tridentClient, 0,
-		tridentinformers.WithNamespace(c.tridentNamespace),
-		tridentinformers.WithTweakListOptions(func(opts *metav1.ListOptions) {
-			opts.LabelSelector = fmt.Sprintf("%s=%s", config.TridentNodeNameLabel, nodeName)
-		}),
-	)
-
-	nodeInformer := nodeFactory.Trident().V1().TridentNodes().Informer()
-	pubInformer := pubFactory.Trident().V1().TridentVolumePublications().Informer()
-	handler := cache.ResourceEventHandlerFuncs{
-		AddFunc: func(_ interface{}) {
-			notifyNodeCleanupEvent(events)
-		},
-		UpdateFunc: func(_, _ interface{}) {
-			notifyNodeCleanupEvent(events)
-		},
-		DeleteFunc: func(_ interface{}) {
-			notifyNodeCleanupEvent(events)
-		},
+// listNodePublications returns the TridentVolumePublication CRs whose NodeID equals nodeName. It asks the API
+// server to filter on the nodeID field; when the API server rejects that selector (a BadRequest), it lists every
+// publication in pages and filters locally. A BadRequest with another cause reproduces on that unfiltered list and
+// is returned from there. The strategy is fixed after the first list that decides it. Any other error is returned
+// without changing the strategy.
+func (c *Client) listNodePublications(
+	ctx context.Context, nodeName string,
+) ([]*tridentv1.TridentVolumePublication, error) {
+	if c.publicationListStrategy.Load() != publicationListPaged {
+		selector := fields.OneTermEqualSelector(publicationNodeIDField, nodeName).String()
+		publications, err := c.listPublications(ctx, selector, nodeName)
+		if err == nil {
+			if c.publicationListStrategy.CompareAndSwap(publicationListUnresolved, publicationListSelector) {
+				Logc(ctx).Info("Listing node volume publications with a server-side nodeID field selector.")
+			}
+			return publications, nil
+		}
+		if !apierrors.IsBadRequest(err) {
+			return nil, err
+		}
+		if c.publicationListStrategy.Swap(publicationListPaged) != publicationListPaged {
+			Logc(ctx).WithError(err).Info(
+				"The API server rejected the nodeID field selector; listing all volume publications in pages.")
+		}
 	}
-	_, _ = nodeInformer.AddEventHandler(handler)
-	_, _ = pubInformer.AddEventHandler(handler)
-
-	go nodeInformer.Run(stopWatch)
-	go pubInformer.Run(stopWatch)
-	syncCtx, cancelSync := context.WithTimeout(ctx, ackInformerSyncTimeout)
-	defer cancelSync()
-	if !cache.WaitForCacheSync(syncCtx.Done(), nodeInformer.HasSynced, pubInformer.HasSynced) {
-		stopFn()
-		return nil, nil, fmt.Errorf("timed out waiting for node cleanup informers to sync")
-	}
-
-	notifyNodeCleanupEvent(events)
-	return events, stopFn, nil
+	return c.listPublications(ctx, "", nodeName)
 }
 
 // GetDesiredPublications returns the TridentVolumePublication CRs for the node
@@ -344,18 +390,13 @@ func (c *Client) GetDesiredPublications(
 	if err := c.ensureTridentClient(); err != nil {
 		return nil, err
 	}
-	publications, err := c.tridentClient.TridentV1().TridentVolumePublications(c.tridentNamespace).List(
-		ctx, metav1.ListOptions{},
-	)
+	publications, err := c.listNodePublications(ctx, nodeName)
 	if err != nil {
 		return nil, fmt.Errorf("list volume publications: %w", err)
 	}
 
 	desiredPublicationState := make(map[string]*models.VolumePublicationExternal)
-	for _, pubCR := range publications.Items {
-		if pubCR.NodeID != nodeName {
-			continue
-		}
+	for _, pubCR := range publications {
 		pub, pubErr := pubCR.Persistent()
 		if pubErr != nil {
 			return nil, pubErr
