@@ -673,6 +673,17 @@ func (d *NASQtreeStorageDriver) Import(
 		}
 	}
 
+	// CanSnapshot parses volConfig.SnapshotDir, which an imported volume does not carry. Without this, every
+	// snapshot of an imported ontap-nas-economy volume fails with strconv.ParseBool(""). Use the FlexVol's own
+	// snapdir state, which is what a snapshot of the qtree is subject to.
+	if flexvol != nil && flexvol.SnapshotDir != nil {
+		volConfig.SnapshotDir = strconv.FormatBool(*flexvol.SnapshotDir)
+	} else {
+		Logc(ctx).WithFields(LogFields{
+			"flexvol": originalFlexvolName,
+		}).Warn("ONTAP did not report the FlexVol snapshot directory state; imported volume SnapshotDir left empty.")
+	}
+
 	// Ensure the qtree exists.
 	qtree, err := d.API.QtreeGetByName(ctx, originalQtreeName, originalFlexvolName)
 	if err != nil {

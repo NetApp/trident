@@ -1011,6 +1011,53 @@ func TestImport_ManagedRenameSuccess(t *testing.T) {
 	assert.NotEmpty(t, volConfig.InternalID)
 }
 
+// TestImport_CarriesFlexvolSnapshotDir ensures an imported qtree records its FlexVol's snapdir state, because
+// CanSnapshot parses volConfig.SnapshotDir and an empty value made every snapshot of the volume fail.
+func TestImport_CarriesFlexvolSnapshotDir(t *testing.T) {
+	for _, snapdirEnabled := range []bool{true, false} {
+		t.Run(strconv.FormatBool(snapdirEnabled), func(t *testing.T) {
+			mockAPI, driver := newMockOntapNasQtreeDriver(t)
+			driver.flexvolNamePrefix = "trident_qtree_pool_trident_"
+			conformingFlexvol := driver.FlexvolNamePrefix() + "ABCDE12345"
+
+			volConfig := &storage.VolumeConfig{InternalName: "old-qtree", ImportNotManaged: true}
+
+			mockAPI.EXPECT().VolumeInfo(ctx, conformingFlexvol).Return(
+				&api.Volume{
+					Name:         conformingFlexvol,
+					AccessType:   "rw",
+					JunctionPath: "/import/" + conformingFlexvol,
+					SnapshotDir:  &snapdirEnabled,
+				}, nil)
+			mockAPI.EXPECT().QtreeGetByName(ctx, "old-qtree", conformingFlexvol).Return(
+				&api.Qtree{Name: "old-qtree", Volume: conformingFlexvol}, nil)
+
+			assert.NoError(t, driver.Import(ctx, volConfig, conformingFlexvol+"/old-qtree"))
+			assert.Equal(t, strconv.FormatBool(snapdirEnabled), volConfig.SnapshotDir)
+		})
+	}
+
+	t.Run("nil", func(t *testing.T) {
+		mockAPI, driver := newMockOntapNasQtreeDriver(t)
+		driver.flexvolNamePrefix = "trident_qtree_pool_trident_"
+		conformingFlexvol := driver.FlexvolNamePrefix() + "ABCDE12345"
+
+		volConfig := &storage.VolumeConfig{InternalName: "old-qtree", ImportNotManaged: true}
+
+		mockAPI.EXPECT().VolumeInfo(ctx, conformingFlexvol).Return(
+			&api.Volume{
+				Name:         conformingFlexvol,
+				AccessType:   "rw",
+				JunctionPath: "/import/" + conformingFlexvol,
+			}, nil)
+		mockAPI.EXPECT().QtreeGetByName(ctx, "old-qtree", conformingFlexvol).Return(
+			&api.Qtree{Name: "old-qtree", Volume: conformingFlexvol}, nil)
+
+		assert.NoError(t, driver.Import(ctx, volConfig, conformingFlexvol+"/old-qtree"))
+		assert.Empty(t, volConfig.SnapshotDir)
+	})
+}
+
 // TestImport_ManagedRenameFlexvolAlreadyConforming ensures that when the parent FlexVol already matches the
 // economy prefix, Import only renames the qtree and does not call VolumeRename on the FlexVol.
 func TestImport_ManagedRenameFlexvolAlreadyConforming(t *testing.T) {
