@@ -524,7 +524,7 @@ func (client *LinuxClient) ListMountinfo(mountFilePath string) ([]models.MountIn
 	if err != nil {
 		return nil, err
 	}
-	return parseProcMountInfo(content)
+	return ParseProcMountInfo(content)
 }
 
 // ConsistentRead repeatedly reads a file until it gets the same content twice.
@@ -549,8 +549,8 @@ func (client *LinuxClient) ConsistentRead(filename string, attempts int) ([]byte
 	return nil, fmt.Errorf("could not get consistent content of %s after %d attempts", filename, attempts)
 }
 
-// parseProcMountInfo parses the output of /proc/self/mountinfo file into a slice of MountInfo struct
-func parseProcMountInfo(content []byte) ([]models.MountInfo, error) {
+// ParseProcMountInfo parses the output of /proc/self/mountinfo file into a slice of MountInfo struct
+func ParseProcMountInfo(content []byte) ([]models.MountInfo, error) {
 	out := make([]models.MountInfo, 0)
 	lines := strings.Split(string(content), "\n")
 	for _, line := range lines {

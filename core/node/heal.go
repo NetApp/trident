@@ -44,7 +44,15 @@ var (
 	iSCSISelfHealingLock           = sync.RWMutex{}
 	iSCSINodeOperationWaitingCount atomic.Int32
 
-	currentNVMeSessions   nvme.NVMeSessions
+	currentNVMeSessions nvme.NVMeSessions
+
+	// publishedNVMeSessions is the desired state of the NVMe sessions on this host. The map is guarded by
+	// nvmeSelfHealingSessionLock. In addition, adding a published session for a subsystem requires that
+	// subsystem's operation lock (nvmeSubsystemOperationLockID), taken before the session lock. That lets
+	// attach registration decide, with the session lock released, that no namespace is published for a
+	// subsystem and then clean up its stale host controllers without a session appearing in between.
+	// Removals only shrink a session, so they do not need the subsystem lock for this purpose. The one
+	// exception to the rule is populatePublishedSessions, which runs at startup before any node operation.
 	publishedNVMeSessions nvme.NVMeSessions
 
 	// NVMe Self-healing lock and counter for parallelism

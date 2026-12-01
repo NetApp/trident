@@ -4,9 +4,11 @@ package node
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -433,9 +435,9 @@ func TestReadAllTrackingFiles_NoTrackingDirReturnsEmpty(t *testing.T) {
 
 // fakeNVMeSubsystem is a minimal hand-rolled fake for nvme.NVMeSubsystemInterface: no gomock
 // mock exists for this interface under mocks/mock_utils/nvme, only for NVMeInterface. Any method
-// besides Disconnect and HasNamespacesOtherThan is intentionally left unimplemented (nil-embedded)
-// since disconnectNVMeSubsystemIfNeeded never calls them; using any of them would panic, which is
-// the desired failure mode if the code under test changes to call something unexpected.
+// besides Disconnect, DisconnectIfNoLivePath and HasNamespacesOtherThan is intentionally left
+// unimplemented (nil-embedded) since the code under test never calls them; using any of them would
+// panic, which is the desired failure mode if the code under test changes to call something unexpected.
 type fakeNVMeSubsystem struct {
 	nvme.NVMeSubsystemInterface
 	disconnectErr      error
@@ -445,11 +447,30 @@ type fakeNVMeSubsystem struct {
 	// queriedNsUUID records the namespace identity the code under test excluded from the host
 	// enumeration, so tests can pin that the namespace being released is the one exempted.
 	queriedNsUUID string
+	// resetCalls counts DisconnectIfNoLivePath calls, which attach registration makes when this node has
+	// no published namespace for the subsystem. onReset runs inside that call, and resetErr is returned.
+	resetCalls int
+	resetErr   error
+	onReset    func()
 }
 
 func (f *fakeNVMeSubsystem) Disconnect(_ context.Context) error {
 	f.disconnectCalls++
 	return f.disconnectErr
+}
+
+func (f *fakeNVMeSubsystem) DisconnectIfNoLivePath(_ context.Context) error {
+	f.resetCalls++
+	if f.onReset != nil {
+		f.onReset()
+	}
+	return f.resetErr
+}
+
+// disconnectIfNoLivePathForNQN stands in for NVMeInterface.DisconnectSubsystemIfNoLivePath, which attach registration
+// calls when this node has no published namespace for the subsystem.
+func (f *fakeNVMeSubsystem) disconnectIfNoLivePathForNQN(ctx context.Context, _ string) error {
+	return f.DisconnectIfNoLivePath(ctx)
 }
 
 func (f *fakeNVMeSubsystem) HasNamespacesOtherThan(_ context.Context, nsUUID string) (bool, error) {
@@ -463,6 +484,79 @@ func withCleanPublishedNVMeSessions(t *testing.T) {
 	original := publishedNVMeSessions
 	publishedNVMeSessions = nvme.NVMeSessions{}
 	t.Cleanup(func() { publishedNVMeSessions = original })
+}
+
+const (
+	// nodeLockTimeoutForTests is a node lock wait that is short, but long enough that an uncontended lock never
+	// reaches it.
+	nodeLockTimeoutForTests = 50 * time.Millisecond
+	// nodeLockHoldTime is how long holdLock keeps a lock, which is comfortably longer than nodeLockTimeoutForTests.
+	nodeLockHoldTime = 200 * time.Millisecond
+)
+
+// useShortNodeLockTimeout shortens the time an operation will wait for a node lock before it gives up, for the
+// duration of the test.
+func useShortNodeLockTimeout(t *testing.T) {
+	t.Helper()
+	previous := sharedLocksNodeLockTimeout
+	sharedLocksNodeLockTimeout = nodeLockTimeoutForTests
+	t.Cleanup(func() { sharedLocksNodeLockTimeout = previous })
+}
+
+// holdLock takes the lock now and releases it after the given time. The test waits for the release when it
+// ends, so the lock is never left held and a test that never reaches the lock cannot hang.
+func holdLock(t *testing.T, lockID string, holdTime time.Duration) {
+	t.Helper()
+	locks.Lock(context.Background(), "holdLock", lockID)
+	released := make(chan struct{})
+	go func() {
+		time.Sleep(holdTime)
+		locks.Unlock(context.Background(), "holdLock", lockID)
+		close(released)
+	}()
+	t.Cleanup(func() { <-released })
+}
+
+// lockAcquiredWithin reports whether the lock can be taken within the time. It probes from another goroutine,
+// which takes the lock only once the holder lets go, and then releases it again.
+func lockAcquiredWithin(lockID string, wait time.Duration) bool {
+	acquired := make(chan struct{})
+	go func() {
+		locks.Lock(context.Background(), "lockAcquiredWithin", lockID)
+		close(acquired)
+		locks.Unlock(context.Background(), "lockAcquiredWithin", lockID)
+	}()
+
+	select {
+	case <-acquired:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
+// assertNVMeSubsystemLockHeld fails the test unless the operation lock of the subsystem is held right now.
+func assertNVMeSubsystemLockHeld(t *testing.T, subsystemNQN string) {
+	t.Helper()
+	if lockAcquiredWithin(nvmeSubsystemOperationLockID(subsystemNQN), 100*time.Millisecond) {
+		t.Error("the NVMe subsystem lock was not held")
+	}
+}
+
+// assertNVMeSessionLockHeld fails the test if the global NVMe session lock is free right now.
+func assertNVMeSessionLockHeld(t *testing.T) {
+	t.Helper()
+	if lockAcquiredWithin(nvmeSelfHealingSessionLock, 100*time.Millisecond) {
+		t.Error("the NVMe session lock was not held")
+	}
+}
+
+// assertNVMeSessionLockFree fails the test if the global NVMe session lock is held right now.
+func assertNVMeSessionLockFree(t *testing.T) {
+	t.Helper()
+	if !lockAcquiredWithin(nvmeSelfHealingSessionLock, 2*time.Second) {
+		t.Error("the NVMe session lock was held")
+	}
 }
 
 func TestDisconnectNVMeSubsystemIfNeeded_PublishedNamespacePresent_NoDisconnect(t *testing.T) {
@@ -481,37 +575,136 @@ func TestDisconnectNVMeSubsystemIfNeeded_PublishedNamespacePresent_NoDisconnect(
 
 // Once no published sessions remain, host namespace identity is the tie-breaker: another namespace
 // means a concurrent NodeStage still owns the subsystem, while no other namespace permits disconnect.
+// When the host's namespaces cannot be listed, the decision is left to DisconnectIfNoLivePath, which
+// disconnects only when no namespace device is in use, instead of disconnecting blindly.
 func TestDisconnectNVMeSubsystemIfNeeded_NoPublishedNamespaces_HostNamespacesDecide(t *testing.T) {
 	tests := map[string]struct {
 		otherNamespaces     bool
 		otherNamespacesErr  error
 		wantDisconnectCalls int
+		wantResetCalls      int
 	}{
-		"another namespace still attached on host": {otherNamespaces: true, wantDisconnectCalls: 0},
+		"another namespace still attached on host": {otherNamespaces: true},
 		"only our own namespace attached":          {wantDisconnectCalls: 1},
 		"host namespaces unreadable": {
-			otherNamespacesErr:  errors.New("failed to enumerate namespaces"),
-			wantDisconnectCalls: 1,
+			otherNamespacesErr: errors.New("failed to enumerate namespaces"),
+			wantResetCalls:     1,
 		},
 	}
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			withCleanPublishedNVMeSessions(t)
-			core, _ := newTestCore(t)
+			core, mocks := newTestCore(t)
 			pi := samplePublishInfo(NVMe)
 			fakeSubsys := &fakeNVMeSubsystem{
 				otherNamespaces:    test.otherNamespaces,
 				otherNamespacesErr: test.otherNamespacesErr,
+			}
+			if test.otherNamespacesErr != nil {
+				// The subsystem is read again under the lock; that read failing keeps the first snapshot.
+				mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), pi.NVMeSubsystemNQN).Return(nil, errors.New("read failed"))
 			}
 
 			err := core.disconnectNVMeSubsystemIfNeeded(context.Background(), fakeSubsys, pi)
 
 			require.NoError(t, err)
 			assert.Equal(t, test.wantDisconnectCalls, fakeSubsys.disconnectCalls)
+			assert.Equal(t, test.wantResetCalls, fakeSubsys.resetCalls)
 			assert.Equal(t, pi.NVMeNamespaceUUID, fakeSubsys.queriedNsUUID)
 		})
 	}
+}
+
+// A failed attach is rolled back the same way: when the host's namespaces cannot be listed, the subsystem
+// is only disconnected if no namespace device is in use.
+func TestDisconnectNVMeSubsystemForAttachCleanup_HostNamespacesUnreadable_LeavesDecisionToInUseCheck(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(NVMe)
+	fakeSubsys := &fakeNVMeSubsystem{otherNamespacesErr: errors.New("nvme paths are down, couldn't enumerate namespaces")}
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), pi.NVMeSubsystemNQN).Return(nil, errors.New("read failed"))
+
+	err := core.disconnectNVMeSubsystemForAttachCleanup(context.Background(), fakeSubsys, pi)
+
+	require.NoError(t, err)
+	assert.Zero(t, fakeSubsys.disconnectCalls)
+	assert.Equal(t, 1, fakeSubsys.resetCalls)
+}
+
+func TestDisconnectNVMeSubsystemIfNeeded_HostNamespacesUnreadable_InUseCheckErrorPropagates(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(NVMe)
+	fakeSubsys := &fakeNVMeSubsystem{
+		otherNamespacesErr: errors.New("failed to enumerate namespaces"),
+		resetErr:           errors.New("nvme disconnect failed"),
+	}
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), pi.NVMeSubsystemNQN).Return(nil, errors.New("read failed"))
+
+	err := core.disconnectNVMeSubsystemIfNeeded(context.Background(), fakeSubsys, pi)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nvme disconnect failed")
+	assert.Zero(t, fakeSubsys.disconnectCalls)
+}
+
+// When the namespaces cannot be listed from the snapshot taken before the locks were held, the subsystem is read
+// again. A subsystem the host no longer has any controllers for needs no disconnect, and nothing is decided on the
+// stale snapshot.
+func TestDisconnectNVMeSubsystemIfNeeded_HostNamespacesUnreadable_SubsystemGoneOnReread(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(NVMe)
+	fakeSubsys := &fakeNVMeSubsystem{otherNamespacesErr: errors.New("failed to enumerate namespaces")}
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), pi.NVMeSubsystemNQN).Return(nil, errors.NotFoundError("gone"))
+
+	err := core.disconnectNVMeSubsystemIfNeeded(context.Background(), fakeSubsys, pi)
+
+	require.NoError(t, err)
+	assert.Zero(t, fakeSubsys.disconnectCalls)
+	assert.Zero(t, fakeSubsys.resetCalls)
+}
+
+// All paths being down is a property of the snapshot already held, so it is not read again: the in-use check
+// decides at once.
+func TestDisconnectNVMeSubsystemIfNeeded_NoLivePath_DoesNotRereadSubsystem(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, _ := newTestCore(t)
+	pi := samplePublishInfo(NVMe)
+	fakeSubsys := &fakeNVMeSubsystem{otherNamespacesErr: nvme.ErrNoLivePath}
+	// GetNVMeSubsystem is not expected on the node.
+
+	err := core.disconnectNVMeSubsystemIfNeeded(context.Background(), fakeSubsys, pi)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, fakeSubsys.resetCalls)
+	assert.Zero(t, fakeSubsys.disconnectCalls)
+}
+
+// When the first listing failed on a stale snapshot, the namespaces are listed again on the fresh subsystem and
+// that answer decides: another namespace on the host means no disconnect.
+func TestDisconnectNVMeSubsystemIfNeeded_HostNamespacesUnreadable_RereadFindsOtherNamespace(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("lists namespaces from sysfs, which only the linux implementation does")
+	}
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(NVMe)
+	fakeSubsys := &fakeNVMeSubsystem{otherNamespacesErr: errors.New("failed to enumerate namespaces")}
+
+	const subsystemDir = "/sys/class/nvme-subsystem/nvme-subsys0"
+	fs := afero.NewMemMapFs()
+	require.NoError(t, afero.WriteFile(fs, subsystemDir+"/nvme0n1/uuid", []byte("some-other-namespace\n"), 0o600))
+	fresh := nvme.NewNVMeSubsystemDetailed(pi.NVMeSubsystemNQN, subsystemDir,
+		[]nvme.Path{{Name: "nvme0", State: nvme.PathStateLive}}, nil, fs)
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), pi.NVMeSubsystemNQN).Return(fresh, nil)
+
+	err := core.disconnectNVMeSubsystemIfNeeded(context.Background(), fakeSubsys, pi)
+
+	require.NoError(t, err)
+	assert.Zero(t, fakeSubsys.disconnectCalls)
+	assert.Zero(t, fakeSubsys.resetCalls, "the in-use fallback runs only when the re-read also fails")
 }
 
 func TestDisconnectNVMeSubsystemForAttachCleanup_SkipsWhenOtherNamespacePresent(t *testing.T) {

@@ -24,12 +24,35 @@ const TransportAddressEqualTo = "traddr="
 // to carry I/O. Any other value means the path exists but is not usable.
 const PathStateLive = "live"
 
+// The remaining values are the other states the kernel reports in a path's state file. A path in any
+// of them is not able to carry I/O.
+const (
+	// PathStateNew is a controller that has been allocated but has not finished connecting.
+	PathStateNew = "new"
+	// PathStateConnecting is a controller that is establishing, or re-establishing, its connection. With
+	// `ctrl-loss-tmo -1` the kernel keeps retrying it for as long as the controller exists.
+	PathStateConnecting = "connecting"
+	// PathStateResetting is a controller that is being reset and reconnected by the kernel.
+	PathStateResetting = "resetting"
+	// PathStateDeleting is a controller that is being removed.
+	PathStateDeleting = "deleting"
+	// PathStateDeletingNoIO is a controller that is being removed and has already stopped serving I/O.
+	PathStateDeletingNoIO = "deleting (no IO)"
+	// PathStateDead is a controller that failed and will not be recovered by the kernel.
+	PathStateDead = "dead"
+)
+
 // NVMeListCmdTimeoutInSeconds is the default timeout supplied to NVMe cli command.
 const NVMeListCmdTimeoutInSeconds = 10
 
-// NVMeDisconnectPathTimeoutInSeconds bounds the removal of a single subsystem path, which runs on
-// the self-healing timer and so must not be able to stall the sweep behind it.
-const NVMeDisconnectPathTimeoutInSeconds = 10
+// NVMeConnectTimeoutInSeconds bounds `nvme connect`. A connect to a data LIF that is up takes well under a
+// second, so this only matters when the LIF is down or unreachable.
+const NVMeConnectTimeoutInSeconds = 30
+
+// NVMeDisconnectTimeoutInSeconds bounds every `nvme disconnect`, whether it removes a whole subsystem
+// or a single path. Callers hold the subsystem lock and some also hold the session lock or run on the
+// self-healing timer, so a disconnect that never returns must not be able to stall the work behind it.
+const NVMeDisconnectTimeoutInSeconds = 10
 
 type NVMeDevices struct {
 	Devices []NVMeDevice `json:"ONTAPdevices"`
@@ -135,6 +158,7 @@ type NVMeSubsystemInterface interface {
 	MissingNetworkPaths(targetIPs []string) []string
 	Connect(ctx context.Context, nvmeTargetIps []string, connectOnly bool) error
 	Disconnect(ctx context.Context) error
+	DisconnectIfNoLivePath(ctx context.Context) error
 	HasNamespacesOtherThan(ctx context.Context, nsUUID string) (bool, error)
 	IsNetworkPathPresent(ip string) bool
 	ConnectSubsystemToHost(ctx context.Context, IP string) error
@@ -167,6 +191,7 @@ type NVMeInterface interface {
 	NVMeActiveOnHost(ctx context.Context) (bool, error)
 	GetHostNqn(ctx context.Context) (string, error)
 	NewNVMeSubsystem(ctx context.Context, subsNqn string) NVMeSubsystemInterface
+	DisconnectSubsystemIfNoLivePath(ctx context.Context, subsNqn string) error
 	AddPublishedNVMeSession(pubSessions *NVMeSessions, publishInfo *models.VolumePublishInfo)
 	RemovePublishedNVMeSession(pubSessions *NVMeSessions, subNQN, nsUUID string) bool
 	PopulateCurrentNVMeSessions(ctx context.Context, currSessions *NVMeSessions) error

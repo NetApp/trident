@@ -60,6 +60,7 @@ func TestAttachISCSIVolume_InitialPassphraseUpdateErrorSkipsFormat(t *testing.T)
 }
 
 func TestAttachNVMeVolume_RecordsInitialPassphraseBeforeFormat(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
 	publishInfo.LUKSEncryption = "true"
@@ -68,6 +69,7 @@ func TestAttachNVMeVolume_RecordsInitialPassphraseBeforeFormat(t *testing.T) {
 		"luks-passphrase-name": "name-a",
 	}
 
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(nil)
 	gomock.InOrder(
 		mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo),
 		mocks.NVMe.EXPECT().AttachNVMeVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil),
@@ -117,7 +119,9 @@ func TestAttachNVMeVolume_PostMountErrorKeepsSessionAndSkipsDisconnect(t *testin
 	mocks.NVMe.EXPECT().EnsureVolumeFormattedAndMounted(
 		gomock.Any(), publishInfo.InternalID, "", publishInfo, true, true,
 	).Return(nil)
-	// RemovePublishedNVMeSession and NewNVMeSubsystem are intentionally not expected.
+	// DisconnectSubsystemIfNoLivePath is expected once, for the reset before the first attach. A second lookup would
+	// mean the cleanup path ran, and RemovePublishedNVMeSession is intentionally not expected.
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(nil)
 
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
 

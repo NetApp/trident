@@ -15,6 +15,7 @@ import (
 	"github.com/netapp/trident/internal/crypto"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
+	"github.com/netapp/trident/utils/nvme"
 )
 
 // This file's tests must not use t.Parallel(); see core_test.go for why.
@@ -128,6 +129,63 @@ func TestCore_Graft_NVMeSuccess(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	assert.Equal(t, req.NVMeTargetIPs, resp.NVMeTargetIPs)
+}
+
+// Graft publishes a session for the subsystem, so it must hold the subsystem's operation lock from
+// the connect through the publish; see publishedNVMeSessions.
+func TestCore_Graft_NVMeHoldsSubsystemLockAcrossConnectAndPublish(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10"}
+	nqn := trackingInfo.NVMeSubsystemNQN
+	req := GraftRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.NVMe.EXPECT().AttachNVMeVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *models.VolumePublishInfo, time.Duration) error {
+			assertNVMeSubsystemLockHeld(t, nqn)
+			return nil
+		})
+	mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).Return(nil)
+	mocks.NVMe.EXPECT().AddPublishedNVMeSession(&publishedNVMeSessions, gomock.Any()).
+		Do(func(*nvme.NVMeSessions, *models.VolumePublishInfo) {
+			assertNVMeSubsystemLockHeld(t, nqn)
+		})
+
+	_, err := core.Graft(context.Background(), "vol1", req)
+
+	require.NoError(t, err)
+}
+
+func TestCore_Graft_NVMeSubsystemLockTimeoutLeavesSessionsUnchanged(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10"}
+	req := GraftRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+
+	useShortNodeLockTimeout(t)
+	// Only the subsystem lock is contended, so the failure proves that graft takes it.
+	holdLock(t, nvmeSubsystemOperationLockID(trackingInfo.NVMeSubsystemNQN), nodeLockHoldTime)
+
+	// Only the tracking info is read: no connect, no tracking update and no session is published.
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+
+	resp, err := core.Graft(context.Background(), "vol1", req)
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.True(t, errors.IsMaxWaitExceededError(err))
+	assert.True(t, publishedNVMeSessions.IsEmpty())
 }
 
 func TestCore_Graft_NVMeTargetIPsOnlyUsesTrackedIdentity(t *testing.T) {

@@ -77,6 +77,12 @@ func (s *NVMeSubsystem) GetNVMeDeviceAt(ctx context.Context, nsUUID string) (*NV
 	return nil, errors.UnsupportedError("GetNVMeDeviceAt is not supported for windows")
 }
 
+func (s *NVMeSubsystem) hasInUseNamespaceDevice(ctx context.Context) (bool, error) {
+	Logc(ctx).Debug(">>>> nvme_windows.hasInUseNamespaceDevice")
+	defer Logc(ctx).Debug("<<<< nvme_windows.hasInUseNamespaceDevice")
+	return false, errors.UnsupportedError("hasInUseNamespaceDevice is not supported for windows")
+}
+
 func (s *NVMeSubsystem) HasNamespacesOtherThan(ctx context.Context, nsUUID string) (bool, error) {
 	Logc(ctx).Debug(">>>> nvme_windows.HasNamespacesOtherThan")
 	defer Logc(ctx).Debug("<<<< nvme_windows.HasNamespacesOtherThan")

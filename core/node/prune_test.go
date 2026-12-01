@@ -176,6 +176,132 @@ func TestCore_Prune_NVMeSuccess(t *testing.T) {
 	assert.Equal(t, req.NVMeTargetIPs, resp.NVMeTargetIPs)
 }
 
+// Prune publishes a session for the subsystem, so it must hold the subsystem's operation lock; see
+// publishedNVMeSessions.
+func TestCore_Prune_NVMeHoldsSubsystemLock(t *testing.T) {
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+	nqn := trackingInfo.NVMeSubsystemNQN
+	req := PruneRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.11"}
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), nqn).
+		DoAndReturn(func(context.Context, string) (*nvme.NVMeSubsystem, error) {
+			assertNVMeSubsystemLockHeld(t, nqn)
+			return &nvme.NVMeSubsystem{}, nil
+		})
+	mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).Return(nil)
+	mocks.NVMe.EXPECT().AddPublishedNVMeSession(&publishedNVMeSessions, gomock.Any()).
+		Do(func(*nvme.NVMeSessions, *models.VolumePublishInfo) {
+			assertNVMeSubsystemLockHeld(t, nqn)
+		})
+
+	_, err := core.Prune(context.Background(), "vol1", req)
+
+	require.NoError(t, err)
+}
+
+// The session lock is global, so prune holds it only for the session edit. The host work, a sysfs scan and an
+// `nvme disconnect` per pruned path, runs under the subsystem lock alone.
+func TestCore_Prune_NVMeHoldsSessionLockOnlyForTheSessionEdit(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+	nqn := trackingInfo.NVMeSubsystemNQN
+	req := PruneRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.11"}
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), nqn).
+		DoAndReturn(func(context.Context, string) (*nvme.NVMeSubsystem, error) {
+			assertNVMeSubsystemLockHeld(t, nqn)
+			assertNVMeSessionLockFree(t)
+			return &nvme.NVMeSubsystem{}, nil
+		})
+	mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).
+		DoAndReturn(func(context.Context, string, *models.VolumePublishInfo) error {
+			assertNVMeSubsystemLockHeld(t, nqn)
+			assertNVMeSessionLockFree(t)
+			return nil
+		})
+	mocks.NVMe.EXPECT().AddPublishedNVMeSession(&publishedNVMeSessions, gomock.Any()).
+		Do(func(*nvme.NVMeSessions, *models.VolumePublishInfo) {
+			assertNVMeSubsystemLockHeld(t, nqn)
+			assertNVMeSessionLockHeld(t)
+		})
+
+	_, err := core.Prune(context.Background(), "vol1", req)
+
+	require.NoError(t, err)
+}
+
+// If the session lock cannot be taken once the paths are pruned, the session is left as it was. The prune is
+// repeated by its caller, and pruning again changes nothing.
+func TestCore_Prune_NVMeSessionLockTimeoutAfterPruningLeavesSessionUnchanged(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+	req := PruneRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.11"}
+
+	useShortNodeLockTimeout(t)
+	// Only the session lock is contended, so the subsystem lock and the host work succeed.
+	holdLock(t, nvmeSelfHealingSessionLock, nodeLockHoldTime)
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.NVMe.EXPECT().GetNVMeSubsystem(gomock.Any(), trackingInfo.NVMeSubsystemNQN).Return(&nvme.NVMeSubsystem{}, nil)
+	mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).Return(nil)
+	// AddPublishedNVMeSession is not expected: the session is not edited without its lock.
+
+	resp, err := core.Prune(context.Background(), "vol1", req)
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.True(t, errors.IsMaxWaitExceededError(err))
+	assert.True(t, publishedNVMeSessions.IsEmpty())
+	assert.True(t, lockAcquiredWithin(nvmeSubsystemOperationLockID(trackingInfo.NVMeSubsystemNQN), 2*time.Second),
+		"the subsystem lock leaked")
+}
+
+func TestCore_Prune_NVMeSubsystemLockTimeoutLeavesSessionsUnchanged(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(NVMe)
+	trackingInfo.NVMeTargetIPs = []string{"192.0.2.10", "192.0.2.11"}
+	req := PruneRequest{
+		Protocol:         tridentconfig.Block,
+		VolumeAccessInfo: trackingInfo.VolumePublishInfo.VolumeAccessInfo,
+	}
+	req.NVMeTargetIPs = []string{"192.0.2.11"}
+
+	useShortNodeLockTimeout(t)
+	// Only the subsystem lock is contended, so the failure proves that prune takes it.
+	holdLock(t, nvmeSubsystemOperationLockID(trackingInfo.NVMeSubsystemNQN), nodeLockHoldTime)
+
+	// Only the tracking info is read: no path is pruned, nothing is recorded and no session is published.
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+
+	resp, err := core.Prune(context.Background(), "vol1", req)
+
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.True(t, errors.IsMaxWaitExceededError(err))
+	assert.True(t, publishedNVMeSessions.IsEmpty())
+}
+
 func TestCore_Prune_NVMeTargetIPsOnlyAppliesDesiredIPs(t *testing.T) {
 	core, mocks := newTestCore(t)
 	trackingInfo := sampleTrackingInfo(NVMe)

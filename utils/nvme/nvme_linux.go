@@ -19,12 +19,14 @@ import (
 	sa "github.com/netapp/trident/storage_attribute"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/exec"
+	"github.com/netapp/trident/utils/mount"
 )
 
 var (
-	transport    = "tcp"
-	nvmeNQNRegex = regexp.MustCompile(`^nvme([0-9]+)n([0-9]+)$`)
-	nvmeRegex    = regexp.MustCompile(`^nvme([0-9]+)$`)
+	transport          = "tcp"
+	nvmeNQNRegex       = regexp.MustCompile(`^nvme([0-9]+)n([0-9]+)$`)
+	nvmeRegex          = regexp.MustCompile(`^nvme([0-9]+)$`)
+	nvmePartitionRegex = regexp.MustCompile(`^(nvme[0-9]+n[0-9]+)p[0-9]+$`)
 
 	beforeNVMeDisconnect = fiji.Register("beforeNVMeDisconnect", "nvme_linux")
 )
@@ -33,6 +35,9 @@ const (
 	NVME_PATH  = "/sys/class/nvme-subsystem"
 	SUBSYSNQN  = "/subsysnqn"
 	nvmeTCPDir = "/sys/module/nvme_tcp"
+
+	procMountInfoPath = "/proc/self/mountinfo"
+	sysBlockPath      = "/sys/block"
 )
 
 // GetHostNqn returns the Nqn string of the k8s node.
@@ -179,8 +184,10 @@ func (s *NVMeSubsystem) ConnectSubsystemToHost(ctx context.Context, IP string) e
 	defer Logc(ctx).Debug("<<<< nvme_linux.ConnectSubsystemToHost")
 
 	// Specifying value of "l" (ctrl-loss-tmo) to -1 makes the NVMe session undroppable even if the IP goes down for infinity.
-	_, err := s.command.Execute(ctx, "nvme", "connect", "-t", "tcp", "-n", s.NQN, "-a", IP,
-		"-s", "4420", "-l", "-1")
+	// The connect is bounded because callers can hold the subsystem lock across it, and a data LIF that is down
+	// would otherwise hold that lock for as long as the kernel keeps trying to reach it.
+	_, err := s.command.ExecuteWithTimeout(ctx, "nvme", NVMeConnectTimeoutInSeconds*time.Second, false,
+		"connect", "-t", "tcp", "-n", s.NQN, "-a", IP, "-s", "4420", "-l", "-1")
 	if err != nil {
 		Logc(ctx).WithError(err).Errorf("Failed to connect subsystem %s to host.", s.NQN)
 		return fmt.Errorf("failed to connect subsystem %s to %s; %v", s.NQN, IP, err)
@@ -194,14 +201,25 @@ func (s *NVMeSubsystem) DisconnectSubsystemFromHost(ctx context.Context) error {
 	Logc(ctx).Debug(">>>> nvme_linux.DisconnectSubsystemFromHost")
 	defer Logc(ctx).Debug("<<<< nvme_linux.DisconnectSubsystemFromHost")
 
+	return s.runDisconnect(ctx, fmt.Sprintf("subsystem %s", s.NQN), "-n", s.NQN)
+}
+
+// runDisconnect runs `nvme disconnect`, bounded by NVMeDisconnectTimeoutInSeconds, for a subsystem
+// (`-n <NQN>`) or a single controller (`-d <controller>`).
+//
+// At the deadline the process is killed, but a controller deletion that already started still completes
+// in the kernel, so later callers can see that controller as deleting. A timed-out subsystem disconnect
+// can stop before reaching every controller; the next disconnect removes the rest.
+func (s *NVMeSubsystem) runDisconnect(ctx context.Context, description string, selector ...string) error {
 	if err := beforeNVMeDisconnect.Inject(); err != nil {
 		return err
 	}
 
-	_, err := s.command.Execute(ctx, "nvme", "disconnect", "-n", s.NQN)
-	if err != nil {
-		Logc(ctx).WithError(err).Errorf("Failed to disconnect subsystem %s.", s.NQN)
-		return fmt.Errorf("failed to disconnect subsystem %s; %v", s.NQN, err)
+	args := append([]string{"disconnect"}, selector...)
+	if _, err := s.command.ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+		false, args...); err != nil {
+		Logc(ctx).WithError(err).Errorf("Failed to disconnect %s.", description)
+		return fmt.Errorf("failed to disconnect %s; %v", description, err)
 	}
 
 	return nil
@@ -217,26 +235,156 @@ func (s *NVMeSubsystem) DisconnectPathFromHost(ctx context.Context, path Path) e
 	Logc(ctx).Debug(">>>> nvme_linux.DisconnectPathFromHost")
 	defer Logc(ctx).Debug("<<<< nvme_linux.DisconnectPathFromHost")
 
-	if err := beforeNVMeDisconnect.Inject(); err != nil {
-		return err
-	}
-
 	controller := filepath.Base(path.Name)
 	if controller == "" || controller == "." || controller == string(filepath.Separator) {
 		return fmt.Errorf("could not determine the controller name from path %s", path.Name)
 	}
 
-	// Bounded, unlike the connect and whole-subsystem disconnect beside it, because this runs on
-	// the self-healing timer: a command that never returns would stall every later subsystem in
-	// the sweep, and failing here is harmless since the path is simply retried next time.
-	_, err := s.command.ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectPathTimeoutInSeconds*time.Second,
-		false, "disconnect", "-d", controller)
+	return s.runDisconnect(ctx, fmt.Sprintf("path %s of subsystem %s", controller, s.NQN), "-d", controller)
+}
+
+// hasInUseNamespaceDevice reports whether any namespace device of the subsystem, or one of its
+// partitions, is mounted or is held by another device such as a device-mapper or LUKS mapping.
+// Disconnecting the subsystem would pull such a device out from under whatever uses it. Use is
+// reported, rather than left undetermined, only when every device's identity and every holders
+// directory could be read.
+func (s *NVMeSubsystem) hasInUseNamespaceDevice(ctx context.Context) (bool, error) {
+	Logc(ctx).Trace(">>>> nvme_linux.hasInUseNamespaceDevice")
+	defer Logc(ctx).Trace("<<<< nvme_linux.hasInUseNamespaceDevice")
+
+	entries, err := afero.ReadDir(s.osFs, s.Name)
 	if err != nil {
-		Logc(ctx).WithError(err).Errorf("Failed to disconnect path %s of subsystem %s.", controller, s.NQN)
-		return fmt.Errorf("failed to disconnect path %s of subsystem %s; %v", controller, s.NQN, err)
+		return false, fmt.Errorf("failed to read subsystem directory %s; %w", s.Name, err)
+	}
+	var devices []string
+	for _, entry := range entries {
+		if !nvmeNQNRegex.MatchString(entry.Name()) {
+			continue
+		}
+		namespaceDevices, err := blockDeviceWithPartitions(s.osFs, entry.Name())
+		if err != nil {
+			return false, err
+		}
+		devices = append(devices, namespaceDevices...)
+	}
+	if len(devices) == 0 {
+		return false, nil
 	}
 
-	return nil
+	// Holders are cheap to read, and often settle the answer, so they are checked before the mount table.
+	for _, device := range devices {
+		holders, err := afero.ReadDir(s.osFs, blockDeviceSysfsDir(device)+"/holders")
+		if err != nil && !os.IsNotExist(err) {
+			return false, fmt.Errorf("failed to read the holders of %s; %w", device, err)
+		}
+		if len(holders) > 0 {
+			return true, nil
+		}
+	}
+
+	// The mount table of a node can have thousands of lines, so it is read and parsed once for all devices.
+	mountInfo, err := afero.ReadFile(s.osFs, procMountInfoPath)
+	if err != nil {
+		return false, fmt.Errorf("failed to read %s; %w", procMountInfoPath, err)
+	}
+	mountedDevNums, boundDeviceNodes, err := parseMountInfo(mountInfo)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse %s; %w", procMountInfoPath, err)
+	}
+
+	for _, device := range devices {
+		if boundDeviceNodes[device] {
+			return true, nil
+		}
+		devNum, err := blockDeviceNumber(s.osFs, device)
+		if err != nil {
+			return false, fmt.Errorf("failed to determine the device number of %s; %w", device, err)
+		}
+		if mountedDevNums[devNum] {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// blockDeviceSysfsDir returns the /sys/block directory of a whole namespace device, such as
+// nvme0n1, or of one of its partitions, such as nvme0n1p1.
+func blockDeviceSysfsDir(device string) string {
+	namespace := nvmeNamespaceOfPartition(device)
+	if namespace == device {
+		return sysBlockPath + "/" + device
+	}
+	return sysBlockPath + "/" + namespace + "/" + device
+}
+
+// nvmeNamespaceOfPartition returns the whole namespace device that a partition device, such as
+// nvme0n1p1, belongs to, or device unchanged when it is already a whole namespace device.
+func nvmeNamespaceOfPartition(device string) string {
+	if m := nvmePartitionRegex.FindStringSubmatch(device); m != nil {
+		return m[1]
+	}
+	return device
+}
+
+// blockDeviceWithPartitions returns a namespace device, such as nvme0n1, followed by its partitions, such as
+// nvme0n1p1, as found under its /sys/block directory. It returns nothing for a namespace device that was
+// removed after the subsystem was listed, since nothing uses it any more.
+func blockDeviceWithPartitions(fs afero.Fs, namespace string) ([]string, error) {
+	entries, err := afero.ReadDir(fs, sysBlockPath+"/"+namespace)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s; %w", sysBlockPath+"/"+namespace, err)
+	}
+	devices := []string{namespace}
+	for _, entry := range entries {
+		if entry.IsDir() && nvmeNamespaceOfPartition(entry.Name()) == namespace {
+			devices = append(devices, entry.Name())
+		}
+	}
+	return devices, nil
+}
+
+// blockDeviceNumber returns the major:minor device number of a block device, read from its sysfs
+// "dev" file, as found in /proc/self/mountinfo.
+func blockDeviceNumber(fs afero.Fs, device string) (string, error) {
+	devNum, err := afero.ReadFile(fs, blockDeviceSysfsDir(device)+"/dev")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(devNum)), nil
+}
+
+// parseMountInfo reads the mount table in /proc/self/mountinfo format, via the same parser the mount
+// package uses, and returns the major:minor device numbers of every non-devtmpfs mount, and the names
+// of device nodes, such as nvme0n1, that are bind mounted directly out of devtmpfs, as used for raw
+// block volumes. A regular or bind mount of a device, however it is named or aliased on the mount's
+// own command line, carries the real device's major:minor number in the mount table itself, so
+// aliases such as /dev/disk/by-id/... need no resolution.
+func parseMountInfo(mountInfo []byte) (mountedDevNums, boundDeviceNodes map[string]bool, err error) {
+	mounts, err := mount.ParseProcMountInfo(mountInfo)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	mountedDevNums = make(map[string]bool)
+	boundDeviceNodes = make(map[string]bool)
+	for _, mp := range mounts {
+		if mp.FsType == "devtmpfs" {
+			// The devtmpfs filesystem's own device number does not identify the device nodes inside
+			// it, so a bind mount of one, such as for a raw block volume, is matched by its root path
+			// instead. The devtmpfs mounted at /dev itself has the root "/".
+			if deviceNode := strings.TrimPrefix(mp.Root, "/"); deviceNode != "" {
+				boundDeviceNodes[deviceNode] = true
+			}
+			continue
+		}
+		mountedDevNums[mp.DeviceId] = true
+	}
+
+	return mountedDevNums, boundDeviceNodes, nil
 }
 
 // GetNamespaceCountForSubsDevice returns the number of namespaces present in a given subsystem device.
@@ -260,6 +408,10 @@ func (nh *NVMeHandler) GetNVMeSubsystem(ctx context.Context, nqn string) (*NVMeS
 
 	sub := NewNVMeSubsystem(nqn, nh.command, nh.osFs)
 	subsystemDirs, err := afero.ReadDir(nh.osFs, NVME_PATH)
+	if os.IsNotExist(err) {
+		// The kernel has not registered any NVMe subsystem yet, so there is none to find.
+		return sub, errors.NotFoundError("nvme subsystems directory %s not found", NVME_PATH)
+	}
 	if err != nil {
 		return sub, fmt.Errorf("failed to open nvme subsystems directory: %v", err)
 	}
@@ -271,6 +423,10 @@ func (nh *NVMeHandler) GetNVMeSubsystem(ctx context.Context, nqn string) (*NVMeS
 
 		// Example of subsysnqn file : nqn.1992-08.com.netapp:sn.6628417f7bec11ef9bf2005056b3e634:subsystem.scspa3014048001-b06e4d9a-6817-446b-8dc6-e819c100f935
 		fileBytes, err := afero.ReadFile(nh.osFs, subsystemNqnPath)
+		if os.IsNotExist(err) {
+			// The subsystem was removed after the directory was listed; it cannot be the one sought.
+			continue
+		}
 		if err != nil {
 			return sub, fmt.Errorf("failed to read subsystem nqn: %v", err)
 		}
@@ -312,6 +468,12 @@ func GetNVMeSubsystemPaths(ctx context.Context, fs afero.Fs, subsystemDirPath st
 		if nvmeRegex.MatchString(subsystemDirContent.Name()) {
 			path := Path{Name: subsystemDirPath + "/" + subsystemDirContent.Name()}
 			if err := updateNVMeSubsystemPathAttributes(ctx, fs, &path); err != nil {
+				if os.IsNotExist(err) {
+					// The controller was removed after it was listed, so it is not a path of the subsystem
+					// any more. Failing here would hide the controllers that remain.
+					Logc(ctx).WithField("path", path.Name).Debug("Skipping a subsystem path that no longer exists.")
+					continue
+				}
 				return paths, fmt.Errorf("failed to get path, %v", err)
 			}
 
@@ -330,19 +492,26 @@ func updateNVMeSubsystemPathAttributes(ctx context.Context, fs afero.Fs, path *P
 		return errors.New("path is nil")
 	}
 	var err error
+	// A file that does not exist means the controller is being removed, which the caller handles. Any other
+	// failure to read it is unexpected.
+	logReadError := func(err error, message string) {
+		if !os.IsNotExist(err) {
+			Logc(ctx).WithError(err).Error(message)
+		}
+	}
 	// Example of state: live
 	if path.State, err = getSessionFileContent("state", path.Name, fs); err != nil {
-		Logc(ctx).WithError(err).Error("state is nil")
+		logReadError(err, "state is nil")
 		return err
 	}
 	// Example of address: traddr=fd20:8b1e:b258:2014:9c83:2d91:44a:b618,trsvcid=4420
 	if path.Address, err = getSessionFileContent("address", path.Name, fs); err != nil {
-		Logc(ctx).WithError(err).Error("address is nil")
+		logReadError(err, "address is nil")
 		return err
 	}
 	// Example of transport: tcp
 	if path.Transport, err = getSessionFileContent("transport", path.Name, fs); err != nil {
-		Logc(ctx).WithError(err).Error("transport is nil")
+		logReadError(err, "transport is nil")
 		return err
 	}
 	return nil
@@ -395,7 +564,7 @@ func (s *NVMeSubsystem) HasNamespacesOtherThan(ctx context.Context, nsUUID strin
 	defer Logc(ctx).Trace("<<<< nvme_linux.HasNamespacesOtherThan")
 
 	if !s.hasLivePath() {
-		return false, errors.New("nvme paths are down, couldn't enumerate namespaces")
+		return false, ErrNoLivePath
 	}
 
 	pathContents, err := afero.ReadDir(s.osFs, s.Name)

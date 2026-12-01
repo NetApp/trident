@@ -19,6 +19,7 @@ import (
 	"github.com/netapp/trident/mocks/mock_utils/mock_filesystem"
 	"github.com/netapp/trident/mocks/mock_utils/mock_mount"
 	"github.com/netapp/trident/utils/devices"
+	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/exec"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/models"
@@ -230,33 +231,38 @@ func TestGetNVMeSubsystemList(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// expectConnect expects one `nvme connect` of the subsystem to the data LIF, which returns err.
+func expectConnect(command *mockexec.MockCommand, nqn, dataLIF string, err error) {
+	command.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", NVMeConnectTimeoutInSeconds*time.Second, false,
+		"connect", "-t", "tcp", "-n", nqn, "-a", dataLIF, "-s", "4420", "-l", "-1").Return([]byte{}, err)
+}
+
 func TestConnectSubsystemToHost(t *testing.T) {
 	// Test1: Success - Able to connect to subsystem
 	ctx := context.Background()
 	mockCtrl := gomock.NewController(t)
 	mockCommand := mockexec.NewMockCommand(mockCtrl)
-	mockCommand.EXPECT().Execute(ctx, "nvme", "connect", "-t", "tcp", "-n", gomock.Any(),
-		"-a", gomock.Any(), "-s", "4420", "-l", "-1").Return([]byte(""), nil)
+	expectConnect(mockCommand, "fakeNqn", "fakeDataLif", nil)
 	subsystem := NewNVMeSubsystem("fakeNqn", mockCommand, nil)
 	err := subsystem.ConnectSubsystemToHost(ctx, "fakeDataLif")
 
 	assert.NoError(t, err)
 
 	// Test2: Error - Unable to connect to subsystem
-	mockCommand.EXPECT().Execute(ctx, "nvme", "connect", "-t", "tcp", "-n", gomock.Any(),
-		"-a", gomock.Any(), "-s", "4420", "-l", "-1").Return([]byte(""), errors.New("Error connecting to subsystem"))
+	expectConnect(mockCommand, "fakeNqn", "fakeDataLif", errors.New("Error connecting to subsystem"))
 	err = subsystem.ConnectSubsystemToHost(ctx, "fakeDataLif")
 
 	assert.Error(t, err)
 }
 
 func TestDisconnectSubsystemFromHost(t *testing.T) {
-	// Test1: Success - Able to disconnect from subsystem
+	// Test1: Success - Able to disconnect from subsystem. The command is bounded like every other
+	// disconnect.
 	ctx := context.Background()
 	mockCtrl := gomock.NewController(t)
 	mockCommand := mockexec.NewMockCommand(mockCtrl)
-	mockCommand.EXPECT().Execute(ctx, "nvme", "disconnect",
-		"-n", gomock.Any()).Return([]byte(""), nil)
+	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+		false, "disconnect", "-n", "fakeNqn").Return([]byte(""), nil)
 
 	subsystem := NewNVMeSubsystem("fakeNqn", mockCommand, nil)
 	err := subsystem.Disconnect(ctx)
@@ -264,12 +270,305 @@ func TestDisconnectSubsystemFromHost(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Test2: Error - Unable to disconnect from subsystem
-	mockCommand.EXPECT().Execute(ctx, "nvme", "disconnect",
-		"-n", gomock.Any()).Return([]byte(""), errors.New("Error disconnecting subsytem"))
+	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+		false, "disconnect", "-n", "fakeNqn").Return([]byte(""), errors.New("Error disconnecting subsytem"))
 
 	err = subsystem.Disconnect(ctx)
 
 	assert.Error(t, err)
+}
+
+func TestDisconnectIfNoLivePath(t *testing.T) {
+	ctx := context.Background()
+
+	connecting := []Path{{Name: "nvme0", State: PathStateConnecting}, {Name: "nvme1", State: PathStateConnecting}}
+
+	tests := map[string]struct {
+		paths []Path
+		// host describes what is on the host: namespace devices, the devices that hold them, and the mount table.
+		// An empty mountInfo means the mount table cannot be read, and noSubsystemDir that the subsystem
+		// directory is gone.
+		host          fakeHost
+		disconnectErr error
+		expectCommand bool
+		expectErr     bool
+	}{
+		"no paths runs no command": {
+			paths: nil,
+		},
+		"a live path runs no command": {
+			paths: []Path{
+				{Name: "nvme0", State: PathStateLive},
+				{Name: "nvme1", State: PathStateConnecting},
+			},
+		},
+		"every path connecting disconnects the subsystem": {
+			paths:         connecting,
+			host:          fakeHost{mountInfo: unrelatedMounts},
+			expectCommand: true,
+		},
+		"a mix of non-live states disconnects the subsystem": {
+			paths: []Path{
+				{Name: "nvme0", State: PathStateResetting},
+				{Name: "nvme1", State: PathStateDeleting},
+				{Name: "nvme2", State: PathStateDead},
+			},
+			host:          fakeHost{mountInfo: unrelatedMounts},
+			expectCommand: true,
+		},
+		"an unmounted namespace device with no holders is disconnected": {
+			paths:         connecting,
+			host:          fakeHost{namespaces: []string{"nvme0n1"}, mountInfo: unrelatedMounts},
+			expectCommand: true,
+		},
+		"a failed disconnect is returned": {
+			paths:         []Path{{Name: "nvme0", State: PathStateConnecting}},
+			host:          fakeHost{mountInfo: unrelatedMounts},
+			disconnectErr: errors.New("nvme disconnect failed"),
+			expectCommand: true,
+			expectErr:     true,
+		},
+		"a mounted namespace device is left connected": {
+			paths: connecting,
+			host:  fakeHost{namespaces: []string{"nvme0n1"}, mountInfo: unrelatedMounts + mountedDevice},
+		},
+		"a bind-mounted device node is left connected": {
+			paths: connecting,
+			host:  fakeHost{namespaces: []string{"nvme0n1"}, mountInfo: unrelatedMounts + bindMountedDeviceNode},
+		},
+		"a namespace device held by another device is left connected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"}, holders: map[string]string{"nvme0n1": "dm-0"},
+				mountInfo: unrelatedMounts,
+			},
+		},
+		"a mount table that cannot be read leaves it connected": {
+			paths: connecting,
+			host:  fakeHost{namespaces: []string{"nvme0n1"}},
+		},
+		"a subsystem directory that cannot be read leaves it connected": {
+			paths: connecting,
+			host:  fakeHost{noSubsystemDir: true, mountInfo: unrelatedMounts},
+		},
+		"a mounted partition is left connected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"},
+				partitions: map[string][]string{"nvme0n1": {"nvme0n1p1"}},
+				mountInfo:  unrelatedMounts + mountedPartition,
+			},
+		},
+		"an unmounted namespace with an unmounted partition is disconnected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"},
+				partitions: map[string][]string{"nvme0n1": {"nvme0n1p1"}},
+				mountInfo:  unrelatedMounts,
+			},
+			expectCommand: true,
+		},
+		"a partition held by another device is left connected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"},
+				partitions: map[string][]string{"nvme0n1": {"nvme0n1p1"}},
+				holders:    map[string]string{"nvme0n1p1": "dm-0"},
+				mountInfo:  unrelatedMounts,
+			},
+		},
+		"a namespace mounted through an alias is left connected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"},
+				mountInfo:  unrelatedMounts + aliasedMountedDevice,
+			},
+		},
+		"a namespace device removed after the subsystem was listed is not in use": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces: []string{"nvme0n1"}, goneNamespaces: map[string]bool{"nvme0n1": true},
+				mountInfo: unrelatedMounts,
+			},
+			expectCommand: true,
+		},
+		"a removed namespace does not hide a mounted one": {
+			paths: connecting,
+			host: fakeHost{
+				// The removed namespace comes after the mounted one, so dropping it must keep what was found before.
+				namespaces: []string{"nvme0n1", "nvme0n2"}, goneNamespaces: map[string]bool{"nvme0n2": true},
+				mountInfo: unrelatedMounts + mountedDevice,
+			},
+		},
+		"an undetermined device number leaves it connected": {
+			paths: connecting,
+			host: fakeHost{
+				namespaces:    []string{"nvme0n1"},
+				missingDevNum: map[string]bool{"nvme0n1": true},
+				mountInfo:     unrelatedMounts,
+			},
+		},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(mockCtrl)
+			if params.expectCommand {
+				mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+					false, "disconnect", "-n", "fakeNqn").Return([]byte(""), params.disconnectErr)
+			}
+			subsystem := NewNVMeSubsystemDetailed("fakeNqn", fakeSubsystemDir, params.paths, mockCommand,
+				params.host.build(t))
+
+			err := subsystem.DisconnectIfNoLivePath(ctx)
+
+			if params.expectErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// Mount table lines, in /proc/self/mountinfo format.
+const (
+	unrelatedMounts = "22 21 0:21 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n" +
+		"23 21 259:5 / /boot rw,relatime shared:9 - ext4 /dev/nvme0n10 rw\n"
+	mountedDevice = "36 25 259:1 / /var/lib/kubelet/plugins/kubernetes.io/csi/csi.trident.netapp.io/abc/globalmount " +
+		"rw,relatime shared:12 - ext4 /dev/nvme0n1 rw\n"
+	bindMountedDeviceNode = "40 25 0:6 /nvme0n1 /var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/publish/pvc-x " +
+		"rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=4096k\n"
+	// mountedPartition mounts the device with major:minor 259:2, which fakeHost.build assigns to the
+	// first partition of the first namespace device.
+	mountedPartition = "37 25 259:2 / /var/lib/kubelet/plugins/kubernetes.io/csi/csi.trident.netapp.io/def/globalmount " +
+		"rw,relatime shared:13 - ext4 /dev/nvme0n1p1 rw\n"
+	// aliasedMountedDevice mounts the device with major:minor 259:1, the same number mountedDevice uses,
+	// but through a source path that is not the device's canonical name.
+	aliasedMountedDevice = "38 25 259:1 / /var/lib/kubelet/plugins/kubernetes.io/csi/csi.trident.netapp.io/ghi/globalmount " +
+		"rw,relatime shared:14 - ext4 /dev/disk/by-id/nvme-eui.0000000000000001 rw\n"
+)
+
+// fakeHost describes the parts of a host that decide whether a subsystem's namespace devices are in use.
+type fakeHost struct {
+	namespaces []string
+	partitions map[string][]string // namespace device -> its partition devices, e.g. "nvme0n1": {"nvme0n1p1"}
+	holders    map[string]string   // namespace or partition device -> a device holding it
+	// devNums overrides the sysfs "dev" file content assigned to a namespace or partition device.
+	// Without an override, namespaces and partitions are each assigned "259:N" in the order they appear.
+	devNums map[string]string
+	// missingDevNum marks a namespace or partition device whose sysfs "dev" file cannot be read.
+	missingDevNum map[string]bool
+	// goneNamespaces marks a namespace that is listed under the subsystem but has no /sys/block directory.
+	goneNamespaces map[string]bool
+	mountInfo      string // empty means the mount table does not exist
+	noSubsystemDir bool
+}
+
+func (h fakeHost) build(t *testing.T) afero.Fs {
+	fs := afero.NewMemMapFs()
+	if !h.noSubsystemDir {
+		require.NoError(t, fs.MkdirAll(fakeSubsystemDir, 0o755))
+	}
+	for _, namespace := range h.namespaces {
+		require.NoError(t, fs.MkdirAll(fakeSubsystemDir+"/"+namespace, 0o755))
+	}
+
+	devNum := 0
+	writeDevFile := func(device, dir string) {
+		devNum++
+		if h.missingDevNum[device] {
+			// The device's sysfs directory exists; only its "dev" file cannot be read.
+			require.NoError(t, fs.MkdirAll(dir, 0o755))
+			return
+		}
+		value := fmt.Sprintf("259:%d", devNum)
+		if override, ok := h.devNums[device]; ok {
+			value = override
+		}
+		require.NoError(t, afero.WriteFile(fs, dir+"/dev", []byte(value+"\n"), 0o600))
+	}
+	for _, namespace := range h.namespaces {
+		if h.goneNamespaces[namespace] {
+			continue
+		}
+		writeDevFile(namespace, sysBlockPath+"/"+namespace)
+		for _, partition := range h.partitions[namespace] {
+			require.NoError(t, fs.MkdirAll(sysBlockPath+"/"+namespace+"/"+partition, 0o755))
+			writeDevFile(partition, sysBlockPath+"/"+namespace+"/"+partition)
+		}
+	}
+	for device, holder := range h.holders {
+		require.NoError(t, afero.WriteFile(fs, blockDeviceSysfsDir(device)+"/holders/"+holder, nil, 0o600))
+	}
+	if h.mountInfo != "" {
+		require.NoError(t, afero.WriteFile(fs, procMountInfoPath, []byte(h.mountInfo), 0o600))
+	}
+
+	return fs
+}
+
+func TestParseMountInfo(t *testing.T) {
+	const otherDeviceNodeBindMount = "40 25 0:6 /nvme1n2 /mnt rw shared:3 - devtmpfs devtmpfs rw\n"
+	notDevices := "22 21 0:21 / /sys rw shared:7 - sysfs sysfs rw\n"
+
+	tests := map[string]struct {
+		mountInfo          string
+		expectedDevNums    map[string]bool
+		expectedBoundNodes map[string]bool
+		expectErr          bool
+	}{
+		"empty mount table": {
+			mountInfo: "", expectedDevNums: map[string]bool{}, expectedBoundNodes: map[string]bool{},
+		},
+		"a device is mounted": {
+			mountInfo: mountedDevice, expectedDevNums: map[string]bool{"259:1": true}, expectedBoundNodes: map[string]bool{},
+		},
+		"a device node is bind mounted": {
+			mountInfo: bindMountedDeviceNode, expectedDevNums: map[string]bool{},
+			expectedBoundNodes: map[string]bool{"nvme0n1": true},
+		},
+		"an aliased device mount is identified by its device number": {
+			mountInfo: aliasedMountedDevice, expectedDevNums: map[string]bool{"259:1": true},
+			expectedBoundNodes: map[string]bool{},
+		},
+		"only other devices are mounted": {
+			mountInfo: unrelatedMounts, expectedDevNums: map[string]bool{"0:21": true, "259:5": true},
+			expectedBoundNodes: map[string]bool{},
+		},
+		"a malformed line fails the whole parse": {
+			mountInfo: "garbage line\n", expectErr: true,
+		},
+		"a truncated line fails the whole parse": {
+			mountInfo: "1 2 3 - ext4\n", expectErr: true,
+		},
+		"a mount that is not a device": {
+			mountInfo: notDevices, expectedDevNums: map[string]bool{"0:21": true}, expectedBoundNodes: map[string]bool{},
+		},
+		"devtmpfs mounted at /dev": {
+			mountInfo:       "5 1 0:6 / /dev rw shared:4 - devtmpfs devtmpfs rw\n",
+			expectedDevNums: map[string]bool{}, expectedBoundNodes: map[string]bool{},
+		},
+		"every mount in the table counts": {
+			mountInfo:          mountedDevice + otherDeviceNodeBindMount,
+			expectedDevNums:    map[string]bool{"259:1": true},
+			expectedBoundNodes: map[string]bool{"nvme1n2": true},
+		},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			devNums, boundNodes, err := parseMountInfo([]byte(params.mountInfo))
+			if params.expectErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, params.expectedDevNums, devNums)
+			assert.Equal(t, params.expectedBoundNodes, boundNodes)
+		})
+	}
 }
 
 func TestDisconnectPathFromHost(t *testing.T) {
@@ -279,7 +578,7 @@ func TestDisconnectPathFromHost(t *testing.T) {
 	// sysfs directory, and not the whole directory.
 	mockCtrl := gomock.NewController(t)
 	mockCommand := mockexec.NewMockCommand(mockCtrl)
-	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectPathTimeoutInSeconds*time.Second,
+	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
 		false, "disconnect", "-d", "nvme3").Return([]byte(""), nil)
 
 	subsystem := NewNVMeSubsystemDetailed("fakeNqn", "fakeSubsysDevice", nil, mockCommand, nil)
@@ -288,7 +587,7 @@ func TestDisconnectPathFromHost(t *testing.T) {
 	assert.NoError(t, err)
 
 	// A failure to disconnect is reported so that the caller can leave the path alone and retry.
-	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectPathTimeoutInSeconds*time.Second,
+	mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
 		false, "disconnect", "-d", "nvme3").Return([]byte(""), errors.New("error disconnecting path"))
 
 	err = subsystem.DisconnectPathFromHost(ctx, Path{Name: "/sys/class/nvme-subsystem/nvme-subsys0/nvme3"})
@@ -308,7 +607,7 @@ func TestPrunePaths_KeepsPathOfALIFThatIsStillDesired(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	subsystem, _ := newFakeSubsystem(t, ctrl,
 		fakePath{controller: "nvme0", state: PathStateLive, ip: "1.1.1.1"},
-		fakePath{controller: "nvme1", state: "connecting", ip: "2.2.2.2"})
+		fakePath{controller: "nvme1", state: PathStateConnecting, ip: "2.2.2.2"})
 
 	subsystem.PrunePaths(context.Background(), []string{"1.1.1.1", "2.2.2.2"})
 
@@ -337,7 +636,7 @@ func TestPrunePaths_KeepsTheOnlyLivePathUntilADesiredPathIsLive(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	subsystem, _ := newFakeSubsystem(t, ctrl,
 		fakePath{controller: "nvme0", state: PathStateLive, ip: "1.1.1.1"},
-		fakePath{controller: "nvme1", state: "connecting", ip: "2.2.2.2"})
+		fakePath{controller: "nvme1", state: PathStateConnecting, ip: "2.2.2.2"})
 
 	subsystem.PrunePaths(context.Background(), []string{"2.2.2.2"})
 
@@ -351,7 +650,7 @@ func TestPrunePaths_IsANoOpWhenNoLIFHasChanged(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	subsystem, _ := newFakeSubsystem(t, ctrl,
 		fakePath{controller: "nvme0", state: PathStateLive, ip: "1.1.1.1"},
-		fakePath{controller: "nvme1", state: "connecting", ip: "2.2.2.2"})
+		fakePath{controller: "nvme1", state: PathStateConnecting, ip: "2.2.2.2"})
 
 	subsystem.PrunePaths(context.Background(), []string{"1.1.1.1", "2.2.2.2"})
 
@@ -363,8 +662,8 @@ func TestPrunePaths_NeverRemovesTheLastPath(t *testing.T) {
 	// However many of a subsystem's data LIFs have gone away, one path always survives.
 	ctrl := gomock.NewController(t)
 	subsystem, command := newFakeSubsystem(t, ctrl,
-		fakePath{controller: "nvme0", state: "connecting", ip: "1.1.1.1"},
-		fakePath{controller: "nvme1", state: "connecting", ip: "2.2.2.2"})
+		fakePath{controller: "nvme0", state: PathStateConnecting, ip: "1.1.1.1"},
+		fakePath{controller: "nvme1", state: PathStateConnecting, ip: "2.2.2.2"})
 	expectPathDisconnect(subsystem, command, "nvme0")
 
 	subsystem.PrunePaths(context.Background(), nil)
@@ -379,7 +678,7 @@ func TestPrunePaths_KeepsPathWhenTheDisconnectFails(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	subsystem, command := newFakeSubsystem(t, ctrl,
 		fakePath{controller: "nvme0", state: PathStateLive, ip: "1.1.1.1"},
-		fakePath{controller: "nvme1", state: "connecting", ip: "2.2.2.2"})
+		fakePath{controller: "nvme1", state: PathStateConnecting, ip: "2.2.2.2"})
 	command.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), false, "disconnect", "-d", "nvme1").
 		Return([]byte(""), errors.New("nvme disconnect failed"))
 
@@ -401,11 +700,9 @@ const fakeSubsystemDir = NVME_PATH + "/nvme-subsys0"
 func newFakeSubsystem(t *testing.T, ctrl *gomock.Controller, paths ...fakePath) (*NVMeSubsystem, *mockexec.MockCommand) {
 	fs := afero.NewMemMapFs()
 	for _, path := range paths {
-		dir := fmt.Sprintf("%s/%s", fakeSubsystemDir, path.controller)
-		require.NoError(t, afero.WriteFile(fs, dir+"/state", []byte(path.state), 0o600))
-		require.NoError(t, afero.WriteFile(fs, dir+"/address",
-			[]byte(fmt.Sprintf("traddr=%s,trsvcid=4420", path.ip)), 0o600))
-		require.NoError(t, afero.WriteFile(fs, dir+"/transport", []byte("tcp"), 0o600))
+		writeControllerFiles(t, fs, fakeSubsystemDir, path.controller, map[string]string{
+			"state": path.state, "address": fmt.Sprintf("traddr=%s,trsvcid=4420", path.ip), "transport": "tcp",
+		})
 	}
 
 	command := mockexec.NewMockCommand(ctrl)
@@ -693,8 +990,7 @@ func TestAttachNVMeVolumeRetry(t *testing.T) {
 			timeout: 5 * time.Second,
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "10.193.156.239", "-s", "4420", "-l", "-1").Return([]byte{}, nil)
+				expectConnect(mockCommand, mockNqn, "10.193.156.239", nil)
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1188,8 +1484,8 @@ func TestConnect(t *testing.T) {
 		"Connect only happy path": {
 			nvmeTargetIps: []string{"10.193.108.74", "10.193.108.75"},
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
-				{Address: "traddr=10.193.108.75,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateLive},
 			},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
@@ -1204,12 +1500,11 @@ func TestConnect(t *testing.T) {
 		"Fail to connect": {
 			nvmeTargetIps: []string{"1.2.3.4"},
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
 			},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "1.2.3.4", "-s", "4420", "-l", "-1").Return([]byte{}, errors.New("error"))
+				expectConnect(mockCommand, mockNqn, "1.2.3.4", errors.New("error"))
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1221,12 +1516,11 @@ func TestConnect(t *testing.T) {
 		"Fail to connect with only an unrelated path": {
 			nvmeTargetIps: []string{"1.2.3.4"},
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
 			},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "1.2.3.4", "-s", "4420", "-l", "-1").Return([]byte{}, errors.New("error"))
+				expectConnect(mockCommand, mockNqn, "1.2.3.4", errors.New("error"))
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1240,8 +1534,7 @@ func TestConnect(t *testing.T) {
 			paths:         []Path{},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "10.193.108.74", "-s", "4420", "-l", "-1").Return([]byte{}, nil)
+				expectConnect(mockCommand, mockNqn, "10.193.108.74", nil)
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1257,8 +1550,7 @@ func TestConnect(t *testing.T) {
 			paths:         []Path{},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "10.193.108.74", "-s", "4420", "-l", "-1").Return([]byte{}, nil)
+				expectConnect(mockCommand, mockNqn, "10.193.108.74", nil)
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1274,8 +1566,7 @@ func TestConnect(t *testing.T) {
 			paths:         []Path{},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
-				mockCommand.EXPECT().Execute(gomock.Any(), "nvme", "connect", "-t", "tcp", "-n", mockNqn,
-					"-a", "10.193.108.74", "-s", "4420", "-l", "-1").Return([]byte{}, errors.New("error"))
+				expectConnect(mockCommand, mockNqn, "10.193.108.74", errors.New("error"))
 				return mockCommand
 			},
 			getFs: func() (afero.Fs, error) {
@@ -1289,8 +1580,8 @@ func TestConnect(t *testing.T) {
 		"Partially connected": {
 			nvmeTargetIps: []string{"10.193.108.74", "10.193.108.75"},
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
-				{Address: "traddr=10.193.108.75,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateLive},
 			},
 			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
 				mockCommand := mockexec.NewMockCommand(ctrl)
@@ -1300,6 +1591,84 @@ func TestConnect(t *testing.T) {
 				return afero.NewMemMapFs(), nil
 			},
 			connectOnly: false,
+			expectErr:   false,
+		},
+		"One desired path live and the other fails to connect": {
+			nvmeTargetIps: []string{"10.193.108.74", "10.193.108.75"},
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+			},
+			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				expectConnect(mockCommand, mockNqn, "10.193.108.75", errors.New("error"))
+				return mockCommand
+			},
+			getFs: func() (afero.Fs, error) {
+				return afero.NewMemMapFs(), nil
+			},
+			connectOnly: false,
+			expectErr:   false,
+		},
+		"One desired path connecting and the other fails to connect": {
+			nvmeTargetIps: []string{"10.193.108.74", "10.193.108.75"},
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateConnecting},
+			},
+			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				expectConnect(mockCommand, mockNqn, "10.193.108.75", errors.New("error"))
+				return mockCommand
+			},
+			getFs: func() (afero.Fs, error) {
+				return afero.NewMemMapFs(), nil
+			},
+			connectOnly: false,
+			expectErr:   true,
+		},
+		"Only desired path is connecting so no connect is attempted": {
+			nvmeTargetIps: []string{"10.193.108.74"},
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateConnecting},
+			},
+			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
+				return mockexec.NewMockCommand(ctrl)
+			},
+			getFs: func() (afero.Fs, error) {
+				return afero.NewMemMapFs(), nil
+			},
+			connectOnly: false,
+			expectErr:   false,
+		},
+		"Desired path is being deleted so it is reconnected": {
+			nvmeTargetIps: []string{"10.193.108.74"},
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateDeleting},
+			},
+			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				expectConnect(mockCommand, mockNqn, "10.193.108.74", nil)
+				return mockCommand
+			},
+			getFs: func() (afero.Fs, error) {
+				return afero.NewMemMapFs(), nil
+			},
+			connectOnly: true,
+			expectErr:   false,
+		},
+		"Desired path is dead so it is reconnected": {
+			nvmeTargetIps: []string{"10.193.108.74"},
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateDead},
+			},
+			getMockCommand: func(ctrl *gomock.Controller) exec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				expectConnect(mockCommand, mockNqn, "10.193.108.74", nil)
+				return mockCommand
+			},
+			getFs: func() (afero.Fs, error) {
+				return afero.NewMemMapFs(), nil
+			},
+			connectOnly: true,
 			expectErr:   false,
 		},
 	}
@@ -1363,6 +1732,114 @@ func TestGetNVMeSubsystem(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// No subsystems directory means the kernel has no NVMe subsystem registered yet, which is not a failure.
+func TestGetNVMeSubsystem_NoSubsystemsDirectoryIsNotFound(t *testing.T) {
+	handler := NewNVMeHandlerDetailed(nil, nil, nil, nil, afero.NewMemMapFs())
+
+	_, err := handler.GetNVMeSubsystem(context.Background(), "nqn.test:subsystem")
+
+	assert.True(t, tridenterrors.IsNotFoundError(err))
+}
+
+// A subsystem that disappears while the directory is scanned must not fail the lookup of another one.
+func TestGetNVMeSubsystem_SkipsSubsystemThatVanishedWhileListing(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	nqn := "nqn.test:subsystem.sought"
+	vanished := NVME_PATH + "/nvme-subsys0"
+	sought := NVME_PATH + "/nvme-subsys1"
+	require.NoError(t, fs.MkdirAll(vanished, 0o755))
+	require.NoError(t, afero.WriteFile(fs, sought+SUBSYSNQN, []byte(nqn+"\n"), 0o600))
+	writeControllerFiles(t, fs, sought, "nvme0", map[string]string{
+		"state": PathStateLive, "address": "traddr=10.0.0.1,trsvcid=4420", "transport": "tcp",
+	})
+	handler := NewNVMeHandlerDetailed(nil, nil, nil, nil, fs)
+
+	subsystem, err := handler.GetNVMeSubsystem(context.Background(), nqn)
+
+	require.NoError(t, err)
+	assert.Equal(t, sought, subsystem.Name)
+	assert.Len(t, subsystem.Paths, 1)
+}
+
+// hostWithSubsystem builds a fake host that holds the subsystem with the NQN, with one namespace and one controller
+// in the given state.
+func hostWithSubsystem(t *testing.T, nqn, controllerState string) afero.Fs {
+	t.Helper()
+	fs := fakeHost{namespaces: []string{"nvme0n1"}, mountInfo: unrelatedMounts}.build(t)
+	require.NoError(t, afero.WriteFile(fs, fakeSubsystemDir+SUBSYSNQN, []byte(nqn+"\n"), 0o600))
+	writeControllerFiles(t, fs, fakeSubsystemDir, "nvme0", map[string]string{
+		"state": controllerState, "address": "traddr=10.0.0.1,trsvcid=4420", "transport": "tcp",
+	})
+	return fs
+}
+
+func TestDisconnectSubsystemIfNoLivePath(t *testing.T) {
+	ctx := context.Background()
+	nqn := "nqn.test:subsystem.reset"
+
+	tests := map[string]struct {
+		fs            func(t *testing.T) afero.Fs
+		expectCommand bool
+		expectErr     bool
+		expectNotErr  bool
+	}{
+		"a host with no NVMe subsystems has nothing to reset": {
+			fs: func(*testing.T) afero.Fs { return afero.NewMemMapFs() },
+		},
+		"a host without this subsystem has nothing to reset": {
+			fs: func(t *testing.T) afero.Fs { return hostWithSubsystem(t, "nqn.test:another", PathStateConnecting) },
+		},
+		"a lookup that fails is an error, not a host with nothing to reset": {
+			fs: func(t *testing.T) afero.Fs {
+				fs := afero.NewMemMapFs()
+				// The subsystems "directory" is a file, so it cannot be listed.
+				require.NoError(t, afero.WriteFile(fs, NVME_PATH, []byte("not a directory"), 0o600))
+				return fs
+			},
+			expectErr: true,
+		},
+		"a subsystem with a live path is left connected": {
+			fs: func(t *testing.T) afero.Fs { return hostWithSubsystem(t, nqn, PathStateLive) },
+		},
+		"a subsystem with no live path and nothing in use is disconnected": {
+			fs:            func(t *testing.T) afero.Fs { return hostWithSubsystem(t, nqn, PathStateConnecting) },
+			expectCommand: true,
+		},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(mockCtrl)
+			if params.expectCommand {
+				mockCommand.EXPECT().ExecuteWithTimeout(ctx, "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+					false, "disconnect", "-n", nqn).Return([]byte(""), nil)
+			}
+			handler := NewNVMeHandlerDetailed(mockCommand, nil, nil, nil, params.fs(t))
+
+			err := handler.DisconnectSubsystemIfNoLivePath(ctx, nqn)
+
+			if params.expectErr {
+				require.Error(t, err)
+				assert.False(t, tridenterrors.IsNotFoundError(err))
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+// Listing the namespaces of a subsystem with no live path fails in a way callers can recognize, so they do not
+// look the subsystem up again to find out whether it is stale.
+func TestHasNamespacesOtherThan_NoLivePathIsAKnownError(t *testing.T) {
+	subsystem := NewNVMeSubsystemDetailed("nqn", fakeSubsystemDir,
+		[]Path{{Name: "nvme0", State: PathStateConnecting}}, nil, afero.NewMemMapFs())
+
+	_, err := subsystem.HasNamespacesOtherThan(context.Background(), "uuid")
+
+	assert.True(t, tridenterrors.Is(err, ErrNoLivePath))
+}
+
 func TestGetNVMeSubsystemPaths(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1377,6 +1854,71 @@ func TestGetNVMeSubsystemPaths(t *testing.T) {
 	}
 	_, err = GetNVMeSubsystemPaths(context.Background(), osFs, "/sys/class/nvme-subsystem")
 	assert.Nil(t, err)
+}
+
+// writeControllerFiles creates a controller directory in the fake sysfs, with the files given as name to content.
+func writeControllerFiles(t *testing.T, fs afero.Fs, subsystemDir, controller string, files map[string]string) {
+	t.Helper()
+	require.NoError(t, fs.MkdirAll(subsystemDir+"/"+controller, 0o755))
+	for name, content := range files {
+		require.NoError(t, afero.WriteFile(fs, subsystemDir+"/"+controller+"/"+name, []byte(content), 0o600))
+	}
+}
+
+func TestGetNVMeSubsystemPaths_SkipsControllerThatVanished(t *testing.T) {
+	healthy := map[string]string{"state": PathStateLive, "address": "traddr=10.0.0.1,trsvcid=4420", "transport": "tcp"}
+	without := func(missing string) map[string]string {
+		files := map[string]string{
+			"state": PathStateConnecting, "address": "traddr=10.0.0.2,trsvcid=4420", "transport": "tcp",
+		}
+		delete(files, missing)
+		return files
+	}
+
+	tests := map[string]map[string]string{
+		"the state file is gone":     without("state"),
+		"the address file is gone":   without("address"),
+		"the transport file is gone": without("transport"),
+		"every file is gone":         {},
+	}
+
+	for name, vanishedFiles := range tests {
+		t.Run(name, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			writeControllerFiles(t, fs, fakeSubsystemDir, "nvme0", healthy)
+			writeControllerFiles(t, fs, fakeSubsystemDir, "nvme1", vanishedFiles)
+
+			paths, err := GetNVMeSubsystemPaths(context.Background(), fs, fakeSubsystemDir)
+
+			require.NoError(t, err)
+			require.Len(t, paths, 1, "Only the controller that can still be read is a path.")
+			assert.Equal(t, fakeSubsystemDir+"/nvme0", paths[0].Name)
+			assert.Equal(t, PathStateLive, paths[0].State)
+		})
+	}
+}
+
+// The controllers that remain must still be found when another one is being removed, so that a subsystem whose
+// remaining controllers are all down is disconnected instead of being mistaken for one with no paths.
+func TestNewNVMeSubsystem_DisconnectsWhenTheRemainingControllersAreDownAndAnotherVanished(t *testing.T) {
+	ctx := context.Background()
+	fs := afero.NewMemMapFs()
+	nqn := "nqn.test:subsystem.vanishing"
+	require.NoError(t, afero.WriteFile(fs, fakeSubsystemDir+SUBSYSNQN, []byte(nqn+"\n"), 0o600))
+	writeControllerFiles(t, fs, fakeSubsystemDir, "nvme0", map[string]string{
+		"state": PathStateConnecting, "address": "traddr=10.0.0.1,trsvcid=4420", "transport": "tcp",
+	})
+	writeControllerFiles(t, fs, fakeSubsystemDir, "nvme1", map[string]string{"address": "traddr=10.0.0.2,trsvcid=4420"})
+
+	mockCtrl := gomock.NewController(t)
+	mockCommand := mockexec.NewMockCommand(mockCtrl)
+	mockCommand.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", NVMeDisconnectTimeoutInSeconds*time.Second,
+		false, "disconnect", "-n", nqn).Return([]byte(""), nil)
+	handler := NewNVMeHandlerDetailed(mockCommand, nil, nil, nil, fs)
+
+	subsystem := handler.NewNVMeSubsystem(ctx, nqn)
+
+	require.NoError(t, subsystem.DisconnectIfNoLivePath(ctx))
 }
 
 func TestHasNamespacesOtherThan(t *testing.T) {

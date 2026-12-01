@@ -83,6 +83,20 @@ func (mr *MockNVMeInterfaceMockRecorder) AttachNVMeVolumeRetry(ctx, publishInfo,
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AttachNVMeVolumeRetry", reflect.TypeOf((*MockNVMeInterface)(nil).AttachNVMeVolumeRetry), ctx, publishInfo, timeout)
 }
 
+// DisconnectSubsystemIfNoLivePath mocks base method.
+func (m *MockNVMeInterface) DisconnectSubsystemIfNoLivePath(ctx context.Context, subsNqn string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DisconnectSubsystemIfNoLivePath", ctx, subsNqn)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// DisconnectSubsystemIfNoLivePath indicates an expected call of DisconnectSubsystemIfNoLivePath.
+func (mr *MockNVMeInterfaceMockRecorder) DisconnectSubsystemIfNoLivePath(ctx, subsNqn any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DisconnectSubsystemIfNoLivePath", reflect.TypeOf((*MockNVMeInterface)(nil).DisconnectSubsystemIfNoLivePath), ctx, subsNqn)
+}
+
 // EnsureCryptsetupFormattedAndMappedOnHost mocks base method.
 func (m *MockNVMeInterface) EnsureCryptsetupFormattedAndMappedOnHost(ctx context.Context, name string, publishInfo *models.VolumePublishInfo, secrets map[string]string) (bool, bool, error) {
 	m.ctrl.T.Helper()

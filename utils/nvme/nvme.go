@@ -63,11 +63,36 @@ func (s *NVMeSubsystem) updatePaths(ctx context.Context) error {
 	return nil
 }
 
+// isLive reports whether the path is able to carry I/O.
+func (p Path) isLive() bool {
+	return p.State == PathStateLive
+}
+
+// isGone reports whether the path is on its way out and will not come back: the kernel is removing
+// the controller, or has given up on it. A fresh connect to the same address is not refused for such
+// a controller.
+func (p Path) isGone() bool {
+	switch p.State {
+	case PathStateDeleting, PathStateDeletingNoIO, PathStateDead:
+		return true
+	default:
+		return false
+	}
+}
+
+// isPresent reports whether the path counts as an established connection to its target. A live path
+// does. So does a path the kernel is still connecting or resetting, and any state this code does not
+// recognize: the kernel owns its recovery, and a repeated `nvme connect` to the same address is
+// refused while the controller exists. A path that is gone does not count, so it is reconnected.
+func (p Path) isPresent() bool {
+	return !p.isGone()
+}
+
 // livePathCount returns how many of the subsystem's paths can currently carry I/O.
 func (s *NVMeSubsystem) livePathCount() int {
 	live := 0
 	for _, path := range s.Paths {
-		if path.State == PathStateLive {
+		if path.isLive() {
 			live++
 		}
 	}
@@ -117,7 +142,7 @@ func (s *NVMeSubsystem) PrunePaths(ctx context.Context, desiredIPs []string) {
 			continue
 		}
 
-		if path.State == PathStateLive && liveRemaining <= 1 {
+		if path.isLive() && liveRemaining <= 1 {
 			continue
 		}
 
@@ -138,7 +163,7 @@ func (s *NVMeSubsystem) PrunePaths(ctx context.Context, desiredIPs []string) {
 		}
 
 		remaining--
-		if path.State == PathStateLive {
+		if path.isLive() {
 			liveRemaining--
 		}
 		pruned = true
@@ -154,10 +179,17 @@ func (s *NVMeSubsystem) PrunePaths(ctx context.Context, desiredIPs []string) {
 	}
 }
 
-// IsNetworkPathPresent checks if there is a path present in the subsystem corresponding to the LIF.
+// IsNetworkPathPresent checks if the subsystem has an established path to the LIF: one that is live,
+// or that the kernel is still connecting or resetting. A path that is being deleted or is dead is not
+// present, since only a new connection can replace it.
 func (s *NVMeSubsystem) IsNetworkPathPresent(ip string) bool {
+	return s.hasPathTo(ip, Path.isPresent)
+}
+
+// hasPathTo reports whether the subsystem has a path to the LIF for which match returns true.
+func (s *NVMeSubsystem) hasPathTo(ip string, match func(Path) bool) bool {
 	for _, path := range s.Paths {
-		if extractIPFromNVMeAddress(path.Address) == ip {
+		if extractIPFromNVMeAddress(path.Address) == ip && match(path) {
 			return true
 		}
 	}
@@ -176,10 +208,10 @@ func (s *NVMeSubsystem) MissingNetworkPaths(targetIPs []string) []string {
 	return missing
 }
 
-// AnyNetworkPathPresent reports whether at least one of the target IPs has a path on this host.
-func (s *NVMeSubsystem) AnyNetworkPathPresent(targetIPs []string) bool {
+// AnyNetworkPathLive reports whether at least one of the target IPs has a live path on this host.
+func (s *NVMeSubsystem) AnyNetworkPathLive(targetIPs []string) bool {
 	for _, targetIP := range targetIPs {
-		if s.IsNetworkPathPresent(targetIP) {
+		if s.hasPathTo(targetIP, Path.isLive) {
 			return true
 		}
 	}
@@ -221,13 +253,14 @@ func (s *NVMeSubsystem) Connect(ctx context.Context, nvmeTargetIps []string, con
 		return nil
 	}
 
-	if s.AnyNetworkPathPresent(nvmeTargetIps) {
+	if s.AnyNetworkPathLive(nvmeTargetIps) {
 		// We can arrive in this case for the below use case -
 		// LIF1 is up and LIF2 is down. After creating first pod, we connect a path for subsystem using
 		// LIF1 successfully while for LIF2 it fails. So updatePaths will update the new path for the
 		// subsystem. When we create the second pod, we don't create a path for LIF1 as it is already
 		// present while we try to create for LIF2 which fails again. So updatePaths will remain false.
-		// Since at least one path is present, we should not return error.
+		// Since at least one desired path is live, we should not return error. A path that is only
+		// connecting does not qualify: it cannot serve I/O yet, so the connect failure is reported.
 		return nil
 	}
 
@@ -239,15 +272,39 @@ func (s *NVMeSubsystem) Disconnect(ctx context.Context) error {
 	return s.DisconnectSubsystemFromHost(ctx)
 }
 
+// DisconnectIfNoLivePath removes the subsystem from the k8s node when it has paths and none of them
+// is live. Such a subsystem has no usable connection left: with `ctrl-loss-tmo -1` the kernel keeps
+// its controllers indefinitely, even after the target deleted the subsystem, and while they exist a
+// new `nvme connect` to the same address and NQN is refused. A subsystem with no paths, or with at
+// least one live path, is left alone. So is one whose namespace device is mounted or held by another
+// device, or whose use cannot be determined: the paths are down, but something may still depend on the
+// device and be waiting for them to return.
+func (s *NVMeSubsystem) DisconnectIfNoLivePath(ctx context.Context) error {
+	if len(s.Paths) == 0 || s.hasLivePath() {
+		return nil
+	}
+
+	if inUse, err := s.hasInUseNamespaceDevice(ctx); err != nil || inUse {
+		logEntry := Logc(ctx).WithField("subsystem", s.NQN)
+		if err != nil {
+			logEntry = logEntry.WithError(err)
+		}
+		logEntry.Warn("NVMe subsystem has no live path, but a namespace device may be in use; leaving it connected.")
+		return nil
+	}
+
+	Logc(ctx).WithFields(LogFields{
+		"subsystem": s.NQN,
+		"paths":     s.Paths,
+	}).Info("NVMe subsystem has no live path; disconnecting it from the host.")
+
+	return s.DisconnectSubsystemFromHost(ctx)
+}
+
 // hasLivePath reports whether at least one subsystem path is live, which is the precondition for
 // trusting host-side namespace enumeration.
 func (s *NVMeSubsystem) hasLivePath() bool {
-	for _, path := range s.Paths {
-		if path.State == "live" {
-			return true
-		}
-	}
-	return false
+	return s.livePathCount() > 0
 }
 
 func (s *NVMeSubsystem) GetNVMeDevice(ctx context.Context, nsUUID string) (*NVMeDevice, error) {
@@ -327,10 +384,33 @@ func NewNVMeHandlerDetailed(command exec.Command, devicesClient devices.Devices,
 func (nh *NVMeHandler) NewNVMeSubsystem(ctx context.Context, subsNqn string) NVMeSubsystemInterface {
 	sub, err := nh.GetNVMeSubsystem(ctx, subsNqn)
 	if err != nil {
-		Logc(ctx).WithField("Error", err).Warnf("Failed to get subsystem: %v; returning minimal subsystem", err)
+		if errors.IsNotFoundError(err) {
+			// A subsystem the host has not connected to yet, which is the usual case before the first attach.
+			Logc(ctx).WithField("Error", err).Debugf("Subsystem not found: %v; returning minimal subsystem", err)
+		} else {
+			Logc(ctx).WithField("Error", err).Warnf("Failed to get subsystem: %v; returning minimal subsystem", err)
+		}
 		return NewNVMeSubsystem(subsNqn, nh.command, nh.osFs)
 	}
 	return sub
+}
+
+// ErrNoLivePath is returned when the host's namespaces of a subsystem cannot be listed because none of its paths is
+// live.
+var ErrNoLivePath = errors.New("nvme paths are down, couldn't enumerate namespaces")
+
+// DisconnectSubsystemIfNoLivePath removes the host's controllers for the subsystem when none of them is live; see
+// NVMeSubsystem.DisconnectIfNoLivePath. A host that holds no controllers for the subsystem has nothing to remove. A
+// lookup that fails for any other reason is returned, since it cannot be told whether stale controllers remain.
+func (nh *NVMeHandler) DisconnectSubsystemIfNoLivePath(ctx context.Context, subsNqn string) error {
+	sub, err := nh.GetNVMeSubsystem(ctx, subsNqn)
+	switch {
+	case errors.IsNotFoundError(err):
+		return nil
+	case err != nil:
+		return err
+	}
+	return sub.DisconnectIfNoLivePath(ctx)
 }
 
 // extractIPFromNVMeAddress extracts IP address from NVMeSubsystem's Path.Address field.

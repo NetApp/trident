@@ -550,20 +550,28 @@ func TestAttachFCPVolume_GratuitousResizeFailureIsSwallowed(t *testing.T) {
 }
 
 func TestAttachNVMeVolume_Success(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
+	subsystem := &fakeNVMeSubsystem{}
 
-	mocks.NVMe.EXPECT().AttachNVMeVolumeRetry(gomock.Any(), publishInfo, gomock.Any()).Return(nil)
-	mocks.NVMe.EXPECT().EnsureCryptsetupFormattedAndMappedOnHost(
-		gomock.Any(), publishInfo.InternalID, publishInfo, gomock.Nil(),
-	).Return(false, false, nil)
-	mocks.NVMe.EXPECT().EnsureVolumeFormattedAndMounted(
-		gomock.Any(), publishInfo.InternalID, "", publishInfo, false, false,
-	).Return(nil)
-	mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo)
+	// The stale-controller check and the publish come before the connect, which creates fresh controllers.
+	gomock.InOrder(
+		mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN),
+		mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo),
+		mocks.NVMe.EXPECT().AttachNVMeVolumeRetry(gomock.Any(), publishInfo, gomock.Any()).Return(nil),
+		mocks.NVMe.EXPECT().EnsureCryptsetupFormattedAndMappedOnHost(
+			gomock.Any(), publishInfo.InternalID, publishInfo, gomock.Nil(),
+		).Return(false, false, nil),
+		mocks.NVMe.EXPECT().EnsureVolumeFormattedAndMounted(
+			gomock.Any(), publishInfo.InternalID, "", publishInfo, false, false,
+		).Return(nil),
+	)
 
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
 	assert.NoError(t, err)
+	assert.Equal(t, 1, subsystem.resetCalls, "The first attach for a subsystem checks it for stale controllers.")
+	assert.Zero(t, subsystem.disconnectCalls)
 }
 
 func TestAttachNVMeVolume_ProtectsSubsystemDuringAttachAndCryptsetup(t *testing.T) {
@@ -575,6 +583,7 @@ func TestAttachNVMeVolume_ProtectsSubsystemDuringAttachAndCryptsetup(t *testing.
 	unstagePublishInfo.NVMeNamespaceUUID = "departing-namespace"
 	subsystem := &fakeNVMeSubsystem{}
 
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
 	gomock.InOrder(
 		mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo).
 			Do(func(sessions *nvme.NVMeSessions, info *models.VolumePublishInfo) {
@@ -637,6 +646,8 @@ func TestAttachNVMeVolume_AttachError(t *testing.T) {
 		sessions.RemoveNVMeSession(subsystemNQN)
 		return true
 	})
+	// A lookup for the reset on first attach, and the subsystem object for the cleanup after the failure.
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
 	mocks.NVMe.EXPECT().NewNVMeSubsystem(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(subsystem)
 
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
@@ -668,6 +679,8 @@ func TestAttachNVMeVolume_CryptsetupError(t *testing.T) {
 		sessions.RemoveNVMeSession(subsystemNQN)
 		return true
 	})
+	// A lookup for the reset on first attach, and the subsystem object for the cleanup after the failure.
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
 	mocks.NVMe.EXPECT().NewNVMeSubsystem(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(subsystem)
 
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
@@ -792,6 +805,7 @@ func TestAttachNVMeVolume_RollbackDropsExclusivelyClaimedTargetIP(t *testing.T) 
 }
 
 func TestAttachNVMeVolume_FormatMountError(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
 	subsystem := &fakeNVMeSubsystem{}
@@ -807,6 +821,8 @@ func TestAttachNVMeVolume_FormatMountError(t *testing.T) {
 	mocks.NVMe.EXPECT().RemovePublishedNVMeSession(
 		gomock.Any(), publishInfo.NVMeSubsystemNQN, publishInfo.NVMeNamespaceUUID,
 	).Return(true)
+	// A lookup for the reset on first attach, and the subsystem object for the cleanup after the failure.
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
 	mocks.NVMe.EXPECT().NewNVMeSubsystem(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(subsystem)
 
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
@@ -816,9 +832,12 @@ func TestAttachNVMeVolume_FormatMountError(t *testing.T) {
 }
 
 func TestAttachNVMeVolume_LUKSBranchSkippedWhenDisabled(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
 	publishInfo.LUKSEncryption = "false"
+
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).Return(nil)
 
 	mocks.NVMe.EXPECT().AttachNVMeVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	mocks.NVMe.EXPECT().EnsureCryptsetupFormattedAndMappedOnHost(
@@ -832,4 +851,154 @@ func TestAttachNVMeVolume_LUKSBranchSkippedWhenDisabled(t *testing.T) {
 	// No controller.GetChap or luks calls expected since LUKSEncryption is false.
 	err := core.attachNVMeVolume(context.Background(), "test-volume", publishInfo, nil)
 	assert.NoError(t, err)
+}
+
+// addSessionRecorder returns a mock Do-action that records the published session the way the real
+// handler does, so a later read sees it.
+func addSessionRecorder() func(*nvme.NVMeSessions, *models.VolumePublishInfo) {
+	return func(sessions *nvme.NVMeSessions, info *models.VolumePublishInfo) {
+		sessions.AddNVMeSession(nvme.NVMeSubsystem{NQN: info.NVMeSubsystemNQN}, info.NVMeTargetIPs)
+		sessions.AddNamespaceToSession(info.NVMeSubsystemNQN, info.NVMeNamespaceUUID, nil)
+	}
+}
+
+func TestPrepareNVMeSubsystemForAttach_NoSessionResetsStaleSubsystemBeforeAdding(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(NVMe)
+	subsystem := &fakeNVMeSubsystem{}
+	record := addSessionRecorder()
+
+	gomock.InOrder(
+		mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN),
+		mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo).
+			Do(func(sessions *nvme.NVMeSessions, info *models.VolumePublishInfo) {
+				assert.Equal(t, 1, subsystem.resetCalls, "The reset must run before the session is published.")
+				record(sessions, info)
+			}),
+	)
+
+	added, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+	require.NoError(t, err)
+	assert.True(t, added)
+	assert.Equal(t, 1, subsystem.resetCalls)
+	assert.Zero(t, subsystem.disconnectCalls, "Only DisconnectIfNoLivePath decides whether anything is disconnected.")
+}
+
+func TestPrepareNVMeSubsystemForAttach_ExistingSessionSkipsReset(t *testing.T) {
+	tests := map[string]struct {
+		publishedNamespace string
+		expectedAdded      bool
+	}{
+		"another namespace is published": {
+			publishedNamespace: "another-namespace",
+			expectedAdded:      true,
+		},
+		"this namespace is already published": {
+			publishedNamespace: "11111111-1111-1111-1111-111111111111",
+			expectedAdded:      false,
+		},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			withCleanPublishedNVMeSessions(t)
+			core, mocks := newTestCore(t)
+			publishInfo := samplePublishInfo(NVMe)
+			publishedNVMeSessions.AddNVMeSession(nvme.NVMeSubsystem{NQN: publishInfo.NVMeSubsystemNQN}, nil)
+			publishedNVMeSessions.AddNamespaceToSession(publishInfo.NVMeSubsystemNQN, params.publishedNamespace, nil)
+
+			// DisconnectSubsystemIfNoLivePath is not expected: the subsystem is in use on this node, so its controllers
+			// are not abandoned.
+			mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo)
+
+			added, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+			require.NoError(t, err)
+			assert.Equal(t, params.expectedAdded, added)
+		})
+	}
+}
+
+func TestPrepareNVMeSubsystemForAttach_ResetErrorFailsPreparation(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(NVMe)
+	subsystem := &fakeNVMeSubsystem{resetErr: errors.New("nvme disconnect failed")}
+
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
+	// AddPublishedNVMeSession is not expected: a reset failure can leave a stale controller present but
+	// not live, which the connect that follows would silently skip, so preparation fails instead of
+	// publishing a namespace for a connect that cannot succeed.
+
+	added, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nvme disconnect failed")
+	assert.False(t, added)
+	assert.Equal(t, 1, subsystem.resetCalls)
+	assert.True(t, publishedNVMeSessions.IsEmpty())
+}
+
+// The reset can take as long as an `nvme disconnect`, so it must not run under the global session
+// lock, while the subsystem lock it relies on has to stay held for the whole registration.
+func TestPrepareNVMeSubsystemForAttach_ResetRunsWithoutSessionLockAndWithSubsystemLock(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(NVMe)
+	subsystem := &fakeNVMeSubsystem{}
+	subsystem.onReset = func() {
+		assertNVMeSessionLockFree(t)
+		assertNVMeSubsystemLockHeld(t, publishInfo.NVMeSubsystemNQN)
+	}
+
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
+	mocks.NVMe.EXPECT().AddPublishedNVMeSession(gomock.Any(), publishInfo).Do(addSessionRecorder())
+
+	_, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, subsystem.resetCalls)
+}
+
+func TestPrepareNVMeSubsystemForAttach_SubsystemLockTimeoutReturnsError(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, _ := newTestCore(t)
+	publishInfo := samplePublishInfo(NVMe)
+
+	useShortNodeLockTimeout(t)
+	// Only the subsystem lock is contended, so the failure proves that preparing takes it.
+	holdLock(t, nvmeSubsystemOperationLockID(publishInfo.NVMeSubsystemNQN), nodeLockHoldTime)
+
+	// No mock expectations: nothing is looked up or published once the lock wait has timed out.
+	added, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+	require.Error(t, err)
+	assert.True(t, errors.IsMaxWaitExceededError(err))
+	assert.False(t, added)
+	assert.True(t, publishedNVMeSessions.IsEmpty())
+}
+
+// The reset releases the session lock, so another operation can take it before the namespace is
+// published. If that wait is too long the attach must fail without publishing anything.
+func TestPrepareNVMeSubsystemForAttach_SessionLockTimeoutAfterResetReturnsError(t *testing.T) {
+	withCleanPublishedNVMeSessions(t)
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(NVMe)
+	subsystem := &fakeNVMeSubsystem{}
+	// Hold the session lock past the timeout, starting while the reset runs.
+	subsystem.onReset = func() { holdLock(t, nvmeSelfHealingSessionLock, nodeLockHoldTime) }
+	useShortNodeLockTimeout(t)
+
+	// AddPublishedNVMeSession is not expected: the namespace must not be published.
+	mocks.NVMe.EXPECT().DisconnectSubsystemIfNoLivePath(gomock.Any(), publishInfo.NVMeSubsystemNQN).DoAndReturn(subsystem.disconnectIfNoLivePathForNQN)
+
+	added, err := core.prepareNVMeSubsystemForAttach(context.Background(), publishInfo)
+
+	require.Error(t, err)
+	assert.True(t, errors.IsMaxWaitExceededError(err))
+	assert.False(t, added)
+	assert.Equal(t, 1, subsystem.resetCalls, "The reset ran before the session lock wait failed.")
+	assert.True(t, publishedNVMeSessions.IsEmpty())
 }

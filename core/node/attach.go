@@ -414,7 +414,8 @@ func (c *Core) attachNVMeVolume(
 	defer nvmeSelfHealingLock.RUnlock()
 	nvmeNodeOperationWaitingCount.Add(-1)
 
-	addedNamespace, err := c.registerNVMeSessionForAttach(ctx, publishInfo)
+	// This also clears out host controllers that a prior unstage left behind for this subsystem.
+	addedNamespace, err := c.prepareNVMeSubsystemForAttach(ctx, publishInfo)
 	if err != nil {
 		return err
 	}
@@ -469,13 +470,20 @@ func (c *Core) attachNVMeVolume(
 	return nil
 }
 
-// registerNVMeSessionForAttach makes attach ownership visible before connect work begins. It
-// reports whether this call published the namespace, so a failed attach removes only what it
-// added; the published session tracks which target IPs that namespace claimed.
-func (c *Core) registerNVMeSessionForAttach(
+// prepareNVMeSubsystemForAttach readies the host for the connect work of an attach. It does two things
+// under the subsystem lock:
+//
+//   - It removes the host's controllers for the subsystem when this node has no published namespace for
+//     it and none of them is live. Such controllers can be left behind, for example after the target
+//     deleted the empty subsystem, and while they exist the connect is refused. They are removed before
+//     the connect so that it can create fresh ones.
+//   - It publishes the namespace, which makes attach ownership visible. It reports whether this call
+//     published the namespace, so a failed attach removes only what it added; the published session
+//     tracks which target IPs that namespace claimed.
+func (c *Core) prepareNVMeSubsystemForAttach(
 	ctx context.Context, publishInfo *models.VolumePublishInfo,
 ) (bool, error) {
-	lockContext := "registerNVMeSessionForAttach"
+	lockContext := "prepareNVMeSubsystemForAttach"
 	subsystemLockID := nvmeSubsystemOperationLockID(publishInfo.NVMeSubsystemNQN)
 	if !attemptLock(ctx, lockContext, subsystemLockID, sharedLocksNodeLockTimeout) {
 		locks.Unlock(ctx, lockContext, subsystemLockID)
@@ -483,7 +491,45 @@ func (c *Core) registerNVMeSessionForAttach(
 	}
 	defer locks.Unlock(ctx, lockContext, subsystemLockID)
 
-	sessionLockContext := "registerNVMeSessionForAttach.AddSession"
+	// The subsystem lock held above keeps a session from appearing while the session lock is released
+	// around the reset below; see publishedNVMeSessions.
+	hasSession, err := hasPublishedNVMeSession(ctx, publishInfo.NVMeSubsystemNQN)
+	if err != nil {
+		return false, err
+	}
+
+	if !hasSession {
+		// The session lock is global, so it is not held while the reset runs its disconnect. A failed
+		// reset can leave a stale controller present but not live, which the connect that follows would
+		// silently skip instead of retrying; fail here so the real error surfaces instead of a
+		// misleading namespace lookup failure.
+		if err := c.nvme.DisconnectSubsystemIfNoLivePath(ctx, publishInfo.NVMeSubsystemNQN); err != nil {
+			return false, err
+		}
+	}
+
+	return c.addPublishedNVMeSession(ctx, publishInfo)
+}
+
+// hasPublishedNVMeSession reports whether the subsystem already has a published session on this node.
+func hasPublishedNVMeSession(ctx context.Context, subsystemNQN string) (bool, error) {
+	sessionLockContext := "hasPublishedNVMeSession"
+	if !attemptLock(ctx, sessionLockContext, nvmeSelfHealingSessionLock, sharedLocksNodeLockTimeout) {
+		locks.Unlock(ctx, sessionLockContext, nvmeSelfHealingSessionLock)
+		return false, errors.MaxWaitExceededError("request waited too long for the lock")
+	}
+	defer locks.Unlock(ctx, sessionLockContext, nvmeSelfHealingSessionLock)
+
+	return publishedNVMeSessions.Info[subsystemNQN] != nil, nil
+}
+
+// addPublishedNVMeSession records the namespace in the published sessions under the session lock.
+// addedNamespace reports whether the namespace was not already published. The caller must hold the
+// subsystem lock.
+func (c *Core) addPublishedNVMeSession(
+	ctx context.Context, publishInfo *models.VolumePublishInfo,
+) (bool, error) {
+	sessionLockContext := "addPublishedNVMeSession"
 	if !attemptLock(ctx, sessionLockContext, nvmeSelfHealingSessionLock, sharedLocksNodeLockTimeout) {
 		locks.Unlock(ctx, sessionLockContext, nvmeSelfHealingSessionLock)
 		return false, errors.MaxWaitExceededError("request waited too long for the lock")

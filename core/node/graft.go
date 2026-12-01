@@ -176,6 +176,17 @@ func (c *Core) graftNVMeAttachment(
 	defer nvmeSelfHealingLock.RUnlock()
 	nvmeNodeOperationWaitingCount.Add(-1)
 
+	// The subsystem lock is required to publish a session (see publishedNVMeSessions). It is also held across
+	// the connect, so that the connect cannot interleave with a reset of the subsystem's stale host controllers
+	// or with an unstage's disconnect check.
+	subsystemLockContext := "graftNVMeAttachment.SubsystemLock"
+	subsystemLockID := nvmeSubsystemOperationLockID(publishInfo.NVMeSubsystemNQN)
+	if !attemptLock(ctx, subsystemLockContext, subsystemLockID, sharedLocksNodeLockTimeout) {
+		locks.Unlock(ctx, subsystemLockContext, subsystemLockID)
+		return nil, errors.MaxWaitExceededError("request waited too long for the lock")
+	}
+	defer locks.Unlock(ctx, subsystemLockContext, subsystemLockID)
+
 	if err := c.nvme.AttachNVMeVolumeRetry(ctx, publishInfo, GraftAttachmentTimeoutShort); err != nil {
 		return nil, err
 	}

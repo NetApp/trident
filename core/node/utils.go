@@ -307,10 +307,27 @@ func (c *Core) disconnectNVMeSubsystem(
 
 	// In-memory state shows no active work, so confirm the host has no namespace for this subsystem
 	// besides the one being released before tearing the whole subsystem down.
-	if otherNamespaces, err := nvmeSubsys.HasNamespacesOtherThan(ctx, publishInfo.NVMeNamespaceUUID); err != nil {
+	nvmeSubsys, otherNamespaces, err := c.otherNamespacesOnHost(ctx, nvmeSubsys, publishInfo)
+	if nvmeSubsys == nil {
+		Logc(ctx).WithField("subsystem", publishInfo.NVMeSubsystemNQN).Debug(
+			"Subsystem has no host paths; nothing to disconnect.")
+		return nil
+	}
+	if err != nil {
+		// The namespaces could not be listed, for example because every path is down. Disconnecting would
+		// tear down a device this host may still be using, so only disconnect when no path is live and no
+		// namespace device is mounted or held, and leave the subsystem connected when that cannot be told.
 		Logc(ctx).WithField("subsystem", publishInfo.NVMeSubsystemNQN).WithError(err).Debug(
-			"Could not determine host namespaces; proceeding with disconnect based on published sessions.")
-	} else if otherNamespaces {
+			"Could not determine host namespaces; disconnecting only if no namespace device is in use.")
+		if err = nvmeSubsys.DisconnectIfNoLivePath(ctx); err != nil {
+			Logc(ctx).WithField(
+				"subsystem", publishInfo.NVMeSubsystemNQN,
+			).WithError(err).Debug("Error disconnecting subsystem.")
+			return err
+		}
+		return nil
+	}
+	if otherNamespaces {
 		Logc(ctx).WithField("subsystem", publishInfo.NVMeSubsystemNQN).Info(
 			"Subsystem still has other namespace devices attached on host; skipping disconnect.")
 		return nil
@@ -323,6 +340,30 @@ func (c *Core) disconnectNVMeSubsystem(
 		return err
 	}
 	return nil
+}
+
+// otherNamespacesOnHost reports whether the host has a namespace of the subsystem besides the one being released,
+// and the subsystem the answer is about. The subsystem was read before this operation took its locks, so when its
+// namespaces cannot be listed it is read again, unless every path is down, which a second read cannot change. The
+// returned subsystem is nil when the host no longer holds any controllers for it.
+func (c *Core) otherNamespacesOnHost(
+	ctx context.Context, nvmeSubsys nvme.NVMeSubsystemInterface, publishInfo *models.VolumePublishInfo,
+) (nvme.NVMeSubsystemInterface, bool, error) {
+	otherNamespaces, err := nvmeSubsys.HasNamespacesOtherThan(ctx, publishInfo.NVMeNamespaceUUID)
+	if err == nil || errors.Is(err, nvme.ErrNoLivePath) {
+		return nvmeSubsys, otherNamespaces, err
+	}
+
+	fresh, getErr := c.nvme.GetNVMeSubsystem(ctx, publishInfo.NVMeSubsystemNQN)
+	switch {
+	case errors.IsNotFoundError(getErr):
+		return nil, false, nil
+	case getErr != nil:
+		return nvmeSubsys, otherNamespaces, err
+	}
+
+	otherNamespaces, err = fresh.HasNamespacesOtherThan(ctx, publishInfo.NVMeNamespaceUUID)
+	return fresh, otherNamespaces, err
 }
 
 // orchestratorErrorForLockError converts lock errors from WithLock

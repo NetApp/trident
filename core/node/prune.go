@@ -122,13 +122,18 @@ func (c *Core) pruneNVMeAttachment(
 	defer nvmeSelfHealingLock.RUnlock()
 	nvmeNodeOperationWaitingCount.Add(-1)
 
-	lockContext := "pruneNVMeAttachment.UpdateSession"
-	if !attemptLock(ctx, lockContext, nvmeSelfHealingSessionLock, sharedLocksNodeLockTimeout) {
-		locks.Unlock(ctx, lockContext, nvmeSelfHealingSessionLock)
+	// Adding a published session for a subsystem requires its operation lock, taken before the session
+	// lock; see publishedNVMeSessions.
+	subsystemLockContext := "pruneNVMeAttachment.SubsystemLock"
+	subsystemLockID := nvmeSubsystemOperationLockID(publishInfo.NVMeSubsystemNQN)
+	if !attemptLock(ctx, subsystemLockContext, subsystemLockID, sharedLocksNodeLockTimeout) {
+		locks.Unlock(ctx, subsystemLockContext, subsystemLockID)
 		return nil, errors.MaxWaitExceededError("request waited too long for the lock")
 	}
-	defer locks.Unlock(ctx, lockContext, nvmeSelfHealingSessionLock)
+	defer locks.Unlock(ctx, subsystemLockContext, subsystemLockID)
 
+	// The host work runs under the subsystem lock alone. The session lock is global, so it is held only for
+	// the edit of the published sessions below, not while paths are disconnected.
 	subsystem, err := c.nvme.GetNVMeSubsystem(ctx, publishInfo.NVMeSubsystemNQN)
 	switch {
 	case errors.IsNotFoundError(err):
@@ -143,6 +148,13 @@ func (c *Core) pruneNVMeAttachment(
 	if err := c.nodeHelper.UpdatePublishInfo(ctx, volumeID, publishInfo); err != nil {
 		return nil, err
 	}
+
+	lockContext := "pruneNVMeAttachment.UpdateSession"
+	if !attemptLock(ctx, lockContext, nvmeSelfHealingSessionLock, sharedLocksNodeLockTimeout) {
+		locks.Unlock(ctx, lockContext, nvmeSelfHealingSessionLock)
+		return nil, errors.MaxWaitExceededError("request waited too long for the lock")
+	}
+	defer locks.Unlock(ctx, lockContext, nvmeSelfHealingSessionLock)
 
 	// AddPublishedNVMeSession merges target IPs, so remove the previous desired set first.
 	if session := publishedNVMeSessions.Info[publishInfo.NVMeSubsystemNQN]; session != nil {

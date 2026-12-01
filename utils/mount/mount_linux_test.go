@@ -1550,7 +1550,7 @@ func TestParseProcMountInfo(t *testing.T) {
 	}
 	for name, params := range tests {
 		t.Run(name, func(t *testing.T) {
-			m, err := parseProcMountInfo([]byte(params.content))
+			m, err := ParseProcMountInfo([]byte(params.content))
 			if params.assertError != nil {
 				params.assertError(t, err)
 			}

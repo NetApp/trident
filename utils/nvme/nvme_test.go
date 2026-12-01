@@ -532,33 +532,65 @@ func TestNVMeSubsystem_NetworkPathComparisons(t *testing.T) {
 		paths           []Path
 		targetIPs       []string
 		expectedMissing []string
-		expectedAny     bool
+		expectedLive    bool
 	}{
 		"all desired paths present": {
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
-				{Address: "traddr=10.193.108.75,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateLive},
 			},
-			targetIPs:   []string{"10.193.108.74", "10.193.108.75"},
-			expectedAny: true,
+			targetIPs:    []string{"10.193.108.74", "10.193.108.75"},
+			expectedLive: true,
 		},
 		"stale extra path and missing desired path": {
 			paths: []Path{
-				{Address: "traddr=10.193.108.74,trsvcid=4420"},
-				{Address: "traddr=10.193.108.76,trsvcid=4420"},
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.76,trsvcid=4420", State: PathStateLive},
 			},
 			targetIPs:       []string{"10.193.108.74", "10.193.108.75"},
 			expectedMissing: []string{"10.193.108.75"},
-			expectedAny:     true,
+			expectedLive:    true,
 		},
 		"no desired path present": {
-			paths:           []Path{{Address: "traddr=10.193.108.76,trsvcid=4420"}},
+			paths:           []Path{{Address: "traddr=10.193.108.76,trsvcid=4420", State: PathStateLive}},
 			targetIPs:       []string{"10.193.108.74", "10.193.108.75"},
 			expectedMissing: []string{"10.193.108.74", "10.193.108.75"},
 		},
 		"no desired paths": {
-			paths:     []Path{{Address: "traddr=10.193.108.74,trsvcid=4420"}},
+			paths:     []Path{{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive}},
 			targetIPs: nil,
+		},
+		"live path to one desired IP, connecting path to the other": {
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateConnecting},
+			},
+			targetIPs:    []string{"10.193.108.74", "10.193.108.75"},
+			expectedLive: true,
+		},
+		"live path to one desired IP, deleting path to the other": {
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateLive},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateDeleting},
+			},
+			targetIPs:       []string{"10.193.108.74", "10.193.108.75"},
+			expectedMissing: []string{"10.193.108.75"},
+			expectedLive:    true,
+		},
+		"only controllers to the desired IPs are connecting": {
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateConnecting},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateConnecting},
+			},
+			targetIPs: []string{"10.193.108.74", "10.193.108.75"},
+		},
+		"only controllers to the desired IPs are gone": {
+			paths: []Path{
+				{Address: "traddr=10.193.108.74,trsvcid=4420", State: PathStateDead},
+				{Address: "traddr=10.193.108.75,trsvcid=4420", State: PathStateDeletingNoIO},
+			},
+			targetIPs:       []string{"10.193.108.74", "10.193.108.75"},
+			expectedMissing: []string{"10.193.108.74", "10.193.108.75"},
 		},
 	}
 
@@ -567,7 +599,78 @@ func TestNVMeSubsystem_NetworkPathComparisons(t *testing.T) {
 			subsystem := NVMeSubsystem{Paths: params.paths}
 
 			assert.Equal(t, params.expectedMissing, subsystem.MissingNetworkPaths(params.targetIPs))
-			assert.Equal(t, params.expectedAny, subsystem.AnyNetworkPathPresent(params.targetIPs))
+			assert.Equal(t, params.expectedLive, subsystem.AnyNetworkPathLive(params.targetIPs))
+		})
+	}
+}
+
+func TestPathState_Classification(t *testing.T) {
+	tests := map[string]struct {
+		state           string
+		expectedLive    bool
+		expectedGone    bool
+		expectedPresent bool
+	}{
+		"live":                    {state: PathStateLive, expectedLive: true, expectedPresent: true},
+		"new":                     {state: PathStateNew, expectedPresent: true},
+		"connecting":              {state: PathStateConnecting, expectedPresent: true},
+		"resetting":               {state: PathStateResetting, expectedPresent: true},
+		"deleting":                {state: PathStateDeleting, expectedGone: true},
+		"deleting (no IO)":        {state: PathStateDeletingNoIO, expectedGone: true},
+		"dead":                    {state: PathStateDead, expectedGone: true},
+		"unrecognized state":      {state: "something-new", expectedPresent: true},
+		"state could not be read": {state: "", expectedPresent: true},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			path := Path{Address: "traddr=10.193.108.74,trsvcid=4420", State: params.state}
+			subsystem := NVMeSubsystem{Paths: []Path{path}}
+
+			assert.Equal(t, params.expectedLive, path.isLive())
+			assert.Equal(t, params.expectedGone, path.isGone())
+			assert.Equal(t, params.expectedPresent, subsystem.IsNetworkPathPresent("10.193.108.74"))
+			assert.Equal(t, params.expectedLive, subsystem.AnyNetworkPathLive([]string{"10.193.108.74"}))
+			assert.False(t, subsystem.IsNetworkPathPresent("10.193.108.75"), "A different IP must not match.")
+		})
+	}
+}
+
+func TestNVMeHandler_InspectNVMeSessions_ControllerStates(t *testing.T) {
+	tests := map[string]struct {
+		state        string
+		expectRepair bool
+	}{
+		"live":             {state: PathStateLive},
+		"connecting":       {state: PathStateConnecting},
+		"resetting":        {state: PathStateResetting},
+		"deleting":         {state: PathStateDeleting, expectRepair: true},
+		"deleting (no IO)": {state: PathStateDeletingNoIO, expectRepair: true},
+		"dead":             {state: PathStateDead, expectRepair: true},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			nh := NewNVMeHandler()
+			pubSessions := NewNVMeSessions()
+			currSessions := NewNVMeSessions()
+			pubSessions.AddNVMeSession(testSubsystem1, []string{"1.1.1.1"})
+			currSessions.AddNVMeSession(
+				NVMeSubsystem{
+					NQN:   testSubsystem1.NQN,
+					Paths: []Path{{Address: "traddr=1.1.1.1,trsvcid=4420", State: params.state}},
+				},
+				[]string{},
+			)
+
+			subs := nh.InspectNVMeSessions(context.Background(), pubSessions, currSessions)
+
+			if params.expectRepair {
+				assert.Len(t, subs, 1, "A desired path whose controller is gone should be reconnected.")
+				assert.Equal(t, ConnectOp, pubSessions.Info[testSubsystem1.NQN].Remediation)
+			} else {
+				assert.Empty(t, subs, "A desired path the kernel still owns should not be remediated.")
+			}
 		})
 	}
 }
