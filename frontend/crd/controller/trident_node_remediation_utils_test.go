@@ -1040,3 +1040,375 @@ func TestGetVolumeAttachmentsToDelete(t *testing.T) {
 		})
 	}
 }
+
+// TestGetNodePods_PagingAndListFailure pins that GetNodePods follows the continue token across pages, keeps only
+// pods on the node, and returns a list failure.
+func TestGetNodePods_PagingAndListFailure(t *testing.T) {
+	pageOne, _, _ := getPodPvcAndVolExt("page-one", "ns-1", nodeName)
+	pageTwo, _, _ := getPodPvcAndVolExt("page-two", "ns-2", nodeName)
+	elsewhere, _, _ := getPodPvcAndVolExt("elsewhere", "ns-3", "node-9")
+	listFailed := fmt.Errorf("apiserver unavailable")
+
+	tests := []struct {
+		name      string
+		pages     []*corev1.PodList
+		listErr   error
+		wantPods  []string
+		wantLists []string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "pods across two pages are collected",
+			pages: []*corev1.PodList{
+				{ListMeta: metav1.ListMeta{Continue: "page-2"}, Items: []corev1.Pod{*pageOne, *elsewhere}},
+				{Items: []corev1.Pod{*pageTwo}},
+			},
+			wantPods: []string{"page-one-pod", "page-two-pod"}, wantLists: []string{"", "page-2"},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "list failure is returned", listErr: listFailed, wantLists: []string{""},
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, listFailed, msgAndArgs...)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			kubeClient := GetTestKubernetesClientset()
+			var continueTokens []string
+			kubeClient.PrependReactor("list", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+				restrictions := action.(ktesting.ListAction).GetListRestrictions()
+				assert.Equal(t, "spec.nodeName="+nodeName, restrictions.Fields.String(),
+					"the pods must be listed by node")
+				continueTokens = append(continueTokens, action.(ktesting.ListActionImpl).ListOptions.Continue)
+				if tt.listErr != nil {
+					return true, nil, tt.listErr
+				}
+				page := tt.pages[0]
+				tt.pages = tt.pages[1:]
+				return true, page, nil
+			})
+			remediationUtils := NewNodeRemediationUtils(kubeClient, mockcore.NewMockOrchestrator(mockCtrl), nil,
+				mock_controller_crd.NewMockPVCGetter(mockCtrl))
+
+			pods, err := remediationUtils.GetNodePods(ctx(), nodeName)
+
+			tt.assertErr(t, err, "GetNodePods must report the list outcome")
+			assert.Equal(t, tt.wantLists, continueTokens, "each page must be requested with the previous continue token")
+			var names []string
+			for _, pod := range pods {
+				names = append(names, pod.Name)
+			}
+			assert.Equal(t, tt.wantPods, names, "only pods on the node, from every page, must be returned")
+		})
+	}
+}
+
+// TestGetTridentVolumesOnNode_PublicationListFailure pins that GetTridentVolumesOnNode returns the core's
+// publication list failure and no volumes.
+func TestGetTridentVolumesOnNode_PublicationListFailure(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	orchestrator := mockcore.NewMockOrchestrator(mockCtrl)
+	listFailed := fmt.Errorf("core not ready")
+	orchestrator.EXPECT().ListVolumePublicationsForNode(ctx(), nodeName).Return(nil, listFailed).Times(1)
+	remediationUtils := NewNodeRemediationUtils(GetTestKubernetesClientset(), orchestrator, nil,
+		mock_controller_crd.NewMockPVCGetter(mockCtrl))
+
+	volumes, err := remediationUtils.GetTridentVolumesOnNode(ctx(), nodeName)
+
+	assert.ErrorIs(t, err, listFailed, "the publication list failure must be returned")
+	assert.Nil(t, volumes, "no volumes may be returned with an error")
+}
+
+// TestGetPvcsForPods pins that GetPvcsForPods returns each claimed PVC once, in pod order, skips volumes that are
+// not PVCs and PVCs that cannot be read so failover is not blocked, and returns nothing without a PVC getter.
+func TestGetPvcsForPods(t *testing.T) {
+	pvc := func(namespace, name string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+	podWithClaims := func(name, namespace string, claims ...string) *corev1.Pod {
+		pod := getPodNoPVC(name, namespace, nodeName)
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+		})
+		for _, claim := range claims {
+			pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+				Name: claim, VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+				},
+			})
+		}
+		return pod
+	}
+
+	tests := []struct {
+		name       string
+		pods       []*corev1.Pod
+		nilGetter  bool
+		setupMocks func(getter *mock_controller_crd.MockPVCGetter)
+		wantPVCs   []string
+	}{
+		{
+			name: "each PVC is returned once",
+			pods: []*corev1.Pod{
+				podWithClaims("web-0", "shop", "data-web", "logs-web"),
+				podWithClaims("web-1", "shop", "data-web"),
+			},
+			setupMocks: func(getter *mock_controller_crd.MockPVCGetter) {
+				getter.EXPECT().GetPVC(ctx(), "shop", "data-web").Return(pvc("shop", "data-web"), nil).Times(2)
+				getter.EXPECT().GetPVC(ctx(), "shop", "logs-web").Return(pvc("shop", "logs-web"), nil).Times(1)
+			},
+			wantPVCs: []string{"shop/data-web", "shop/logs-web"},
+		},
+		{
+			name: "unreadable PVC is skipped",
+			pods: []*corev1.Pod{podWithClaims("db-0", "shop", "data-db", "wal-db")},
+			setupMocks: func(getter *mock_controller_crd.MockPVCGetter) {
+				getter.EXPECT().GetPVC(ctx(), "shop", "data-db").Return(nil, fmt.Errorf("not in cache")).Times(1)
+				getter.EXPECT().GetPVC(ctx(), "shop", "wal-db").Return(pvc("shop", "wal-db"), nil).Times(1)
+			},
+			wantPVCs: []string{"shop/wal-db"},
+		},
+		{
+			name:      "no PVC getter returns nothing",
+			pods:      []*corev1.Pod{podWithClaims("db-0", "shop", "data-db")},
+			nilGetter: true,
+		},
+		{name: "pods without PVCs return nothing", pods: []*corev1.Pod{podWithClaims("cache-0", "shop")}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			getter := mock_controller_crd.NewMockPVCGetter(mockCtrl)
+			if tt.setupMocks != nil {
+				tt.setupMocks(getter)
+			}
+			var remediationUtils NodeRemediationUtils
+			if tt.nilGetter {
+				remediationUtils = NewNodeRemediationUtils(GetTestKubernetesClientset(),
+					mockcore.NewMockOrchestrator(mockCtrl), nil, nil)
+			} else {
+				remediationUtils = NewNodeRemediationUtils(GetTestKubernetesClientset(),
+					mockcore.NewMockOrchestrator(mockCtrl), nil, getter)
+			}
+
+			pvcs := remediationUtils.GetPvcsForPods(ctx(), tt.pods)
+
+			var got []string
+			for _, claim := range pvcs {
+				got = append(got, claim.Namespace+"/"+claim.Name)
+			}
+			assert.Equal(t, tt.wantPVCs, got, "each readable claimed PVC must be returned exactly once")
+		})
+	}
+}
+
+// TestGetPodsToDelete_TridentControllerPod pins that GetPodsToDelete never selects the Trident controller pod,
+// even when it carries the delete remediation annotation.
+func TestGetPodsToDelete_TridentControllerPod(t *testing.T) {
+	testCases := map[string]struct {
+		setupPods            func() []*corev1.Pod
+		setupPvcToTvolMap    func() map[string]*storage.VolumeExternal
+		expectedPodsToDelete []string
+		description          string
+	}{
+		"TridentControllerPodWithDeleteAnnotation": {
+			setupPods: func() []*corev1.Pod {
+				pod, _, _ := getPodPvcAndVolExt("trident-controller-7d9f", "trident", nodeName)
+				pod.Name = "trident-controller-7d9f-x2kq"
+				pod.Annotations = map[string]string{
+					k8shelper.AnnPodRemediationPolicyAnnotation: k8shelper.PodRemediationPolicyDelete,
+				}
+				return []*corev1.Pod{pod}
+			},
+			setupPvcToTvolMap: func() map[string]*storage.VolumeExternal {
+				return map[string]*storage.VolumeExternal{}
+			},
+			expectedPodsToDelete: []string{},
+			description:          "the Trident controller pod must never be deleted, even with the delete annotation",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			orchestrator := mockcore.NewMockOrchestrator(mockCtrl)
+
+			kubeClient := GetTestKubernetesClientset()
+			mockPvcGetter := mock_controller_crd.NewMockPVCGetter(mockCtrl)
+			remediationUtils := NewNodeRemediationUtils(kubeClient, orchestrator, nil, mockPvcGetter)
+
+			podList := tc.setupPods()
+			pvcToTvolMap := tc.setupPvcToTvolMap()
+
+			podsToDelete := remediationUtils.GetPodsToDelete(ctx(), podList, pvcToTvolMap)
+
+			assert.Len(t, podsToDelete, len(tc.expectedPodsToDelete), tc.description)
+
+			if len(tc.expectedPodsToDelete) > 0 {
+				podNames := make([]string, len(podsToDelete))
+				for i, pod := range podsToDelete {
+					podNames[i] = pod.Name
+				}
+
+				for _, expectedName := range tc.expectedPodsToDelete {
+					assert.Contains(t, podNames, expectedName, tc.description)
+				}
+			}
+		})
+	}
+}
+
+// TestGetVolumeAttachmentsToDelete_NonTridentPVCLookups pins that GetVolumeAttachmentsToDelete skips a non-Trident
+// PVC that is gone or unbound, and returns a PVC lookup failure other than not found.
+func TestGetVolumeAttachmentsToDelete_NonTridentPVCLookups(t *testing.T) {
+	testCases := map[string]struct {
+		description       string
+		setupPodsToDelete func() []*corev1.Pod
+		setupPvcToTvolMap func() map[string]*storage.VolumeExternal
+		setupIndexers     func(*gomock.Controller) indexers.Indexers
+		setupPvcGetter    func(*gomock.Controller) *mock_controller_crd.MockPVCGetter
+		expectedVAMap     map[string]string
+		expectedError     bool
+		errorContains     string
+	}{
+		"PVCNotFoundIsSkipped": {
+			description: "A non-Trident PVC that is gone must be skipped",
+			setupPodsToDelete: func() []*corev1.Pod {
+				pod, _, _ := getPodPvcAndVolExt("gone", "test-namespace", nodeName)
+				return []*corev1.Pod{pod}
+			},
+			setupPvcToTvolMap: func() map[string]*storage.VolumeExternal {
+				return map[string]*storage.VolumeExternal{}
+			},
+			setupIndexers: func(mockCtrl *gomock.Controller) indexers.Indexers {
+				mockVaIndexer := mockindexer.NewMockVolumeAttachmentIndexer(mockCtrl)
+				mockVaIndexer.EXPECT().GetCachedVolumeAttachmentsByNode(ctx(), nodeName).
+					Return([]*storagev1.VolumeAttachment{getVolAttachment("gone-va", "gone-volume", nodeName)}, nil).Times(1)
+				mockIndexers := mockindexers.NewMockIndexers(mockCtrl)
+				mockIndexers.EXPECT().VolumeAttachmentIndexer().Return(mockVaIndexer).Times(1)
+				return mockIndexers
+			},
+			setupPvcGetter: func(mockCtrl *gomock.Controller) *mock_controller_crd.MockPVCGetter {
+				mockPvcGetter := mock_controller_crd.NewMockPVCGetter(mockCtrl)
+				mockPvcGetter.EXPECT().GetPVC(ctx(), "test-namespace", "test-pvc").Return(nil,
+					apierrors.NewNotFound(corev1.Resource("persistentvolumeclaims"), "test-pvc")).Times(1)
+				return mockPvcGetter
+			},
+			expectedVAMap: map[string]string{},
+		},
+		"PVCLookupErrorIsReturned": {
+			description: "A PVC lookup failure other than not found must be returned",
+			setupPodsToDelete: func() []*corev1.Pod {
+				pod, _, _ := getPodPvcAndVolExt("lookup", "test-namespace", nodeName)
+				return []*corev1.Pod{pod}
+			},
+			setupPvcToTvolMap: func() map[string]*storage.VolumeExternal {
+				return map[string]*storage.VolumeExternal{}
+			},
+			setupIndexers: func(mockCtrl *gomock.Controller) indexers.Indexers {
+				mockVaIndexer := mockindexer.NewMockVolumeAttachmentIndexer(mockCtrl)
+				mockVaIndexer.EXPECT().GetCachedVolumeAttachmentsByNode(ctx(), nodeName).
+					Return([]*storagev1.VolumeAttachment{}, nil).Times(1)
+				mockIndexers := mockindexers.NewMockIndexers(mockCtrl)
+				mockIndexers.EXPECT().VolumeAttachmentIndexer().Return(mockVaIndexer).Times(1)
+				return mockIndexers
+			},
+			setupPvcGetter: func(mockCtrl *gomock.Controller) *mock_controller_crd.MockPVCGetter {
+				mockPvcGetter := mock_controller_crd.NewMockPVCGetter(mockCtrl)
+				mockPvcGetter.EXPECT().GetPVC(ctx(), "test-namespace", "test-pvc").
+					Return(nil, fmt.Errorf("pvc cache unavailable")).Times(1)
+				return mockPvcGetter
+			},
+			expectedError: true,
+			errorContains: "pvc cache unavailable",
+		},
+		"PVCWithoutVolumeIsSkipped": {
+			description: "An unbound non-Trident PVC must be skipped",
+			setupPodsToDelete: func() []*corev1.Pod {
+				pod, _, _ := getPodPvcAndVolExt("unbound", "test-namespace", nodeName)
+				return []*corev1.Pod{pod}
+			},
+			setupPvcToTvolMap: func() map[string]*storage.VolumeExternal {
+				return map[string]*storage.VolumeExternal{}
+			},
+			setupIndexers: func(mockCtrl *gomock.Controller) indexers.Indexers {
+				mockVaIndexer := mockindexer.NewMockVolumeAttachmentIndexer(mockCtrl)
+				mockVaIndexer.EXPECT().GetCachedVolumeAttachmentsByNode(ctx(), nodeName).
+					Return([]*storagev1.VolumeAttachment{getVolAttachment("unbound-va", "", nodeName)}, nil).Times(1)
+				mockIndexers := mockindexers.NewMockIndexers(mockCtrl)
+				mockIndexers.EXPECT().VolumeAttachmentIndexer().Return(mockVaIndexer).Times(1)
+				return mockIndexers
+			},
+			setupPvcGetter: func(mockCtrl *gomock.Controller) *mock_controller_crd.MockPVCGetter {
+				mockPvcGetter := mock_controller_crd.NewMockPVCGetter(mockCtrl)
+				mockPvcGetter.EXPECT().GetPVC(ctx(), "test-namespace", "test-pvc").Return(&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-pvc", Namespace: "test-namespace"},
+				}, nil).Times(1)
+				return mockPvcGetter
+			},
+			expectedVAMap: map[string]string{},
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			orchestrator := mockcore.NewMockOrchestrator(mockCtrl)
+
+			// Setup test data
+			podsToDelete := tc.setupPodsToDelete()
+			pvcToTvolMap := tc.setupPvcToTvolMap()
+			indexers := tc.setupIndexers(mockCtrl)
+			var mockPvcGetter *mock_controller_crd.MockPVCGetter
+			if tc.setupPvcGetter != nil {
+				mockPvcGetter = tc.setupPvcGetter(mockCtrl)
+			}
+
+			// Create PVCs in the clientset for non-Trident backed volumes
+			var kubeObjects []runtime.Object
+			for _, pod := range podsToDelete {
+				pvcNames := getPodPvcNames(pod)
+				for _, pvcName := range pvcNames {
+					key := fmt.Sprintf("%s/%s", pod.Namespace, pvcName)
+					if _, exists := pvcToTvolMap[key]; !exists {
+						// Create PVC for non-Trident volumes
+						pvc := &corev1.PersistentVolumeClaim{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      pvcName,
+								Namespace: pod.Namespace,
+							},
+							Spec: corev1.PersistentVolumeClaimSpec{
+								VolumeName: "non-trident-pv",
+							},
+						}
+						kubeObjects = append(kubeObjects, pvc)
+					}
+				}
+			}
+
+			kubeClient := GetTestKubernetesClientset(kubeObjects...)
+			remediationUtils := NewNodeRemediationUtils(kubeClient, orchestrator, indexers, mockPvcGetter)
+
+			// Execute the function
+			vaMap, err := remediationUtils.GetVolumeAttachmentsToDelete(ctx(), podsToDelete, pvcToTvolMap, nodeName)
+
+			// Validate results
+			if tc.expectedError {
+				assert.Error(t, err, tc.description)
+				if tc.errorContains != "" {
+					assert.Contains(t, err.Error(), tc.errorContains, tc.description)
+				}
+			} else {
+				assert.NoError(t, err, tc.description)
+				assert.Equal(t, tc.expectedVAMap, vaMap, tc.description)
+			}
+		})
+	}
+}

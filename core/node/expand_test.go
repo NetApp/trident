@@ -742,3 +742,71 @@ func TestExpandFilesystemAndLUKS_PostExpandDiskSizeErrorSwallowed(t *testing.T) 
 	err := core.expandFilesystemAndLUKS(context.Background(), "test-vol", pi, 2048, nil, 100, 500)
 	assert.NoError(t, err)
 }
+
+// TestExpandProtocolVolumes_LimiterRejectionStopsBeforeHostWork pins that every block expand
+// returns the limiter's admission error unchanged and neither rescans nor resizes anything.
+func TestExpandProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T) {
+	admissionErr := errors.New("expand limiter rejected the request")
+	tests := []struct {
+		name     string
+		protocol models.StorageProtocol
+		expand   func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error
+	}{
+		{
+			name: "iSCSI", protocol: ISCSI,
+			expand: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.expandISCSIVolume(ctx, "test-vol", publishInfo, 1024, "", nil)
+			},
+		},
+		{
+			name: "FCP", protocol: FCP,
+			expand: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.expandFCPVolume(ctx, "test-vol", publishInfo, 1024, "", nil)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, _ := newTestCore(t)
+			withRejectingLimiter(t, core, ctx, expandVolumeKey, admissionErr)
+
+			err := tt.expand(ctx, core, samplePublishInfo(tt.protocol))
+
+			assert.ErrorIs(t, err, admissionErr, "the limiter's admission error must be returned unchanged")
+		})
+	}
+}
+
+// TestExpandFCPVolume_BaselineErrorStopsBeforeRescan pins that an FCP expand whose pre-expand size
+// baseline cannot be captured fails before rescanning the LUN.
+func TestExpandFCPVolume_BaselineErrorStopsBeforeRescan(t *testing.T) {
+	ctx := context.Background()
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(FCP)
+	pi.FilesystemType = "unsupported-fs"
+	mocks.FCP.EXPECT().IsAlreadyAttached(ctx, int(pi.FCPLunNumber), pi.FCTargetWWNN).Return(true).Times(1)
+
+	err := core.expandFCPVolume(ctx, "test-vol", pi, 1024, "", nil)
+
+	assert.ErrorContains(t, err, "unsupported fileSystemType option", "the baseline error must be returned")
+}
+
+// TestCapturePreExpandSizeBaseline_MountCheckErrorPropagates pins that a failed mount check of the
+// filesystem path fails the baseline capture instead of measuring a path that may not be mounted.
+func TestCapturePreExpandSizeBaseline_MountCheckErrorPropagates(t *testing.T) {
+	ctx := context.Background()
+	core, mocks := newTestCore(t)
+	pi := samplePublishInfo(ISCSI)
+	pi.FilesystemType = filesystem.Ext4
+	const mountedFilesystemPath = "/var/lib/kubelet/pods/test-volume/mount"
+	mountErr := errors.New("findmnt failed")
+	mocks.Mount.EXPECT().IsMounted(ctx, "", mountedFilesystemPath, "").Return(false, mountErr).Times(1)
+
+	devSize, fsSize, err := core.capturePreExpandSizeBaseline(ctx, pi, mountedFilesystemPath)
+
+	assert.ErrorIs(t, err, mountErr, "the mount check error must be returned")
+	assert.Zero(t, devSize, "no device size may be reported on error")
+	assert.Zero(t, fsSize, "no filesystem size may be reported on error")
+}

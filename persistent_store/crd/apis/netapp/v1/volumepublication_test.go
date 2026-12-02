@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/netapp/trident/config"
@@ -360,4 +361,52 @@ func TestTridentVolumePublication_Apply_MultipleApplyCalls(t *testing.T) {
 	assert.Equal(t, "second-backend", tvp.BackendUUID)
 	assert.Equal(t, "second-pool", tvp.Pool)
 	assert.Equal(t, "test-node-updated", tvp.ObjectMeta.Labels[config.TridentNodeNameLabel])
+}
+
+// TestNewTridentVolumePublication pins that a publication CR gets the fixed name, the Trident finalizers, the
+// publication's labels and the node-name label, and converts back to the same publication.
+func TestNewTridentVolumePublication(t *testing.T) {
+	publication := &models.VolumePublication{
+		Name:         "pvc-1.node-1",
+		NodeName:     "node-1",
+		VolumeName:   "pvc-1",
+		ReadOnly:     true,
+		AccessMode:   1,
+		StorageClass: "gold",
+		BackendUUID:  "backend-uuid-1",
+		Pool:         "pool-1",
+		Labels:       map[string]string{"team": "storage"},
+	}
+
+	crd, err := NewTridentVolumePublication(publication)
+
+	require.NoError(t, err, "a publication CR must be built from any publication")
+	assert.Equal(t, "pvc-1.node-1", crd.ObjectMeta.Name, "the CR must be named for the publication")
+	assert.Equal(t, GetTridentFinalizers(), crd.Finalizers, "the CR must carry the Trident finalizers")
+	assert.Equal(t, "TridentVolumePublication", crd.Kind, "the CR must declare its kind")
+	assert.Equal(t, map[string]string{"team": "storage", config.TridentNodeNameLabel: "node-1"}, crd.Labels,
+		"the CR must carry the publication labels and the node-name label")
+	got, err := crd.Persistent()
+	require.NoError(t, err, "a publication CR must always convert back")
+	publication.Labels[config.TridentNodeNameLabel] = "node-1"
+	assert.Equal(t, publication, got, "the publication must survive the round trip, with the node-name label")
+}
+
+// TestTridentVolumePublication_ApplyNameMismatch pins that Apply refuses a publication with another name and leaves
+// the CR unchanged.
+func TestTridentVolumePublication_ApplyNameMismatch(t *testing.T) {
+	crd := &TridentVolumePublication{ObjectMeta: metav1.ObjectMeta{Name: "pvc-1.node-1"}, NodeID: "node-1"}
+
+	err := crd.Apply(&models.VolumePublication{Name: "pvc-1.node-2", NodeName: "node-2"})
+
+	assert.ErrorIs(t, err, ErrNamesDontMatch, "a publication with another name must be refused")
+	assert.Equal(t, "node-1", crd.NodeID, "a refused Apply must not change the CR")
+	assert.Nil(t, crd.Labels, "a refused Apply must not add labels")
+}
+
+// TestTridentVolumePublication_Finalizers pins the finalizer helpers of a publication CR.
+func TestTridentVolumePublication_Finalizers(t *testing.T) {
+	assertTridentFinalizers(t, func(finalizers []string) tridentFinalizerObject {
+		return &TridentVolumePublication{ObjectMeta: metav1.ObjectMeta{Finalizers: finalizers}}
+	})
 }

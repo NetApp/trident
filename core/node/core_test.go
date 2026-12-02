@@ -4,6 +4,8 @@ package node
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -151,6 +153,7 @@ func newTestCore(t *testing.T, extraOpts ...Option) (*Core, *testMocks) {
 // checkReady-gated methods report NotReadyError until the test closes it (directly, or via
 // Bootstrap/Activate).
 func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testMocks) {
+	useTempTrackingDir(t)
 	mocks := newTestMocks(t)
 
 	opts := []Option{
@@ -171,6 +174,28 @@ func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testM
 	core := NewCore(opts...)
 	t.Cleanup(core.stopNodeInfoRefresh)
 	return core, mocks
+}
+
+// useTempTrackingDir points tridentDeviceInfoPath at an empty per-test directory so tests never
+// read tracking files left on the host by a real Trident installation. It returns the directory
+// so tests can seed tracking files into it.
+func useTempTrackingDir(t *testing.T) string {
+	t.Helper()
+	original := tridentDeviceInfoPath
+	t.Cleanup(func() { tridentDeviceInfoPath = original })
+	tridentDeviceInfoPath = t.TempDir()
+	return tridentDeviceInfoPath
+}
+
+// seedTrackingFiles creates empty files with the given names in the test's tracking directory.
+// Only the names matter: GetAllVolumeIDs lists the directory and the contents are read through
+// the mocked NodeHelper.
+func seedTrackingFiles(t *testing.T, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(tridentDeviceInfoPath, name), nil, 0o600),
+			"seeding a tracking file must succeed")
+	}
 }
 
 // closeReady closes a test Core's readyChan directly, bypassing Bootstrap/Activate, for tests
@@ -453,4 +478,23 @@ func TestActivate_InitializesLimitersOnlyOnce(t *testing.T) {
 		Return(map[string]*models.VolumeTrackingInfo{}, nil)
 	require.NoError(t, core.Activate())
 	assert.Equal(t, original, core.protocolLimiters)
+}
+
+// TestActivate_NodeCleanupFailureStillActivates pins that a node cleanup that cannot read the
+// desired publications is only logged: Activate still succeeds and initializes the limiters, and the
+// tracking files are only listed, never read or deleted (the strict mocks have no expectations for that).
+func TestActivate_NodeCleanupFailureStillActivates(t *testing.T) {
+	core, mocks := newUnbootstrappedTestCore(t)
+	t.Cleanup(func() { assert.NoError(t, core.Deactivate(), "deactivating must succeed") })
+	mocks.NVMeDriver.EXPECT().Start(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mocks.NVMeDriver.EXPECT().Stop().AnyTimes()
+	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(context.Background()).
+		Return(map[string]*models.VolumeTrackingInfo{}, nil).Times(1)
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(context.Background(), "test-node").
+		Return(nil, errors.New("controller unavailable")).Times(1)
+
+	err := core.Activate()
+
+	require.NoError(t, err, "a failed node cleanup must not fail activation")
+	assert.NotNil(t, core.protocolLimiters, "activation must initialize the limiters")
 }

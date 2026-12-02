@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -419,13 +420,43 @@ func TestGetVolumeProtocolFromPublishInfo(t *testing.T) {
 	}
 }
 
-func TestReadAllTrackingFiles_NoTrackingDirReturnsEmpty(t *testing.T) {
+// TestReadAllTrackingFiles_NoTrackingFilesReturnsEmpty pins that an empty tracking directory yields no
+// publish info and no NodeHelper calls.
+func TestReadAllTrackingFiles_NoTrackingFilesReturnsEmpty(t *testing.T) {
 	core, _ := newTestCore(t)
 
-	// GetAllVolumeIDs does a real os.ReadDir against tridentDeviceInfoPath, which won't exist in
-	// this sandbox; it handles that gracefully by returning nil, so no NodeHelper calls should
-	// ever be made (no expectations are set on mocks.NodeHelper).
 	publishInfos := core.readAllTrackingFiles(context.Background())
 
-	assert.Empty(t, publishInfos)
+	assert.Empty(t, publishInfos, "an empty tracking directory must yield no publish info")
+}
+
+// TestReadAllTrackingFiles_MissingTrackingDirReturnsEmpty pins that readAllTrackingFiles returns no
+// publish infos when the tracking directory does not exist.
+func TestReadAllTrackingFiles_MissingTrackingDirReturnsEmpty(t *testing.T) {
+	core, _ := newTestCore(t)
+	tridentDeviceInfoPath = filepath.Join(tridentDeviceInfoPath, "does-not-exist")
+
+	publishInfos := core.readAllTrackingFiles(context.Background())
+
+	assert.Empty(t, publishInfos, "a missing tracking directory must yield no publish infos")
+}
+
+// TestReadAllTrackingFiles pins that readAllTrackingFiles reads only "pvc-*.json" tracking files and
+// returns the publish info of each readable, non-empty one.
+func TestReadAllTrackingFiles(t *testing.T) {
+	const goodVol, errVol, emptyVol = "pvc-good", "pvc-read-error", "pvc-empty"
+
+	core, mocks := newTestCore(t)
+	seedTrackingFiles(t, goodVol+".json", errVol+".json", emptyVol+".json", "not-a-volume.json", "pvc-no-ext")
+
+	goodInfo := &models.VolumeTrackingInfo{VolumePublishInfo: *samplePublishInfo(ISCSI)}
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), goodVol).Return(goodInfo, nil).Times(1)
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), errVol).
+		Return(nil, errors.New("read failed")).Times(1)
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), emptyVol).Return(nil, nil).Times(1)
+
+	publishInfos := core.readAllTrackingFiles(context.Background())
+
+	require.Len(t, publishInfos, 1, "only the readable, non-empty volume tracking file must be returned")
+	assert.Equal(t, goodInfo.VolumePublishInfo, publishInfos[0], "the tracking file's publish info must be returned")
 }

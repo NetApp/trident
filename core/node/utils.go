@@ -19,9 +19,12 @@ import (
 )
 
 const (
-	tridentDeviceInfoPath = "/var/lib/trident/tracking"
-	volumeLockTimeout     = 60 * time.Second
+	volumeLockTimeout = 60 * time.Second
 )
+
+// tridentDeviceInfoPath is a variable so unit tests can point it at a temporary directory instead
+// of the host's real tracking directory.
+var tridentDeviceInfoPath = "/var/lib/trident/tracking"
 
 // acquireVolumeLock serializes per-volume node operations. It mirrors the legacy CSI frontend
 // attemptLock behavior: block until the lock is acquired, then fail with MaxWaitExceededError

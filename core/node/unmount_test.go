@@ -358,3 +358,16 @@ func TestUnmountGeneric_RemovePublishedPathOtherError_WrappedAndReturned(t *test
 	assert.Contains(t, err.Error(), "could not remove published path")
 	assert.Contains(t, err.Error(), "disk write error")
 }
+
+// TestUnmountGeneric_LimiterRejectionStopsBeforeHostWork pins that an unmount rejected by the
+// limiter returns its admission error unchanged and neither unmounts nor edits the tracking file.
+func TestUnmountGeneric_LimiterRejectionStopsBeforeHostWork(t *testing.T) {
+	ctx := context.Background()
+	core, _ := newTestCore(t)
+	admissionErr := errors.New("unmount limiter rejected the request")
+	withRejectingLimiter(t, core, ctx, unmountVolumeKey, admissionErr)
+
+	err := core.unmountGeneric(ctx, "vol1", "/target")
+
+	assert.ErrorIs(t, err, admissionErr, "the limiter's admission error must be returned unchanged")
+}

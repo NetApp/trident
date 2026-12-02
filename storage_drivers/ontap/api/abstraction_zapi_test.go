@@ -5,6 +5,7 @@ package api_test
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -7118,3 +7119,2938 @@ func TestOntapAPIZAPI_LunCreate_TargetExists(t *testing.T) {
 		})
 	}
 }
+
+// TestOntapAPIZAPI_SnapmirrorQuiesce pins that SnapmirrorQuiesce behaves as each row expects for: passed, api error
+// is not ready, other zapi failure, request error.
+func TestOntapAPIZAPI_SnapmirrorQuiesce(t *testing.T) {
+	tests := []struct {
+		name         string
+		response     *azgo.SnapmirrorQuiesceResponse
+		err          error
+		assertErr    assert.ErrorAssertionFunc
+		wantNotReady bool
+	}{
+		{
+			name:      "passed",
+			assertErr: assert.NoError,
+			response: &azgo.SnapmirrorQuiesceResponse{
+				Result: azgo.SnapmirrorQuiesceResponseResult{ResultStatusAttr: "passed"},
+			},
+		},
+		{
+			name: "API error is not ready",
+			response: &azgo.SnapmirrorQuiesceResponse{Result: azgo.SnapmirrorQuiesceResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EAPIERROR,
+			}},
+			assertErr:    assert.Error,
+			wantNotReady: true,
+		},
+		{
+			name: "other ZAPI failure",
+			response: &azgo.SnapmirrorQuiesceResponse{Result: azgo.SnapmirrorQuiesceResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR,
+			}},
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request error",
+			err:       fmt.Errorf("connection refused"),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorQuiesce("vol1", "svm1", "vol2", "svm2").Return(tc.response, tc.err).Times(1)
+
+			err := oapi.SnapmirrorQuiesce(ctx, "vol1", "svm1", "vol2", "svm2")
+
+			tc.assertErr(t, err, "SnapmirrorQuiesce must fail exactly for the failing rows")
+			assert.Equal(t, tc.wantNotReady, api.IsNotReadyError(err),
+				"SnapmirrorQuiesce must classify the error as NotReadyError exactly when expected")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorAbort pins that SnapmirrorAbort behaves as each row expects for: passed, relationship
+// not found, no transfer in progress, abort still running, request error.
+func TestOntapAPIZAPI_SnapmirrorAbort(t *testing.T) {
+	failed := func(errno string) *azgo.SnapmirrorAbortResponse {
+		return &azgo.SnapmirrorAbortResponse{Result: azgo.SnapmirrorAbortResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno,
+		}}
+	}
+
+	tests := []struct {
+		name         string
+		response     *azgo.SnapmirrorAbortResponse
+		err          error
+		assertErr    assert.ErrorAssertionFunc
+		wantNotReady bool
+	}{
+		{
+			name:      "passed",
+			assertErr: assert.NoError,
+			response: &azgo.SnapmirrorAbortResponse{
+				Result: azgo.SnapmirrorAbortResponseResult{ResultStatusAttr: "passed"},
+			},
+		},
+		{
+			name:      "relationship not found",
+			assertErr: assert.NoError,
+			response:  failed(azgo.EOBJECTNOTFOUND),
+		},
+		{
+			name:      "no transfer in progress",
+			response:  failed(azgo.ENOTRANSFERINPROGRESS),
+			assertErr: assert.Error,
+		},
+		{
+			name:         "abort still running",
+			response:     failed(azgo.EAPIERROR),
+			assertErr:    assert.Error,
+			wantNotReady: true,
+		},
+		{
+			name:         "request error",
+			err:          fmt.Errorf("connection refused"),
+			assertErr:    assert.Error,
+			wantNotReady: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorAbort("vol1", "svm1", "vol2", "svm2").Return(tc.response, tc.err).Times(1)
+
+			err := oapi.SnapmirrorAbort(ctx, "vol1", "svm1", "vol2", "svm2")
+
+			tc.assertErr(t, err, "SnapmirrorAbort must fail exactly for the failing rows")
+			assert.Equal(t, tc.wantNotReady, api.IsNotReadyError(err),
+				"SnapmirrorAbort must classify the error as NotReadyError exactly when expected")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorBreak pins that SnapmirrorBreak behaves as each row expects for: passed, destination
+// already broken, api error is not ready, other zapi failure, request error.
+func TestOntapAPIZAPI_SnapmirrorBreak(t *testing.T) {
+	failed := func(errno string) *azgo.SnapmirrorBreakResponse {
+		return &azgo.SnapmirrorBreakResponse{Result: azgo.SnapmirrorBreakResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno,
+		}}
+	}
+
+	tests := []struct {
+		name         string
+		response     *azgo.SnapmirrorBreakResponse
+		err          error
+		assertErr    assert.ErrorAssertionFunc
+		wantNotReady bool
+	}{
+		{
+			name:      "passed",
+			assertErr: assert.NoError,
+			response: &azgo.SnapmirrorBreakResponse{
+				Result: azgo.SnapmirrorBreakResponseResult{ResultStatusAttr: "passed"},
+			},
+		},
+		{
+			name:      "destination already broken",
+			assertErr: assert.NoError,
+			response:  failed(azgo.EDEST_ISNOT_DP_VOLUME),
+		},
+		{
+			name:         "API error is not ready",
+			response:     failed(azgo.EAPIERROR),
+			assertErr:    assert.Error,
+			wantNotReady: true,
+		},
+		{
+			name:      "other ZAPI failure",
+			response:  failed(azgo.EINTERNALERROR),
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request error",
+			err:       fmt.Errorf("connection refused"),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorBreak("vol1", "svm1", "vol2", "svm2", "snap1").Return(tc.response, tc.err).Times(1)
+
+			err := oapi.SnapmirrorBreak(ctx, "vol1", "svm1", "vol2", "svm2", "snap1")
+
+			tc.assertErr(t, err, "SnapmirrorBreak must fail exactly for the failing rows")
+			assert.Equal(t, tc.wantNotReady, api.IsNotReadyError(err),
+				"SnapmirrorBreak must classify the error as NotReadyError exactly when expected")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorPolicyGet pins that SnapmirrorPolicyGet behaves as each row expects for: async mirror
+// copying all snapshots, vault without matching rule, no type or rules, rules without entries, nil response,
+// request error.
+func TestOntapAPIZAPI_SnapmirrorPolicyGet(t *testing.T) {
+	rules := func(labels ...string) *azgo.SnapmirrorPolicyInfoTypeSnapmirrorPolicyRules {
+		infos := []azgo.SnapmirrorPolicyRuleInfoType{{}}
+		for _, label := range labels {
+			infos = append(infos, azgo.SnapmirrorPolicyRuleInfoType{SnapmirrorLabelPtr: new(label)})
+		}
+		return &azgo.SnapmirrorPolicyInfoTypeSnapmirrorPolicyRules{SnapmirrorPolicyRuleInfoPtr: infos}
+	}
+
+	tests := []struct {
+		name       string
+		response   *azgo.SnapmirrorPolicyInfoType
+		err        error
+		wantErr    string
+		wantPolicy *api.SnapmirrorPolicy
+	}{
+		{
+			name: "async mirror copying all snapshots",
+			response: &azgo.SnapmirrorPolicyInfoType{
+				TypePtr:                  new("async_mirror"),
+				SnapmirrorPolicyRulesPtr: rules("daily", api.SnapmirrorPolicyRuleAll),
+			},
+			wantPolicy: &api.SnapmirrorPolicy{Type: api.SnapmirrorPolicyZAPITypeAsync, CopyAllSnapshots: true},
+		},
+		{
+			name: "vault without matching rule",
+			response: &azgo.SnapmirrorPolicyInfoType{
+				TypePtr:                  new("vault"),
+				SnapmirrorPolicyRulesPtr: rules("daily"),
+			},
+			wantPolicy: &api.SnapmirrorPolicy{Type: "vault"},
+		},
+		{
+			name:       "no type or rules",
+			response:   &azgo.SnapmirrorPolicyInfoType{},
+			wantPolicy: &api.SnapmirrorPolicy{},
+		},
+		{
+			name: "rules without entries",
+			response: &azgo.SnapmirrorPolicyInfoType{
+				SnapmirrorPolicyRulesPtr: &azgo.SnapmirrorPolicyInfoTypeSnapmirrorPolicyRules{},
+			},
+			wantPolicy: &api.SnapmirrorPolicy{},
+		},
+		{
+			name:    "nil response",
+			wantErr: "unexpected error on snapmirror policy get",
+		},
+		{
+			name:    "request error",
+			err:     fmt.Errorf("policy lookup failed"),
+			wantErr: "policy lookup failed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorPolicyGet(ctx, "policy1").Return(tc.response, tc.err).Times(1)
+
+			policy, err := oapi.SnapmirrorPolicyGet(ctx, "policy1")
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "SnapmirrorPolicyGet must report the cause of the failure")
+				assert.Nil(t, policy, "SnapmirrorPolicyGet must return no policy on failure")
+				return
+			}
+			assert.NoError(t, err, "SnapmirrorPolicyGet must succeed")
+			assert.Equal(t, tc.wantPolicy, policy, "SnapmirrorPolicyGet must produce the expected policy")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_JobScheduleExists pins that JobScheduleExists behaves as each row expects for: exists, missing,
+// request error.
+func TestOntapAPIZAPI_JobScheduleExists(t *testing.T) {
+	tests := []struct {
+		name       string
+		exists     bool
+		err        error
+		wantErr    string
+		wantExists bool
+	}{
+		{name: "exists", exists: true, wantExists: true},
+		{name: "missing", wantErr: "specified replicationSchedule hourly does not exist"},
+		{name: "request error", err: fmt.Errorf("boom"), wantErr: "failed to list job schedules"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().JobScheduleExists(ctx, "hourly").Return(tc.exists, tc.err).Times(1)
+
+			exists, err := oapi.JobScheduleExists(ctx, "hourly")
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "JobScheduleExists must report the cause of the failure")
+			} else {
+				assert.NoError(t, err, "JobScheduleExists must succeed")
+			}
+			assert.Equal(t, tc.wantExists, exists, "JobScheduleExists must produce the expected exists")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SMBShareCreateAndDestroy pins that SMBShareCreateAndDestroy behaves as each row expects for:
+// passed, api error, other zapi failure, request error.
+func TestOntapAPIZAPI_SMBShareCreateAndDestroy(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      string
+		errno       string
+		err         error
+		assertErr   assert.ErrorAssertionFunc
+		wantAPIErr  bool
+		wantMessage string
+	}{
+		{name: "passed", assertErr: assert.NoError, status: "passed"},
+		{name: "API error", status: "failed", errno: azgo.EAPIERROR, assertErr: assert.Error, wantAPIErr: true},
+		{
+			name: "other ZAPI failure", status: "failed", errno: azgo.EINTERNALERROR, assertErr: assert.Error,
+			wantMessage: "SMB share share1",
+		},
+		{name: "request error", err: fmt.Errorf("boom"), assertErr: assert.Error, wantMessage: "boom"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+
+			var createResponse *azgo.CifsShareCreateResponse
+			var deleteResponse *azgo.CifsShareDeleteResponse
+			if tc.err == nil {
+				createResponse = &azgo.CifsShareCreateResponse{Result: azgo.CifsShareCreateResponseResult{
+					ResultStatusAttr: tc.status, ResultErrnoAttr: tc.errno,
+				}}
+				deleteResponse = &azgo.CifsShareDeleteResponse{Result: azgo.CifsShareDeleteResponseResult{
+					ResultStatusAttr: tc.status, ResultErrnoAttr: tc.errno,
+				}}
+			}
+			mock.EXPECT().SMBShareCreate("share1", "/share1").Return(createResponse, tc.err).Times(1)
+			mock.EXPECT().SMBShareDestroy("share1").Return(deleteResponse, tc.err).Times(1)
+
+			createErr := oapi.SMBShareCreate(ctx, "share1", "/share1")
+			destroyErr := oapi.SMBShareDestroy(ctx, "share1")
+
+			for _, err := range []error{createErr, destroyErr} {
+				tc.assertErr(t, err, "SMB share create and destroy must fail only for failed answers")
+				assert.Equal(t, tc.wantAPIErr, api.IsApiError(err), "only an EAPIERROR answer must be an API error")
+				if tc.wantMessage != "" {
+					assert.ErrorContains(t, err, tc.wantMessage, "the error must name the share or the cause")
+				}
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SMBShareExists pins that SMBShareExists behaves as each row expects for: exists, missing,
+// request error.
+func TestOntapAPIZAPI_SMBShareExists(t *testing.T) {
+	tests := []struct {
+		name       string
+		exists     bool
+		err        error
+		wantExists bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{name: "exists", assertErr: assert.NoError, exists: true, wantExists: true},
+		{name: "missing", assertErr: assert.NoError},
+		{name: "request error", err: fmt.Errorf("boom"), assertErr: assert.Error},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SMBShareExists("share1").Return(tc.exists, tc.err).Times(1)
+
+			exists, err := oapi.SMBShareExists(ctx, "share1")
+
+			tc.assertErr(t, err, "SMBShareExists must fail only when the request fails")
+			if err != nil {
+				assert.ErrorContains(t, err, "error while checking SMB share share1", "the error must name the share")
+			}
+			assert.Equal(t, tc.wantExists, exists, "SMBShareExists must produce the expected exists")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SMBShareAccessControl pins that SMBShareAccessControl behaves as each row expects for: no error,
+// failed status without request error, request error.
+func TestOntapAPIZAPI_SMBShareAccessControl(t *testing.T) {
+	acl := map[string]string{"Everyone": "full_control"}
+
+	tests := []struct {
+		name      string
+		errno     string
+		err       error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "no error", assertErr: assert.NoError},
+		// The response status is only inspected when the request itself fails.
+		{name: "failed status without request error", errno: azgo.EAPIERROR, assertErr: assert.NoError},
+		{name: "request error", errno: azgo.EAPIERROR, err: fmt.Errorf("failed"), assertErr: assert.Error},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+
+			status := "passed"
+			if tc.errno != "" {
+				status = "failed"
+			}
+			mock.EXPECT().SMBShareAccessControlCreate("share1", acl).Return(
+				&azgo.CifsShareAccessControlCreateResponse{Result: azgo.CifsShareAccessControlCreateResponseResult{
+					ResultStatusAttr: status, ResultErrnoAttr: tc.errno,
+				}}, tc.err).Times(1)
+			mock.EXPECT().SMBShareAccessControlDelete("share1", acl).Return(
+				&azgo.CifsShareAccessControlDeleteResponse{Result: azgo.CifsShareAccessControlDeleteResponseResult{
+					ResultStatusAttr: status, ResultErrnoAttr: tc.errno,
+				}}, tc.err).Times(1)
+
+			createErr := oapi.SMBShareAccessControlCreate(ctx, "share1", acl)
+			deleteErr := oapi.SMBShareAccessControlDelete(ctx, "share1", acl)
+
+			for _, err := range []error{createErr, deleteErr} {
+				tc.assertErr(t, err, "the ACL change must fail only when the request fails")
+				if err != nil {
+					assert.ErrorContains(t, err, "SMB share access control share1", "the error must name the share")
+				}
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeListBySnapshotParent pins that VolumeListBySnapshotParent behaves as each row expects for:
+// children sorted, no children, request error.
+func TestOntapAPIZAPI_VolumeListBySnapshotParent(t *testing.T) {
+	tests := []struct {
+		name      string
+		children  []string
+		err       error
+		wantNames api.VolumeNameList
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "children sorted",
+			assertErr: assert.NoError,
+			children:  []string{"vol_c", "vol_a", "vol_b"},
+			wantNames: api.VolumeNameList{"vol_a", "vol_b", "vol_c"},
+		},
+		{name: "no children", assertErr: assert.NoError, children: []string{}},
+		{name: "request error", err: fmt.Errorf("boom"), assertErr: assert.Error},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().VolumeListAllBackedBySnapshot(ctx, "parent", "snap1").Return(tc.children, tc.err).Times(1)
+
+			names, err := oapi.VolumeListBySnapshotParent(ctx, "snap1", "parent")
+
+			tc.assertErr(t, err, "VolumeListBySnapshotParent must fail exactly for the failing rows")
+			assert.Equal(t, tc.wantNames, names, "VolumeListBySnapshotParent must produce the expected names")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorDeleteViaDestination pins that SnapmirrorDeleteViaDestination behaves as each row
+// expects for: deleted and released, already gone, nil responses, delete fails, release api error is retried,
+// release fails.
+func TestOntapAPIZAPI_SnapmirrorDeleteViaDestination(t *testing.T) {
+	destroyed := func(errno string) *azgo.SnapmirrorDestroyResponse {
+		return &azgo.SnapmirrorDestroyResponse{Result: azgo.SnapmirrorDestroyResponseResult{ResultErrnoAttr: errno}}
+	}
+	released := func(errno string) *azgo.SnapmirrorReleaseResponse {
+		return &azgo.SnapmirrorReleaseResponse{Result: azgo.SnapmirrorReleaseResponseResult{
+			ResultErrnoAttr: errno, ResultReasonAttr: "release failed",
+		}}
+	}
+
+	tests := []struct {
+		name            string
+		destroy         *azgo.SnapmirrorDestroyResponse
+		release         *azgo.SnapmirrorReleaseResponse
+		skipRelease     bool
+		wantErr         string
+		wantIncomplete  bool
+		wantReleaseCall bool
+	}{
+		{
+			name:    "deleted and released",
+			destroy: destroyed(""),
+			release: released(""),
+		},
+		{
+			name:    "already gone",
+			destroy: destroyed(azgo.EOBJECTNOTFOUND),
+			release: released(azgo.SOURCEINFONOTFOUND),
+		},
+		{
+			name: "nil responses",
+		},
+		{
+			name:        "delete fails",
+			destroy:     destroyed(azgo.EINTERNALERROR),
+			skipRelease: true,
+			wantErr:     "error deleting snapmirror info for volume vol1",
+		},
+		{
+			name:           "release API error is retried",
+			destroy:        destroyed(""),
+			release:        released(azgo.EAPIERROR),
+			wantErr:        "operation failed, retrying",
+			wantIncomplete: true,
+		},
+		{
+			name:    "release fails",
+			destroy: destroyed(""),
+			release: released(azgo.EINTERNALERROR),
+			wantErr: "error releasing snapmirror info for volume vol1: release failed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorDeleteViaDestination("vol1", "svm1").Return(tc.destroy, nil).Times(1)
+			if !tc.skipRelease {
+				mock.EXPECT().SnapmirrorDestinationRelease("vol1").Return(tc.release, nil).Times(1)
+			}
+
+			err := oapi.SnapmirrorDeleteViaDestination(ctx, "vol1", "svm1")
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr,
+					"SnapmirrorDeleteViaDestination must report the cause of the failure")
+			} else {
+				assert.NoError(t, err, "SnapmirrorDeleteViaDestination must succeed")
+			}
+			assert.Equal(t, tc.wantIncomplete, errors.IsReconcileIncompleteError(err),
+				"only a retryable release failure must be reported as reconcile-incomplete")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorRelease pins that SnapmirrorRelease behaves as each row expects for: released,
+// relationship not found, release fails.
+func TestOntapAPIZAPI_SnapmirrorRelease(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "released", assertErr: assert.NoError},
+		{name: "relationship not found", assertErr: assert.NoError, err: errors.NotFoundError("not found")},
+		{name: "release fails", err: fmt.Errorf("boom"), assertErr: assert.Error},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorRelease("vol1", "svm1").Return(tc.err).Times(1)
+
+			err := oapi.SnapmirrorRelease(ctx, "vol1", "svm1")
+
+			tc.assertErr(t, err, "SnapmirrorRelease must fail only for errors other than not found")
+			if err != nil {
+				assert.ErrorContains(t, err, "error releasing snapmirror info for volume vol1",
+					"the error must name the volume being released")
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeWaitForStates pins that VolumeWaitForStates behaves as each row expects for: desired state
+// reached, abort state reached, neither desired nor abort state, unknown state without abort states, state missing,
+// volume missing, lookup error.
+func TestOntapAPIZAPI_VolumeWaitForStates(t *testing.T) {
+	withState := func(state string) *azgo.VolumeAttributesType {
+		return &azgo.VolumeAttributesType{
+			VolumeStateAttributesPtr: &azgo.VolumeStateAttributesType{StatePtr: new(state)},
+		}
+	}
+
+	tests := []struct {
+		name         string
+		volume       *azgo.VolumeAttributesType
+		err          error
+		abortStates  []string
+		wantErr      string
+		wantTerminal bool
+	}{
+		{
+			name:   "desired state reached",
+			volume: withState("online"),
+		},
+		{
+			name:         "abort state reached",
+			volume:       withState("error"),
+			abortStates:  []string{"error"},
+			wantErr:      "volume is in abort state",
+			wantTerminal: true,
+		},
+		{
+			name:        "neither desired nor abort state",
+			volume:      withState("offline"),
+			abortStates: []string{"error"},
+			wantErr:     "volume is neither in desired state nor in abort state",
+		},
+		{
+			name:    "unknown state without abort states",
+			volume:  withState("offline"),
+			wantErr: "volume is in unknown state",
+		},
+		{
+			name:    "state missing",
+			volume:  &azgo.VolumeAttributesType{},
+			wantErr: "volume vol1 state not found",
+		},
+		{
+			name:    "volume missing",
+			wantErr: "volume vol1 not found",
+		},
+		{
+			name:    "lookup error",
+			err:     fmt.Errorf("boom"),
+			wantErr: "error getting volume vol1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+			mock.EXPECT().VolumeGet("vol1").Return(tc.volume, tc.err).MinTimes(1)
+
+			// A tiny max elapsed time stops the backoff after the first failed check.
+			_, err := oapi.VolumeWaitForStates(ctx, "vol1", []string{"online"}, tc.abortStates, time.Millisecond)
+
+			if tc.wantErr == "" {
+				assert.NoError(t, err, "VolumeWaitForStates must succeed")
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr, "VolumeWaitForStates must report the cause of the failure")
+			_, isTerminal := err.(*api.TerminalStateError)
+			assert.Equal(t, tc.wantTerminal, isTerminal, "VolumeWaitForStates must produce the expected isTerminal")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeRecoveryQueuePurge pins that the purge is sent once for exactly the named recovery queue
+// volume and, being best effort, never returns an error even when ONTAP or the request fails.
+func TestOntapAPIZAPI_VolumeRecoveryQueuePurge(t *testing.T) {
+	tests := []struct {
+		name     string
+		response *azgo.VolumeRecoveryQueuePurgeResponse
+		err      error
+	}{
+		{
+			name: "purged",
+			response: &azgo.VolumeRecoveryQueuePurgeResponse{
+				Result: azgo.VolumeRecoveryQueuePurgeResponseResult{ResultStatusAttr: "passed"},
+			},
+		},
+		{name: "request error", err: fmt.Errorf("boom")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().VolumeRecoveryQueuePurge("vol1_rq_1234").Return(tc.response, tc.err).Times(1)
+
+			assert.NoError(t, oapi.VolumeRecoveryQueuePurge(ctx, "vol1_rq_1234"),
+				"purging the recovery queue is best effort and must never fail the caller")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeRecoveryQueueGetName pins that VolumeRecoveryQueueGetName behaves as each row expects for:
+// found, multiple matches, empty list, no attributes list, object not found, other failure, request error.
+func TestOntapAPIZAPI_VolumeRecoveryQueueGetName(t *testing.T) {
+	passed := func(names ...string) *azgo.VolumeRecoveryQueueGetIterResponse {
+		infos := make([]azgo.VolumeRecoveryQueueInfoType, 0, len(names))
+		for _, name := range names {
+			infos = append(infos, azgo.VolumeRecoveryQueueInfoType{VolumeNamePtr: new(name)})
+		}
+		return &azgo.VolumeRecoveryQueueGetIterResponse{Result: azgo.VolumeRecoveryQueueGetIterResponseResult{
+			ResultStatusAttr: "passed",
+			AttributesListPtr: &azgo.VolumeRecoveryQueueGetIterResponseResultAttributesList{
+				VolumeRecoveryQueueInfoPtr: infos,
+			},
+		}}
+	}
+	failed := func(errno string) *azgo.VolumeRecoveryQueueGetIterResponse {
+		return &azgo.VolumeRecoveryQueueGetIterResponse{Result: azgo.VolumeRecoveryQueueGetIterResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno,
+		}}
+	}
+
+	tests := []struct {
+		name         string
+		response     *azgo.VolumeRecoveryQueueGetIterResponse
+		err          error
+		wantName     string
+		assertErr    assert.ErrorAssertionFunc
+		wantNotFound bool
+	}{
+		{name: "found", assertErr: assert.NoError, response: passed("vol1_rq"), wantName: "vol1_rq"},
+		{name: "multiple matches", response: passed("vol1_a", "vol1_b"), assertErr: assert.Error},
+		{name: "empty list", response: passed(), assertErr: assert.Error, wantNotFound: true},
+		{
+			name: "no attributes list",
+			response: &azgo.VolumeRecoveryQueueGetIterResponse{
+				Result: azgo.VolumeRecoveryQueueGetIterResponseResult{ResultStatusAttr: "passed"},
+			},
+			assertErr:    assert.Error,
+			wantNotFound: true,
+		},
+		{name: "object not found", response: failed(azgo.EOBJECTNOTFOUND), assertErr: assert.Error, wantNotFound: true},
+		{name: "other failure", response: failed(azgo.EINTERNALERROR), assertErr: assert.Error},
+		{name: "request error", err: fmt.Errorf("boom"), assertErr: assert.Error},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().VolumeRecoveryQueueGetIter("vol1*").Return(tc.response, tc.err).Times(1)
+
+			name, err := oapi.VolumeRecoveryQueueGetName(ctx, "vol1")
+
+			tc.assertErr(t, err, "VolumeRecoveryQueueGetName must fail exactly for the failing rows")
+			assert.Equal(t, tc.wantNotFound, errors.IsNotFoundError(err),
+				"VolumeRecoveryQueueGetName must classify the error as NotFoundError exactly when expected")
+			assert.Equal(t, tc.wantName, name, "VolumeRecoveryQueueGetName must produce the expected name")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeCloneCreate_Failures pins that VolumeCloneCreate behaves as each row expects for: async
+// clone completes, async clone request fails, async clone job fails, sync clone request fails, snapshot missing,
+// other zapi failure. The failed-to-load-job answer is left out: it probes the source volume instead of the clone
+// (suspected bug, see TestOntapAPIZAPI_VolumeCloneCreate_SuspectedBug_ProbesTheClone).
+func TestOntapAPIZAPI_VolumeCloneCreate_Failures(t *testing.T) {
+	failed := func(errno, reason string) *azgo.VolumeCloneCreateResponse {
+		return &azgo.VolumeCloneCreateResponse{Result: azgo.VolumeCloneCreateResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno, ResultReasonAttr: reason,
+		}}
+	}
+
+	tests := []struct {
+		name    string
+		async   bool
+		setup   func(mock *mockapi.MockZapiClientInterface)
+		wantErr string
+	}{
+		{
+			name:  "async clone completes",
+			async: true,
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				response := &azgo.VolumeCloneCreateAsyncResponse{}
+				mock.EXPECT().VolumeCloneCreateAsync("clone", "source", "snap").Return(response, nil).Times(1)
+				mock.EXPECT().WaitForAsyncResponse(ctx, response, 120*time.Second).Return(nil).Times(1)
+			},
+		},
+		{
+			name:  "async clone request fails",
+			async: true,
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneCreateAsync("clone", "source", "snap").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			wantErr: "error creating volume clone",
+		},
+		{
+			name:  "async clone job fails",
+			async: true,
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				response := &azgo.VolumeCloneCreateAsyncResponse{}
+				mock.EXPECT().VolumeCloneCreateAsync("clone", "source", "snap").Return(response, nil).Times(1)
+				mock.EXPECT().WaitForAsyncResponse(ctx, response, 120*time.Second).
+					Return(fmt.Errorf("job failed")).Times(1)
+			},
+			wantErr: "waiting for async response failed",
+		},
+		{
+			name: "sync clone request fails",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneCreate("clone", "source", "snap").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			wantErr: "error creating clone: boom",
+		},
+		{
+			name: "snapshot missing",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneCreate("clone", "source", "snap").
+					Return(failed(azgo.EOBJECTNOTFOUND, ""), nil).Times(1)
+			},
+			wantErr: "snapshot snap does not exist in volume source",
+		},
+		{
+			name: "other ZAPI failure",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneCreate("clone", "source", "snap").
+					Return(failed(azgo.EINTERNALERROR, "bad"), nil).Times(1)
+			},
+			wantErr: "error creating clone",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tc.setup(mock)
+
+			err := oapi.VolumeCloneCreate(ctx, "clone", "source", "snap", tc.async)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "VolumeCloneCreate must report the cause of the failure")
+			} else {
+				assert.NoError(t, err, "VolumeCloneCreate must succeed")
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_FlexgroupDestroy_StepFailuresAndAlreadyGone pins that FlexgroupDestroy behaves as each row
+// expects for: unmount request fails, offline request fails, volume already deleted, offline fails, destroy request
+// fails, destroy fails, destroyed but not found in recovery queue.
+func TestOntapAPIZAPI_FlexgroupDestroy_StepFailuresAndAlreadyGone(t *testing.T) {
+	unmountOK := &azgo.VolumeUnmountResponse{Result: azgo.VolumeUnmountResponseResult{ResultStatusAttr: "passed"}}
+	offline := func(status, errno string) *azgo.VolumeOfflineResponse {
+		return &azgo.VolumeOfflineResponse{Result: azgo.VolumeOfflineResponseResult{
+			ResultStatusAttr: status, ResultErrnoAttr: errno,
+		}}
+	}
+	online := func(status, errno string) *azgo.VolumeOnlineResponse {
+		return &azgo.VolumeOnlineResponse{Result: azgo.VolumeOnlineResponseResult{
+			ResultStatusAttr: status, ResultErrnoAttr: errno,
+		}}
+	}
+	destroyed := func(status, errno string) *azgo.VolumeDestroyAsyncResponse {
+		return &azgo.VolumeDestroyAsyncResponse{Result: azgo.VolumeDestroyAsyncResponseResult{
+			ResultStatusAttr: status, ResultErrnoAttr: errno,
+		}}
+	}
+
+	tests := []struct {
+		name              string
+		skipRecoveryQueue bool
+		setup             func(mock *mockapi.MockZapiClientInterface)
+		wantErr           string
+	}{
+		{
+			name: "unmount request fails",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			wantErr: "error unmounting Volume fg1",
+		},
+		{
+			name: "offline request fails",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			wantErr: "error taking Volume fg1 offline",
+		},
+		{
+			name: "volume already deleted",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("failed", azgo.EVOLUMEDOESNOTEXIST), nil).Times(1)
+			},
+		},
+		{
+			name: "offline fails",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("failed", azgo.EINTERNALERROR), nil).Times(1)
+			},
+			wantErr: "error taking Volume fg1 offline",
+		},
+		{
+			name: "destroy request fails",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("failed", azgo.EVOLUMEOFFLINE), nil).Times(1)
+				mock.EXPECT().FlexGroupDestroy(ctx, "fg1", false).Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			wantErr: "error destroying volume fg1",
+		},
+		{
+			name: "destroy fails and the FlexGroup is brought back online",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("passed", ""), nil).Times(1)
+				mock.EXPECT().FlexGroupDestroy(ctx, "fg1", false).
+					Return(destroyed("failed", azgo.EINTERNALERROR), nil).Times(1)
+				mock.EXPECT().VolumeOnline("fg1").Return(online("passed", ""), nil).Times(1)
+			},
+			wantErr: "error destroying volume fg1",
+		},
+		{
+			name: "destroy fails and bringing the FlexGroup back online fails too",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("passed", ""), nil).Times(1)
+				mock.EXPECT().FlexGroupDestroy(ctx, "fg1", false).
+					Return(destroyed("failed", azgo.EINTERNALERROR), nil).Times(1)
+				mock.EXPECT().VolumeOnline("fg1").Return(online("failed", azgo.EINTERNALERROR), nil).Times(1)
+			},
+			wantErr: "error destroying volume fg1",
+		},
+		{
+			name:              "destroyed but not found in recovery queue",
+			skipRecoveryQueue: true,
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(unmountOK, nil).Times(1)
+				mock.EXPECT().VolumeOffline("fg1").Return(offline("passed", ""), nil).Times(1)
+				mock.EXPECT().FlexGroupDestroy(ctx, "fg1", false).
+					Return(destroyed("failed", azgo.EVOLUMEDOESNOTEXIST), nil).Times(1)
+				mock.EXPECT().VolumeRecoveryQueueGetIter("fg1*").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tc.setup(mock)
+
+			err := oapi.FlexgroupDestroy(ctx, "fg1", false, tc.skipRecoveryQueue)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "FlexgroupDestroy must report the cause of the failure")
+			} else {
+				assert.NoError(t, err, "FlexgroupDestroy must succeed")
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_FlexgroupListByPrefix pins that FlexgroupListByPrefix behaves as each row expects for: volumes
+// converted, no attributes list, volume without id attributes, volume without size, request error.
+func TestOntapAPIZAPI_FlexgroupListByPrefix(t *testing.T) {
+	volume := azgo.VolumeAttributesType{
+		VolumeIdAttributesPtr: &azgo.VolumeIdAttributesType{
+			NamePtr:                    new("fg1"),
+			ContainingAggregateNamePtr: new("aggr1"),
+			TypePtr:                    new("dp"),
+			CommentPtr:                 new("comment"),
+			JunctionPathPtr:            new("/fg1"),
+		},
+		VolumeSpaceAttributesPtr: &azgo.VolumeSpaceAttributesType{
+			SizePtr:                      new(1024),
+			PercentageSnapshotReservePtr: new(5),
+			SizeUsedBySnapshotsPtr:       new(10),
+			SpaceGuaranteePtr:            new("none"),
+		},
+		VolumeExportAttributesPtr: &azgo.VolumeExportAttributesType{PolicyPtr: new("default")},
+		VolumeSecurityAttributesPtr: &azgo.VolumeSecurityAttributesType{
+			VolumeSecurityUnixAttributesPtr: &azgo.VolumeSecurityUnixAttributesType{PermissionsPtr: new("0755")},
+		},
+		VolumeSnapshotAttributesPtr: &azgo.VolumeSnapshotAttributesType{
+			SnapshotPolicyPtr:       new("none"),
+			SnapdirAccessEnabledPtr: new(true),
+		},
+		VolumeAutosizeAttributesPtr: &azgo.VolumeAutosizeAttributesType{ModePtr: new("grow")},
+	}
+	listResponse := func(volumes ...azgo.VolumeAttributesType) *azgo.VolumeGetIterResponse {
+		return &azgo.VolumeGetIterResponse{Result: azgo.VolumeGetIterResponseResult{
+			ResultStatusAttr:  "passed",
+			AttributesListPtr: &azgo.VolumeGetIterResponseResultAttributesList{VolumeAttributesPtr: volumes},
+		}}
+	}
+
+	tests := []struct {
+		name        string
+		response    *azgo.VolumeGetIterResponse
+		err         error
+		assertErr   assert.ErrorAssertionFunc
+		wantVolumes api.Volumes
+	}{
+		{
+			name:      "volumes converted",
+			assertErr: assert.NoError,
+			response:  listResponse(volume),
+			wantVolumes: api.Volumes{{
+				AccessType:        "dp",
+				Aggregates:        []string{"aggr1"},
+				AutosizeMode:      "grow",
+				Comment:           "comment",
+				ExportPolicy:      "default",
+				JunctionPath:      "/fg1",
+				Name:              "fg1",
+				Size:              "1024",
+				SnapshotDir:       new(true),
+				SnapshotPolicy:    "none",
+				SnapshotReserve:   5,
+				SnapshotSpaceUsed: 10,
+				SpaceReserve:      "none",
+				UnixPermissions:   "0755",
+				DPVolume:          true,
+			}},
+		},
+		{
+			name:      "no attributes list",
+			assertErr: assert.NoError,
+			response: &azgo.VolumeGetIterResponse{
+				Result: azgo.VolumeGetIterResponseResult{ResultStatusAttr: "passed"},
+			},
+			wantVolumes: api.Volumes{},
+		},
+		{
+			name:      "volume without id attributes",
+			response:  listResponse(azgo.VolumeAttributesType{}),
+			assertErr: assert.Error,
+		},
+		{
+			name: "volume without size",
+			response: listResponse(azgo.VolumeAttributesType{
+				VolumeIdAttributesPtr:    &azgo.VolumeIdAttributesType{NamePtr: new("fg1")},
+				VolumeSpaceAttributesPtr: &azgo.VolumeSpaceAttributesType{},
+			}),
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request error",
+			err:       fmt.Errorf("boom"),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().FlexGroupGetAll("trident_").Return(tc.response, tc.err).Times(1)
+
+			volumes, err := oapi.FlexgroupListByPrefix(ctx, "trident_")
+
+			tc.assertErr(t, err, "FlexgroupListByPrefix must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, volumes, "FlexgroupListByPrefix must return no volumes on failure")
+				return
+			}
+			assert.NoError(t, err, "FlexgroupListByPrefix must succeed")
+			assert.Equal(t, tc.wantVolumes, volumes, "FlexgroupListByPrefix must produce the expected volumes")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_LunGetByName_Attributes pins that LunGetByName behaves as each row expects for: all attributes,
+// online lun with no optional attributes, negative size, lookup error.
+func TestOntapAPIZAPI_LunGetByName_Attributes(t *testing.T) {
+	tests := []struct {
+		name      string
+		lun       *azgo.LunInfoType
+		err       error
+		assertErr assert.ErrorAssertionFunc
+		validate  func(t *testing.T, lun *api.Lun)
+	}{
+		{
+			name:      "all attributes",
+			assertErr: assert.NoError,
+			lun: &azgo.LunInfoType{
+				CommentPtr:                   new("comment"),
+				PathPtr:                      new("/vol/v1/lun0"),
+				QosPolicyGroupPtr:            new("qos1"),
+				SizePtr:                      new(4096),
+				MappedPtr:                    new(true),
+				UuidPtr:                      new("uuid1"),
+				SerialNumberPtr:              new("serial1"),
+				OnlinePtr:                    new(false),
+				VolumePtr:                    new("v1"),
+				IsSpaceReservationEnabledPtr: new(true),
+				IsSpaceAllocEnabledPtr:       new(true),
+				CreationTimestampPtr:         new(0),
+			},
+			validate: func(t *testing.T, lun *api.Lun) {
+				assert.Equal(t, "comment", lun.Comment, "LunGetByName must produce the expected lun.Comment")
+				assert.Equal(t, "/vol/v1/lun0", lun.Name, "LunGetByName must produce the expected lun.Name")
+				assert.Equal(t, "qos1", lun.Qos.Name, "LunGetByName must produce the expected lun.Qos.Name")
+				assert.Equal(t, "4096", lun.Size, "LunGetByName must produce the expected lun.Size")
+				assert.True(t, lun.Mapped, "LunGetByName: lun.Mapped must be true")
+				assert.Equal(t, "uuid1", lun.UUID, "LunGetByName must produce the expected lun.UUID")
+				assert.Equal(t, "serial1", lun.SerialNumber, "LunGetByName must produce the expected lun.SerialNumber")
+				assert.Equal(t, "offline", lun.State, "LunGetByName must produce the expected lun.State")
+				assert.Equal(t, "v1", lun.VolumeName, "LunGetByName must produce the expected lun.VolumeName")
+				assert.True(t, *lun.SpaceReserved, "LunGetByName: lun.SpaceReserved must be true")
+				assert.True(t, *lun.SpaceAllocated, "LunGetByName: lun.SpaceAllocated must be true")
+				assert.NotEmpty(t, lun.CreateTime, "LunGetByName must produce lun.CreateTime")
+			},
+		},
+		{
+			name:      "online LUN with no optional attributes",
+			assertErr: assert.NoError,
+			lun:       &azgo.LunInfoType{OnlinePtr: new(true)},
+			validate: func(t *testing.T, lun *api.Lun) {
+				assert.Equal(t, "online", lun.State, "LunGetByName must produce the expected lun.State")
+				assert.Empty(t, lun.Name, "LunGetByName must produce no lun.Name")
+				assert.False(t, *lun.SpaceReserved, "LunGetByName: lun.SpaceReserved must be false")
+			},
+		},
+		{
+			name:      "negative size",
+			lun:       &azgo.LunInfoType{SizePtr: new(-1)},
+			assertErr: assert.Error,
+		},
+		{
+			name:      "lookup error",
+			err:       fmt.Errorf("boom"),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+			mock.EXPECT().LunGet("/vol/v1/lun0").Return(tc.lun, tc.err).Times(1)
+
+			lun, err := oapi.LunGetByName(ctx, "/vol/v1/lun0")
+
+			tc.assertErr(t, err, "LunGetByName must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, lun, "LunGetByName must return no lun on failure")
+				return
+			}
+			assert.NoError(t, err, "LunGetByName must succeed")
+			tc.validate(t, lun)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeModifiers_ErrorPaths pins that VolumeModifiers behaves as each row expects for: flexgroup
+// set comment, flexgroup modify unix permissions, flexgroup modify snapshot directory access, flexgroup mount api
+// error, flexgroup mount other failure, volume set qos policy group name, volume clone split start, snapshot
+// restore volume.
+func TestOntapAPIZAPI_VolumeModifiers_ErrorPaths(t *testing.T) {
+	modifyFailed := &azgo.VolumeModifyIterAsyncResponse{Result: azgo.VolumeModifyIterAsyncResponseResult{
+		ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR,
+	}}
+	qos := api.QosPolicyGroup{Name: "qos1", Kind: api.QosPolicyGroupKind}
+
+	tests := []struct {
+		name    string
+		setup   func(mock *mockapi.MockZapiClientInterface)
+		call    func(oapi api.OntapAPI) error
+		wantErr string
+	}{
+		{
+			name: "FlexgroupSetComment",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupSetComment(ctx, "fg1", "comment").Return(modifyFailed, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupSetComment(ctx, "fg1", "pvc-1", "comment")
+			},
+			wantErr: "volume pvc-1 modify failed",
+		},
+		{
+			name: "FlexgroupModifyUnixPermissions",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupModifyUnixPermissions(ctx, "fg1", "0755").
+					Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupModifyUnixPermissions(ctx, "fg1", "pvc-1", "0755")
+			},
+			wantErr: "volume pvc-1 modify failed",
+		},
+		{
+			name: "FlexgroupModifySnapshotDirectoryAccess",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupVolumeModifySnapshotDirectoryAccess(ctx, "fg1", true).
+					Return(modifyFailed, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupModifySnapshotDirectoryAccess(ctx, "fg1", true)
+			},
+			wantErr: "error modifying snapshot directory access",
+		},
+		{
+			name: "FlexgroupMount API error",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeMount("fg1", "/fg1").Return(&azgo.VolumeMountResponse{
+					Result: azgo.VolumeMountResponseResult{ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EAPIERROR},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				err := oapi.FlexgroupMount(ctx, "fg1", "/fg1")
+				if !api.IsApiError(err) {
+					return fmt.Errorf("expected API error, got %v", err)
+				}
+				return err
+			},
+			wantErr: "Code: 13001",
+		},
+		{
+			name: "FlexgroupMount other failure",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeMount("fg1", "/fg1").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupMount(ctx, "fg1", "/fg1")
+			},
+			wantErr: "error mounting volume to junction",
+		},
+		{
+			name: "VolumeSetQosPolicyGroupName",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeSetQosPolicyGroupName("vol1", qos).Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.VolumeSetQosPolicyGroupName(ctx, "vol1", qos)
+			},
+			wantErr: "error setting quality of service policy",
+		},
+		{
+			name: "VolumeCloneSplitStart",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneSplitStart("clone").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.VolumeCloneSplitStart(ctx, "clone")
+			},
+			wantErr: "error splitting clone",
+		},
+		{
+			name: "SnapshotRestoreVolume",
+			setup: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotRestoreVolume("snap1", "vol1").Return(nil, fmt.Errorf("boom")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.SnapshotRestoreVolume(ctx, "snap1", "vol1")
+			},
+			wantErr: "error restoring snapshot",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tc.setup(mock)
+
+			err := tc.call(oapi)
+
+			assert.ErrorContains(t, err, tc.wantErr, "VolumeModifiers must report the cause of the failure")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_UnsupportedOperations pins that every operation ZAPI cannot perform returns an UnsupportedError
+// and a zero result without calling the ZAPI client, so callers can detect the gap and fall back to another path.
+func TestOntapAPIZAPI_UnsupportedOperations(t *testing.T) {
+	const (
+		volName = "vol1"
+		nsUUID  = "ns-7f3c-uuid"
+		ssUUID  = "ss-91ab-uuid"
+		hostNQN = "nqn.2014-08.org.nvmexpress:uuid:host1"
+	)
+
+	tests := []struct {
+		name string
+		call func(oapi api.OntapAPI) (any, error)
+	}{
+		{"VolumeCreateBalanced", func(o api.OntapAPI) (any, error) {
+			return o.VolumeCreateBalanced(ctx, api.Volume{Name: volName})
+		}},
+		{"VolumeModify", func(o api.OntapAPI) (any, error) {
+			return nil, o.VolumeModify(ctx, api.Volume{Name: volName})
+		}},
+		{"VolumeMove", func(o api.OntapAPI) (any, error) { return o.VolumeMove(ctx, volName, "aggr2", true) }},
+		{"LunMapAddReportingNode", func(o api.OntapAPI) (any, error) {
+			return nil, o.LunMapAddReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node1")
+		}},
+		{"LunMapRemoveReportingNode", func(o api.OntapAPI) (any, error) {
+			return nil, o.LunMapRemoveReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node1")
+		}},
+		{"FlexgroupCreateBalanced", func(o api.OntapAPI) (any, error) {
+			return nil, o.FlexgroupCreateBalanced(ctx, api.Volume{Name: volName})
+		}},
+		{"FlexgroupModify", func(o api.OntapAPI) (any, error) {
+			return nil, o.FlexgroupModify(ctx, api.Volume{Name: volName})
+		}},
+		{"GetNodeForAggregate", func(o api.OntapAPI) (any, error) { return o.GetNodeForAggregate(ctx, "aggr1") }},
+		{"JobGet", func(o api.OntapAPI) (any, error) { return o.JobGet(ctx, "job-1") }},
+		{"NVMeNamespaceCreate", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceCreate(ctx, api.NVMeNamespace{Name: "/vol/vol1/ns0"})
+		}},
+		{"NVMeNamespaceSetSize", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceSetSize(ctx, nsUUID, 1073741824)
+		}},
+		{"NVMeNamespaceSetComment", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceSetComment(ctx, "/vol/vol1/ns0", "comment")
+		}},
+		{"NVMeNamespaceSetQosPolicyGroup", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceSetQosPolicyGroup(ctx, "/vol/vol1/ns0", api.QosPolicyGroup{Name: "qos1"})
+		}},
+		{"NVMeNamespaceRename", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceRename(ctx, nsUUID, "/vol/vol1/ns1")
+		}},
+		{"NVMeNamespaceExists", func(o api.OntapAPI) (any, error) {
+			return o.NVMeNamespaceExists(ctx, "/vol/vol1/ns0")
+		}},
+		{"NVMeNamespaceGetByName", func(o api.OntapAPI) (any, error) {
+			return o.NVMeNamespaceGetByName(ctx, "/vol/vol1/ns0")
+		}},
+		{"NVMeNamespaceList", func(o api.OntapAPI) (any, error) { return o.NVMeNamespaceList(ctx, "/vol/vol1/*") }},
+		{"NamespaceSize", func(o api.OntapAPI) (any, error) {
+			return o.(api.OntapAPIZAPI).NamespaceSize(ctx, "ss1")
+		}},
+		{"NVMeNamespaceDelete", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceDelete(ctx, "/vol/vol1/ns0")
+		}},
+		{"NVMeSubsystemCreate", func(o api.OntapAPI) (any, error) { return o.NVMeSubsystemCreate(ctx, "ss1", "c") }},
+		{"NVMeSubsystemAddNamespace", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeSubsystemAddNamespace(ctx, ssUUID, nsUUID)
+		}},
+		{"NVMeSubsystemList", func(o api.OntapAPI) (any, error) { return o.NVMeSubsystemList(ctx, "ss*") }},
+		{"NVMeSubsystemRemoveNamespace", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeSubsystemRemoveNamespace(ctx, ssUUID, nsUUID)
+		}},
+		{"NVMeSubsystemGetNamespaceCount", func(o api.OntapAPI) (any, error) {
+			return o.NVMeSubsystemGetNamespaceCount(ctx, ssUUID)
+		}},
+		{"NVMeSubsystemDelete", func(o api.OntapAPI) (any, error) { return nil, o.NVMeSubsystemDelete(ctx, ssUUID) }},
+		{"NVMeSubsystemGetByName", func(o api.OntapAPI) (any, error) { return o.NVMeSubsystemGetByName(ctx, "ss1") }},
+		{"NVMeAddHostToSubsystem", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeAddHostToSubsystem(ctx, hostNQN, ssUUID)
+		}},
+		{"NVMeRemoveHostFromSubsystem", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeRemoveHostFromSubsystem(ctx, hostNQN, ssUUID)
+		}},
+		{"NVMeIsNamespaceMapped", func(o api.OntapAPI) (any, error) {
+			return o.NVMeIsNamespaceMapped(ctx, ssUUID, nsUUID)
+		}},
+		{"NVMeEnsureNamespaceMapped", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeEnsureNamespaceMapped(ctx, ssUUID, nsUUID)
+		}},
+		{"NVMeNamespaceGetSize", func(o api.OntapAPI) (any, error) { return o.NVMeNamespaceGetSize(ctx, "ss1") }},
+		{"NVMeGetNamespaceUUIDsForSubsystem", func(o api.OntapAPI) (any, error) {
+			return o.NVMeGetNamespaceUUIDsForSubsystem(ctx, ssUUID)
+		}},
+		{"NVMeGetHostsOfSubsystem", func(o api.OntapAPI) (any, error) {
+			return o.NVMeGetHostsOfSubsystem(ctx, ssUUID)
+		}},
+		{"NVMeGetSubsystemsForNamespace", func(o api.OntapAPI) (any, error) {
+			return o.NVMeGetSubsystemsForNamespace(ctx, nsUUID)
+		}},
+		{"StorageUnitExists", func(o api.OntapAPI) (any, error) { return o.StorageUnitExists(ctx, "su1") }},
+		{"StorageUnitSnapshotCreate", func(o api.OntapAPI) (any, error) {
+			return nil, o.StorageUnitSnapshotCreate(ctx, "snap1", "su1")
+		}},
+		{"StorageUnitSnapshotInfo", func(o api.OntapAPI) (any, error) {
+			return o.StorageUnitSnapshotInfo(ctx, "snap1", "su1")
+		}},
+		{"StorageUnitSnapshotList", func(o api.OntapAPI) (any, error) { return o.StorageUnitSnapshotList(ctx, "su1") }},
+		{"StorageUnitSnapshotRestore", func(o api.OntapAPI) (any, error) {
+			return nil, o.StorageUnitSnapshotRestore(ctx, "snap1", "su1")
+		}},
+		{"StorageUnitSnapshotDelete", func(o api.OntapAPI) (any, error) {
+			return nil, o.StorageUnitSnapshotDelete(ctx, "snap1", "su1")
+		}},
+		{"StorageUnitCloneCreate", func(o api.OntapAPI) (any, error) {
+			return nil, o.StorageUnitCloneCreate(ctx, "su1-clone", "su1", "snap1")
+		}},
+		{"StorageUnitCloneSplitStart", func(o api.OntapAPI) (any, error) {
+			return nil, o.StorageUnitCloneSplitStart(ctx, "su1-clone")
+		}},
+		{"StorageUnitListBySnapshotParent", func(o api.OntapAPI) (any, error) {
+			return o.StorageUnitListBySnapshotParent(ctx, "snap1", "su1")
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The mock has no expectations, so any call into the ZAPI client fails the test.
+			ctrl, _, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+
+			result, err := tt.call(oapi)
+
+			assert.True(t, errors.IsUnsupportedError(err), "%s must report that ZAPI does not support it", tt.name)
+			assert.Empty(t, result, "%s must not return a result alongside the unsupported error", tt.name)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_IsREST pins that the ZAPI abstraction identifies itself as not REST, which drivers use to pick
+// the ZAPI-only code paths.
+func TestOntapAPIZAPI_IsREST(t *testing.T) {
+	ctrl, _, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+
+	assert.False(t, oapi.IsREST(), "the ZAPI abstraction must not report itself as REST")
+}
+
+// TestOntapAPIZAPI_Delegations pins that the thin wrappers forward to the matching ZAPI client call with the
+// caller's arguments and pass the result back unchanged, including the FlexGroup wrappers that reuse the FlexVol
+// calls.
+func TestOntapAPIZAPI_Delegations(t *testing.T) {
+	const (
+		fgName   = "fg1"
+		snapName = "snap1"
+		svmUUID  = "svm-5d2e-uuid"
+	)
+	qos := api.QosPolicyGroup{Name: "qos-gold", Kind: api.QosPolicyGroupKind}
+	passedModify := &azgo.VolumeModifyIterResponse{Result: azgo.VolumeModifyIterResponseResult{
+		ResultStatusAttr: "passed",
+	}}
+
+	tests := []struct {
+		name       string
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		call       func(oapi api.OntapAPI) (any, error)
+		expected   any
+	}{
+		{
+			name:       "Terminate",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) { mock.EXPECT().Terminate().Times(1) },
+			call: func(oapi api.OntapAPI) (any, error) {
+				oapi.Terminate()
+				return nil, nil
+			},
+		},
+		{
+			name: "IsSVMDRCapable",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().IsVserverDRCapable(ctx).Return(true, nil).Times(1)
+			},
+			call:     func(oapi api.OntapAPI) (any, error) { return oapi.IsSVMDRCapable(ctx) },
+			expected: true,
+		},
+		{
+			name: "GetSVMUUID",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SVMUUID().Return(svmUUID).Times(1)
+			},
+			call:     func(oapi api.OntapAPI) (any, error) { return oapi.GetSVMUUID(), nil },
+			expected: svmUUID,
+		},
+		{
+			name: "SVMUUID",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SVMUUID().Return(svmUUID).Times(1)
+			},
+			call:     func(oapi api.OntapAPI) (any, error) { return oapi.(api.OntapAPIZAPI).SVMUUID(), nil },
+			expected: svmUUID,
+		},
+		{
+			name: "SetSVMUUID",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SetSVMUUID(svmUUID).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				oapi.(api.OntapAPIZAPI).SetSVMUUID(svmUUID)
+				return nil, nil
+			},
+		},
+		{
+			name: "GetSVMState",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().GetSVMState(ctx).Return("running", nil).Times(1)
+			},
+			call:     func(oapi api.OntapAPI) (any, error) { return oapi.GetSVMState(ctx) },
+			expected: "running",
+		},
+		{
+			name: "GetSVMPeers",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().GetPeeredVservers(ctx).Return([]string{"svm-peer1", "svm-peer2"}, nil).Times(1)
+			},
+			call:     func(oapi api.OntapAPI) (any, error) { return oapi.GetSVMPeers(ctx) },
+			expected: []string{"svm-peer1", "svm-peer2"},
+		},
+		{
+			name: "FlexgroupCloneSplitStart uses the volume clone split",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeCloneSplitStart(fgName).Return(&azgo.VolumeCloneSplitStartResponse{
+					Result: azgo.VolumeCloneSplitStartResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) { return nil, oapi.FlexgroupCloneSplitStart(ctx, fgName) },
+		},
+		{
+			name: "FlexgroupSetQosPolicyGroupName uses the volume QoS call",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeSetQosPolicyGroupName(fgName, qos).Return(passedModify, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				return nil, oapi.FlexgroupSetQosPolicyGroupName(ctx, fgName, qos)
+			},
+		},
+		{
+			name: "FlexgroupModifyExportPolicy uses the volume export policy call",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeModifyExportPolicy(fgName, "policy-fg1").Return(passedModify, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				return nil, oapi.FlexgroupModifyExportPolicy(ctx, fgName, "policy-fg1")
+			},
+		},
+		{
+			name: "FlexgroupSnapshotCreate uses the volume snapshot create",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotCreate(snapName, fgName).Return(&azgo.SnapshotCreateResponse{
+					Result: azgo.SnapshotCreateResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				return nil, oapi.FlexgroupSnapshotCreate(ctx, snapName, fgName)
+			},
+		},
+		{
+			name: "FlexgroupSnapshotList uses the volume snapshot list",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotList(fgName).Return(&azgo.SnapshotGetIterResponse{
+					Result: azgo.SnapshotGetIterResponseResult{
+						ResultStatusAttr: "passed",
+						AttributesListPtr: &azgo.SnapshotGetIterResponseResultAttributesList{
+							SnapshotInfoPtr: []azgo.SnapshotInfoType{{NamePtr: new(snapName), AccessTimePtr: new(0)}},
+						},
+					},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) { return oapi.FlexgroupSnapshotList(ctx, fgName) },
+			expected: api.Snapshots{
+				{Name: snapName, CreateTime: time.Unix(0, 0).UTC().Format(convert.TimestampFormat)},
+			},
+		},
+		{
+			name: "SnapshotRestoreFlexgroup uses the volume snapshot restore",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotRestoreVolume(snapName, fgName).Return(&azgo.SnapshotRestoreVolumeResponse{
+					Result: azgo.SnapshotRestoreVolumeResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				return nil, oapi.SnapshotRestoreFlexgroup(ctx, snapName, fgName)
+			},
+		},
+		{
+			name: "FlexgroupSnapshotDelete uses the volume snapshot delete",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotDelete(snapName, fgName).Return(&azgo.SnapshotDeleteResponse{
+					Result: azgo.SnapshotDeleteResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				return nil, oapi.FlexgroupSnapshotDelete(ctx, snapName, fgName)
+			},
+		},
+		{
+			name: "SnapmirrorUpdate",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapmirrorUpdate("vol1_dst", snapName).Return(&azgo.SnapmirrorUpdateResponse{
+					Result: azgo.SnapmirrorUpdateResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) { return nil, oapi.SnapmirrorUpdate(ctx, "vol1_dst", snapName) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			result, err := tt.call(oapi)
+
+			assert.NoError(t, err, "%s must succeed when the ZAPI call succeeds", tt.name)
+			assert.Equal(t, tt.expected, result, "%s must return what the ZAPI call reported", tt.name)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_Delegations_Failures pins that the thin wrappers report a failed ZAPI call as an error instead
+// of success.
+func TestOntapAPIZAPI_Delegations_Failures(t *testing.T) {
+	failedErrno := "13115"
+
+	tests := []struct {
+		name       string
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		call       func(oapi api.OntapAPI) error
+		wantErr    string
+	}{
+		{
+			name: "SnapmirrorUpdate fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapmirrorUpdate("vol1_dst", "snap1").Return(&azgo.SnapmirrorUpdateResponse{
+					Result: azgo.SnapmirrorUpdateResponseResult{
+						ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno,
+					},
+				}, nil).Times(1)
+			},
+			call:    func(oapi api.OntapAPI) error { return oapi.SnapmirrorUpdate(ctx, "vol1_dst", "snap1") },
+			wantErr: failedErrno,
+		},
+		{
+			name: "VolumeSnapshotCreate request fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotCreate("snap1", "vol1").Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			call:    func(oapi api.OntapAPI) error { return oapi.VolumeSnapshotCreate(ctx, "snap1", "vol1") },
+			wantErr: "error creating snapshot",
+		},
+		{
+			name: "VolumeSize request fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeSize("vol1").Return(0, fmt.Errorf("flexvol vol1 not found")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				size, err := oapi.VolumeSize(ctx, "vol1")
+				assert.Zero(t, size, "VolumeSize must not report a size when the lookup fails")
+				return err
+			},
+			wantErr: "flexvol vol1 not found",
+		},
+		{
+			name: "LunSize request fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunSize("/vol/vol1/lun0").Return(0, fmt.Errorf("LUN not found")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				size, err := oapi.LunSize(ctx, "/vol/vol1/lun0")
+				assert.Zero(t, size, "LunSize must not report a size when the lookup fails")
+				return err
+			},
+			wantErr: "LUN not found",
+		},
+		{
+			name: "LunRename fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunRename("/vol/vol1/lun0", "/vol/vol1/lun1").Return(&azgo.LunMoveResponse{
+					Result: azgo.LunMoveResponseResult{ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno},
+				}, nil).Times(1)
+			},
+			call:    func(oapi api.OntapAPI) error { return oapi.LunRename(ctx, "/vol/vol1/lun0", "/vol/vol1/lun1") },
+			wantErr: "LUN /vol/vol1/lun0 rename failed",
+		},
+		{
+			name: "LunMapInfo fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunMapListInfo("/vol/vol1/lun0").Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				lunID, err := oapi.LunMapInfo(ctx, "igroup1", "/vol/vol1/lun0")
+				assert.Equal(t, -1, lunID, "LunMapInfo must report no LUN ID when the lookup fails")
+				return err
+			},
+			wantErr: "connection reset",
+		},
+		{
+			name: "EnsureIgroupAdded fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().IgroupAdd("igroup1", "iqn.1993-08.org.debian:01:host1").Return(&azgo.IgroupAddResponse{
+					Result: azgo.IgroupAddResponseResult{ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.EnsureIgroupAdded(ctx, "igroup1", "iqn.1993-08.org.debian:01:host1")
+			},
+			wantErr: "error adding IQN iqn.1993-08.org.debian:01:host1 to igroup igroup1",
+		},
+		{
+			name: "IgroupRemove fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().IgroupRemove("igroup1", "iqn.1993-08.org.debian:01:host1", true).Return(
+					&azgo.IgroupRemoveResponse{Result: azgo.IgroupRemoveResponseResult{
+						ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno,
+					}}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.IgroupRemove(ctx, "igroup1", "iqn.1993-08.org.debian:01:host1", true)
+			},
+			wantErr: "error removing IQN iqn.1993-08.org.debian:01:host1 from igroup igroup1",
+		},
+		{
+			name: "GetSVMAggregateAttributes request fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VserverShowAggrGetIterRequest().Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				aggrs, err := oapi.GetSVMAggregateAttributes(ctx)
+				assert.Nil(t, aggrs, "GetSVMAggregateAttributes must not report aggregates when the lookup fails")
+				return err
+			},
+			wantErr: "connection reset",
+		},
+		{
+			name: "GetSVMAggregateAttributes without a response",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VserverShowAggrGetIterRequest().Return(nil, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				aggrs, err := oapi.GetSVMAggregateAttributes(ctx)
+				assert.Nil(t, aggrs, "GetSVMAggregateAttributes must not report aggregates without a response")
+				return err
+			},
+			wantErr: "unable to inspect ONTAP backend",
+		},
+		{
+			name: "FlexgroupUnmount fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(&azgo.VolumeUnmountResponse{
+					Result: azgo.VolumeUnmountResponseResult{ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno},
+				}, nil).Times(1)
+			},
+			call:    func(oapi api.OntapAPI) error { return oapi.FlexgroupUnmount(ctx, "fg1", true) },
+			wantErr: "error unmounting Volume fg1",
+		},
+		{
+			name: "ExportPolicyExists lookup fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().ExportPolicyGet("policy1").Return(&azgo.ExportPolicyGetResponse{
+					Result: azgo.ExportPolicyGetResponseResult{
+						ResultStatusAttr: "failed", ResultErrnoAttr: failedErrno,
+					},
+				}, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				exists, err := oapi.ExportPolicyExists(ctx, "policy1")
+				assert.False(t, exists, "ExportPolicyExists must not report a policy whose lookup failed")
+				return err
+			},
+			wantErr: "error getting export policy",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := tt.call(oapi)
+
+			assert.ErrorContains(t, err, tt.wantErr, "%s must report the failure", tt.name)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeRecoveryQueuePurge_BestEffort pins that VolumeRecoveryQueuePurge sends one purge for the
+// recovery-queue name it is given and never fails the delete that called it, whatever ONTAP answers.
+func TestOntapAPIZAPI_VolumeRecoveryQueuePurge_BestEffort(t *testing.T) {
+	const rqName = "vol1_1771"
+	failed := func(errno string) *azgo.VolumeRecoveryQueuePurgeResponse {
+		return &azgo.VolumeRecoveryQueuePurgeResponse{Result: azgo.VolumeRecoveryQueuePurgeResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno, ResultReasonAttr: "injected",
+		}}
+	}
+
+	tests := []struct {
+		name     string
+		response *azgo.VolumeRecoveryQueuePurgeResponse
+		err      error
+	}{
+		{name: "purge request fails", err: fmt.Errorf("connection reset")},
+		{name: "volume already purged", response: failed(azgo.EOBJECTNOTFOUND)},
+		{name: "purge not allowed on the SVM", response: failed(azgo.EVSERVER_OP_NOT_ALLOWED)},
+		{name: "purge fails for another reason", response: failed(azgo.EINTERNALERROR)},
+		{
+			name: "volume purged",
+			response: &azgo.VolumeRecoveryQueuePurgeResponse{Result: azgo.VolumeRecoveryQueuePurgeResponseResult{
+				ResultStatusAttr: "passed",
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().VolumeRecoveryQueuePurge(rqName).Return(tt.response, tt.err).Times(1)
+
+			err := oapi.VolumeRecoveryQueuePurge(ctx, rqName)
+
+			assert.NoError(t, err, "a recovery queue purge is best effort and must never fail the delete")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeDestroy_FailuresAndRecoveryQueue pins that VolumeDestroy reports request and ZAPI
+// failures, and that a volume missing from the recovery queue after a successful destroy is not purged and is not
+// an error.
+func TestOntapAPIZAPI_VolumeDestroy_FailuresAndRecoveryQueue(t *testing.T) {
+	const volName = "vol1"
+
+	tests := []struct {
+		name              string
+		skipRecoveryQueue bool
+		setupMocks        func(mock *mockapi.MockZapiClientInterface)
+		assertErr         assert.ErrorAssertionFunc
+	}{
+		{
+			name: "destroy request fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeDestroy(volName, true).Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			assertErr: assert.Error,
+		},
+		{
+			name: "destroy fails for a reason other than a missing volume",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeDestroy(volName, true).Return(&azgo.VolumeDestroyResponse{
+					Result: azgo.VolumeDestroyResponseResult{
+						ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "busy",
+					},
+				}, nil).Times(1)
+			},
+			assertErr: assert.Error,
+		},
+		{
+			name:              "destroyed but not in the recovery queue",
+			skipRecoveryQueue: true,
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeDestroy(volName, true).Return(&azgo.VolumeDestroyResponse{
+					Result: azgo.VolumeDestroyResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+				mock.EXPECT().VolumeRecoveryQueueGetIter(volName+"*").Return(nil, fmt.Errorf("lookup failed")).Times(1)
+				mock.EXPECT().VolumeRecoveryQueuePurge(gomock.Any()).Times(0)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := oapi.VolumeDestroy(ctx, volName, true, tt.skipRecoveryQueue)
+
+			tt.assertErr(t, err, "VolumeDestroy must fail only when the destroy itself fails")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_VolumeCreate_MissingResponse pins that VolumeCreate fails when ZAPI returns neither a response
+// nor an error, instead of reporting a volume that may not exist.
+func TestOntapAPIZAPI_VolumeCreate_MissingResponse(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	volume := api.Volume{
+		Name: "vol1", Aggregates: []string{"aggr1"}, Size: "1073741824", SnapshotReserve: 5,
+	}
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+	mock.EXPECT().VolumeCreate(ctx, volume.Name, "aggr1", volume.Size, "", "", "", "", "", "", "", "",
+		api.QosPolicyGroup{}, nil, 5, false).Return(nil, nil).Times(1)
+
+	uuid, err := oapi.VolumeCreate(ctx, volume)
+
+	assert.ErrorContains(t, err, "missing volume create response", "a missing create response must be an error")
+	assert.Empty(t, uuid, "ZAPI never reports a volume UUID on create")
+}
+
+// TestOntapAPIZAPI_LunCloneCreate_Failures pins that LunCloneCreate rejects a malformed snapshot path before calling
+// ONTAP, reports request and ZAPI failures, and accepts a failed-to-load-job answer once the clone is found.
+func TestOntapAPIZAPI_LunCloneCreate_Failures(t *testing.T) {
+	const (
+		flexvol  = "flexvol1"
+		cloneLun = "lun0-clone"
+	)
+	qos := api.QosPolicyGroup{Name: "qos-gold", Kind: api.QosPolicyGroupKind}
+	failed := func(errno, reason string) *azgo.CloneCreateResponse {
+		return &azgo.CloneCreateResponse{Result: azgo.CloneCreateResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno, ResultReasonAttr: reason,
+		}}
+	}
+
+	tests := []struct {
+		name       string
+		source     string
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		wantErr    string
+	}{
+		{
+			name:       "snapshot path with a nested flexvol name",
+			source:     "/vol/flexvol1/extra/.snapshot/snap1/lun0",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {},
+			wantErr:    "does not match expected pattern",
+		},
+		{
+			name:   "clone request fails",
+			source: "lun0",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunCloneCreate(flexvol, "lun0", "", cloneLun, qos).
+					Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			wantErr: "error creating clone: connection reset",
+		},
+		{
+			name:   "snapshot missing",
+			source: "/vol/flexvol1/.snapshot/snap1/lun0",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunCloneCreate(flexvol, "lun0", "snap1", cloneLun, qos).
+					Return(failed(azgo.EOBJECTNOTFOUND, "not found"), nil).Times(1)
+			},
+			wantErr: "snapshot does not exist in volume lun0",
+		},
+		{
+			name:   "job load failure but the clone exists",
+			source: "lun0",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunCloneCreate(flexvol, "lun0", "", cloneLun, qos).
+					Return(failed(azgo.EINTERNALERROR, "Failed to load job"), nil).Times(1)
+				mock.EXPECT().VolumeExists(ctx, cloneLun).Return(true, nil).Times(1)
+			},
+		},
+		{
+			name:   "other ZAPI failure",
+			source: "lun0",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunCloneCreate(flexvol, "lun0", "", cloneLun, qos).
+					Return(failed(azgo.EAPIERROR, "invalid"), nil).Times(1)
+			},
+			wantErr: "error creating clone",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := oapi.LunCloneCreate(ctx, flexvol, tt.source, cloneLun, qos)
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err, "LunCloneCreate must succeed once the clone is found")
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr, "LunCloneCreate must report the cause of the failure")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_LunCloneCreate_ProbeRetriesUntilCloneAppears pins that after a failed-to-load-job answer the
+// clone probe keeps polling through a lookup error and a not-yet-present answer, and succeeds once ONTAP reports
+// the clone.
+func TestOntapAPIZAPI_LunCloneCreate_ProbeRetriesUntilCloneAppears(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().LunCloneCreate("flexvol1", "lun0", "", "lun0-clone", api.QosPolicyGroup{}).Return(
+		&azgo.CloneCreateResponse{Result: azgo.CloneCreateResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "Failed to load job",
+		}}, nil).Times(1)
+	gomock.InOrder(
+		mock.EXPECT().VolumeExists(ctx, "lun0-clone").Return(false, fmt.Errorf("connection reset")).Times(1),
+		mock.EXPECT().VolumeExists(ctx, "lun0-clone").Return(false, nil).Times(1),
+		mock.EXPECT().VolumeExists(ctx, "lun0-clone").Return(true, nil).Times(1),
+	)
+
+	err := oapi.LunCloneCreate(ctx, "flexvol1", "lun0", "lun0-clone", api.QosPolicyGroup{})
+
+	assert.NoError(t, err, "the probe must retry until the clone appears")
+}
+
+// TestOntapAPIZAPI_LunCreate_OtherAPIError pins that an EAPIERROR that is not a duplicate create job is returned
+// as the ZAPI error itself, not as a job-exists error that would make the caller skip the create.
+func TestOntapAPIZAPI_LunCreate_OtherAPIError(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	lun := api.Lun{
+		Name: "/vol/vol1/lun0", Size: "1g", OsType: "linux", SpaceReserved: new(false), SpaceAllocated: new(true),
+	}
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+	mock.EXPECT().LunCreate(lun.Name, 1073741824, "linux", api.QosPolicyGroup{}, false, true).Return(
+		&azgo.LunCreateBySizeResponse{Result: azgo.LunCreateBySizeResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EAPIERROR, ResultReasonAttr: "Invalid ostype",
+		}}, nil).Times(1)
+
+	err := oapi.LunCreate(ctx, lun)
+
+	assert.ErrorContains(t, err, "Invalid ostype", "the ONTAP reason must be kept in the error")
+	assert.False(t, api.IsVolumeCreateJobExistsError(err), "only a duplicate create job may be reported as such")
+	assert.False(t, api.IsTooManyLunsError(err), "an invalid request is not a full FlexVol")
+}
+
+// TestOntapAPIZAPI_LunSetAttribute_Failures pins which attribute failures LunSetAttribute tolerates: the driver
+// context and LUKS attributes are best effort and the pool name is still saved, while the format options and pool
+// name attributes fail the call.
+func TestOntapAPIZAPI_LunSetAttribute_Failures(t *testing.T) {
+	const lunPath = "/vol/vol1/lun0"
+	passed := &azgo.LunSetAttributeResponse{Result: azgo.LunSetAttributeResponseResult{ResultStatusAttr: "passed"}}
+	failed := &azgo.LunSetAttributeResponse{Result: azgo.LunSetAttributeResponseResult{
+		ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR,
+	}}
+
+	tests := []struct {
+		name          string
+		context       string
+		luks          string
+		formatOptions string
+		setupMocks    func(mock *mockapi.MockZapiClientInterface)
+		wantErr       string
+	}{
+		{
+			name:    "driver context attribute fails",
+			context: "csi",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				gomock.InOrder(
+					mock.EXPECT().LunSetAttribute(lunPath, "context", "csi").Return(failed, nil).Times(1),
+					mock.EXPECT().LunSetAttribute(lunPath, "poolName", "pool1").Return(passed, nil).Times(1),
+				)
+			},
+		},
+		{
+			name: "LUKS attribute fails",
+			luks: "true",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				gomock.InOrder(
+					mock.EXPECT().LunSetAttribute(lunPath, "LUKS", "true").Return(nil, fmt.Errorf("reset")).Times(1),
+					mock.EXPECT().LunSetAttribute(lunPath, "poolName", "pool1").Return(passed, nil).Times(1),
+				)
+			},
+		},
+		{
+			name:          "format options attribute fails",
+			formatOptions: "-E stride=256",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunSetAttribute(lunPath, "formatOptions", "-E stride=256").Return(failed, nil).Times(1)
+				mock.EXPECT().LunSetAttribute(lunPath, "poolName", "pool1").Times(0)
+			},
+			wantErr: "failed to save the formatOptions attribute",
+		},
+		{
+			name: "pool name attribute fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().LunSetAttribute(lunPath, "poolName", "pool1").Return(failed, nil).Times(1)
+			},
+			wantErr: "failed to save the pool name attribute",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := oapi.LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "", tt.context, tt.luks,
+				tt.formatOptions, "pool1")
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err, "a failed best-effort attribute must not fail LunSetAttribute")
+				return
+			}
+			assert.ErrorContains(t, err, tt.wantErr, "LunSetAttribute must name the attribute that failed")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_LunListIgroupsMapped_TwoIgroups pins that LunListIgroupsMapped returns every igroup the LUN is
+// mapped to, in the order ONTAP reports them.
+func TestOntapAPIZAPI_LunListIgroupsMapped_TwoIgroups(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().LunMapsGetByLun("/vol/vol1/lun0").Return(&azgo.LunMapGetIterResponse{
+		Result: azgo.LunMapGetIterResponseResult{
+			ResultStatusAttr: "passed",
+			AttributesListPtr: &azgo.LunMapGetIterResponseResultAttributesList{
+				LunMapInfoPtr: []azgo.LunMapInfoType{
+					{InitiatorGroupPtr: new("igroup-node1")}, {InitiatorGroupPtr: new("igroup-node2")},
+				},
+			},
+		},
+	}, nil).Times(1)
+
+	igroups, err := oapi.LunListIgroupsMapped(ctx, "/vol/vol1/lun0")
+
+	assert.NoError(t, err, "listing the igroups of a mapped LUN must succeed")
+	assert.Equal(t, []string{"igroup-node1", "igroup-node2"}, igroups, "every mapped igroup must be returned")
+}
+
+// TestOntapAPIZAPI_LunUnmap_Outcomes pins that LunUnmap treats a LUN that is not mapped to the igroup as success
+// and reports any other unmap failure.
+func TestOntapAPIZAPI_LunUnmap_Outcomes(t *testing.T) {
+	tests := []struct {
+		name      string
+		errno     string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "igroup not mapped to the LUN", errno: azgo.EVDISK_ERROR_NO_SUCH_LUNMAP, assertErr: assert.NoError},
+		{name: "unmap fails", errno: azgo.EINTERNALERROR, assertErr: assert.Error},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+			mock.EXPECT().LunUnmap("igroup1", "/vol/vol1/lun0").Return(&azgo.LunUnmapResponse{
+				Result: azgo.LunUnmapResponseResult{ResultStatusAttr: "failed", ResultErrnoAttr: tt.errno},
+			}, nil).Times(1)
+
+			err := oapi.LunUnmap(ctx, "igroup1", "/vol/vol1/lun0")
+
+			tt.assertErr(t, err, "LunUnmap must fail only when the LUN is still mapped")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_IscsiInterfaceGet_SkipsDisabledInterfaces pins that IscsiInterfaceGet returns only the enabled
+// iSCSI interfaces, as address:port.
+func TestOntapAPIZAPI_IscsiInterfaceGet_SkipsDisabledInterfaces(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().IscsiInterfaceGetIterRequest().Return(&azgo.IscsiInterfaceGetIterResponse{
+		Result: azgo.IscsiInterfaceGetIterResponseResult{
+			ResultStatusAttr: "passed",
+			AttributesListPtr: &azgo.IscsiInterfaceGetIterResponseResultAttributesList{
+				IscsiInterfaceListEntryInfoPtr: []azgo.IscsiInterfaceListEntryInfoType{
+					{IpAddressPtr: new("10.0.0.1"), IpPortPtr: new(3260), IsInterfaceEnabledPtr: new(false)},
+					{IpAddressPtr: new("10.0.0.2"), IpPortPtr: new(3260), IsInterfaceEnabledPtr: new(true)},
+				},
+			},
+		},
+	}, nil).Times(1)
+
+	interfaces, err := oapi.IscsiInterfaceGet(ctx, "svm1")
+
+	assert.NoError(t, err, "an SVM with one enabled iSCSI interface must be accepted")
+	assert.Equal(t, []string{"10.0.0.2:3260"}, interfaces, "a disabled iSCSI interface must not be returned")
+}
+
+// TestOntapAPIZAPI_IgroupDestroy_Outcomes pins that IgroupDestroy treats a missing igroup and an igroup that is
+// still in use as success and reports any other failure.
+func TestOntapAPIZAPI_IgroupDestroy_Outcomes(t *testing.T) {
+	tests := []struct {
+		name      string
+		response  *azgo.IgroupDestroyResponse
+		err       error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "igroup already gone",
+			response: &azgo.IgroupDestroyResponse{Result: azgo.IgroupDestroyResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EVDISK_ERROR_NO_SUCH_INITGROUP,
+			}},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "igroup still has LUN maps",
+			response: &azgo.IgroupDestroyResponse{Result: azgo.IgroupDestroyResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EVDISK_ERROR_INITGROUP_MAPS_EXIST,
+			}},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "destroy fails",
+			response: &azgo.IgroupDestroyResponse{Result: azgo.IgroupDestroyResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR,
+			}},
+			assertErr: assert.Error,
+		},
+		{name: "destroy request fails", err: fmt.Errorf("connection reset"), assertErr: assert.Error},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().IgroupDestroy("igroup1").Return(tt.response, tt.err).Times(1)
+
+			err := oapi.IgroupDestroy(ctx, "igroup1")
+
+			tt.assertErr(t, err, "IgroupDestroy must fail only for an unexpected failure")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_IgroupList_FailureAndEmpty pins that IgroupList reports a failed listing and returns no igroups
+// when ONTAP reports none.
+func TestOntapAPIZAPI_IgroupList_FailureAndEmpty(t *testing.T) {
+	tests := []struct {
+		name      string
+		response  *azgo.IgroupGetIterResponse
+		err       error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "listing fails", err: fmt.Errorf("connection reset"), assertErr: assert.Error},
+		{
+			name: "no igroups",
+			response: &azgo.IgroupGetIterResponse{Result: azgo.IgroupGetIterResponseResult{
+				ResultStatusAttr: "passed", NumRecordsPtr: new(0),
+			}},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().IgroupList().Return(tt.response, tt.err).Times(1)
+
+			igroups, err := oapi.IgroupList(ctx)
+
+			tt.assertErr(t, err, "IgroupList must fail only when the listing fails")
+			assert.Empty(t, igroups, "no igroups must be returned")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_GetSLMDataLifs_NilResponse pins that GetSLMDataLifs returns no LIFs, and no error, when ONTAP
+// returns no interface response.
+func TestOntapAPIZAPI_GetSLMDataLifs_NilResponse(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().NetInterfaceGet().Return(nil, nil).Times(1)
+
+	lifs, err := oapi.GetSLMDataLifs(ctx, []string{"10.0.0.1"}, []string{"node1"})
+
+	assert.NoError(t, err, "an empty interface response must not be an error")
+	assert.Nil(t, lifs, "no LIFs can be reported without an interface response")
+}
+
+// TestOntapAPIZAPI_EmsAutosupportLog_Failure pins that a failed EMS message is sent once with the caller's values
+// and is not retried.
+func TestOntapAPIZAPI_EmsAutosupportLog_Failure(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().EmsAutosupportLog("26.10", true, "heartbeat", "node1", "Trident is running", 1, "trident", 5).
+		Return(&azgo.EmsAutosupportLogResponse{Result: azgo.EmsAutosupportLogResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR,
+		}}, nil).Times(1)
+
+	oapi.EmsAutosupportLog(ctx, "ontap-nas", "26.10", true, "heartbeat", "node1", "Trident is running", 1,
+		"trident", 5)
+}
+
+// TestOntapAPIZAPI_FlexgroupCreate_ResponseHandling pins that FlexgroupCreate fails on a missing create response,
+// maps a duplicate create job to a job-exists error so the other Docker Swarm nodes skip the create, and returns
+// any other ZAPI failure unchanged.
+func TestOntapAPIZAPI_FlexgroupCreate_ResponseHandling(t *testing.T) {
+	volume := api.Volume{Name: "fg1", Size: "1073741824", SnapshotReserve: 10}
+	failed := func(reason string) *azgo.VolumeCreateAsyncResponse {
+		return &azgo.VolumeCreateAsyncResponse{Result: azgo.VolumeCreateAsyncResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EAPIERROR, ResultReasonAttr: reason,
+		}}
+	}
+
+	tests := []struct {
+		name         string
+		response     *azgo.VolumeCreateAsyncResponse
+		wantErr      string
+		wantJobExist bool
+	}{
+		{name: "missing create response", wantErr: "missing volume create response"},
+		{name: "create job already exists", response: failed("Job exists "), wantErr: "volume fg1 is busy: Job exists",
+			wantJobExist: true},
+		{name: "other API error", response: failed("Aggregate is full"), wantErr: "Aggregate is full"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+			mock.EXPECT().FlexGroupCreate(ctx, "fg1", 1073741824, nil, "", "", "", "", "", "", "", "",
+				api.QosPolicyGroup{}, nil, 10).Return(tt.response, nil).Times(1)
+
+			err := oapi.FlexgroupCreate(ctx, volume)
+
+			assert.ErrorContains(t, err, tt.wantErr, "FlexgroupCreate must report why the create did not succeed")
+			assert.Equal(t, tt.wantJobExist, api.IsVolumeCreateJobExistsError(err),
+				"only a duplicate create job may be reported as job-exists")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_FlexgroupModifiers_Success pins that the FlexGroup modify wrappers send the FlexGroup name and
+// the requested value to the FlexGroup ZAPI call and succeed when it passes.
+func TestOntapAPIZAPI_FlexgroupModifiers_Success(t *testing.T) {
+	passed := &azgo.VolumeModifyIterAsyncResponse{Result: azgo.VolumeModifyIterAsyncResponseResult{
+		ResultStatusAttr: "passed",
+	}}
+
+	tests := []struct {
+		name       string
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		call       func(oapi api.OntapAPI) error
+	}{
+		{
+			name: "snapshot directory access",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupVolumeModifySnapshotDirectoryAccess(ctx, "fg1", true).
+					Return(passed, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupModifySnapshotDirectoryAccess(ctx, "fg1", true)
+			},
+		},
+		{
+			name: "comment",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupSetComment(ctx, "trident_fg1", `{"provisioning":{}}`).
+					Return(passed, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupSetComment(ctx, "trident_fg1", "fg1", `{"provisioning":{}}`)
+			},
+		},
+		{
+			name: "unix permissions",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().FlexGroupModifyUnixPermissions(ctx, "trident_fg1", "0755").Return(passed, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) error {
+				return oapi.FlexgroupModifyUnixPermissions(ctx, "trident_fg1", "fg1", "0755")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := tt.call(oapi)
+
+			assert.NoError(t, err, "the %s change must succeed when ZAPI passes", tt.name)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_InfoAndList_UnreadableVolume pins that VolumeInfo, FlexgroupInfo, VolumeListByPrefix and
+// VolumeListByAttrs fail with the id-attributes read error, instead of returning a partial volume, when ONTAP
+// reports a volume without id attributes; and that a failed listing is reported.
+func TestOntapAPIZAPI_InfoAndList_UnreadableVolume(t *testing.T) {
+	unreadableList := &azgo.VolumeGetIterResponse{Result: azgo.VolumeGetIterResponseResult{
+		ResultStatusAttr: "passed",
+		AttributesListPtr: &azgo.VolumeGetIterResponseResultAttributesList{
+			VolumeAttributesPtr: []azgo.VolumeAttributesType{{}},
+		},
+	}}
+
+	tests := []struct {
+		name       string
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		call       func(oapi api.OntapAPI) (any, error)
+		wantIDErr  bool
+	}{
+		{
+			name: "VolumeInfo",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2)
+				mock.EXPECT().VolumeGet("vol1").Return(&azgo.VolumeAttributesType{}, nil).Times(1)
+			},
+			call:      func(oapi api.OntapAPI) (any, error) { return oapi.VolumeInfo(ctx, "vol1") },
+			wantIDErr: true,
+		},
+		{
+			name: "FlexgroupInfo",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2)
+				mock.EXPECT().FlexGroupGet("fg1").Return(&azgo.VolumeAttributesType{}, nil).Times(1)
+			},
+			call:      func(oapi api.OntapAPI) (any, error) { return oapi.FlexgroupInfo(ctx, "fg1") },
+			wantIDErr: true,
+		},
+		{
+			name: "VolumeListByPrefix",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeGetAll("trident_").Return(unreadableList, nil).Times(1)
+			},
+			call:      func(oapi api.OntapAPI) (any, error) { return oapi.VolumeListByPrefix(ctx, "trident_") },
+			wantIDErr: true,
+		},
+		{
+			name: "VolumeListByPrefix listing fails",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeGetAll("trident_").Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) { return oapi.VolumeListByPrefix(ctx, "trident_") },
+		},
+		{
+			name: "VolumeListByAttrs",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeListByAttrs("trident_*", "aggr1|aggr2", "", "", "", nil, nil, 0).
+					Return(unreadableList, nil).Times(1)
+			},
+			call: func(oapi api.OntapAPI) (any, error) {
+				volume := &api.Volume{Name: "trident_*", Aggregates: []string{"aggr1", "aggr2"}}
+				return oapi.VolumeListByAttrs(ctx, volume)
+			},
+			wantIDErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			result, err := tt.call(oapi)
+
+			assert.Error(t, err, "%s must fail rather than return an unreadable volume", tt.name)
+			assert.Equal(t, tt.wantIDErr, api.IsVolumeIdAttributesReadError(err),
+				"%s must report a volume without id attributes as unreadable", tt.name)
+			assert.Empty(t, result, "%s must not return volumes alongside the error", tt.name)
+		})
+	}
+}
+
+// TestOntapAPIZAPI_FlexgroupMount_VerificationInterrupted pins that FlexgroupMount fails when the junction path
+// cannot be verified, here because the caller's context is already cancelled, even though the mount passed.
+func TestOntapAPIZAPI_FlexgroupMount_VerificationInterrupted(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	mock.EXPECT().VolumeMount("fg1", "/fg1").Return(&azgo.VolumeMountResponse{
+		Result: azgo.VolumeMountResponseResult{ResultStatusAttr: "passed"},
+	}, nil).Times(1)
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // FlexgroupInfo trace on entry and exit
+	mock.EXPECT().FlexGroupGet("fg1").Return(nil, fmt.Errorf("connection reset")).Times(1)
+
+	err := oapi.FlexgroupMount(cancelledCtx, "fg1", "/fg1")
+
+	assert.ErrorContains(t, err, "error verifying volume fg1 junction path",
+		"a mount whose junction path was not verified must fail")
+	assert.ErrorIs(t, err, context.Canceled, "the cancellation must be kept in the error chain")
+}
+
+// TestOntapAPIZAPI_FlexgroupDestroy_DestroyFailures pins that FlexgroupDestroy reports a failed destroy request
+// and a destroy that ONTAP rejects, after the FlexGroup was unmounted and taken offline, and that it then brings
+// the FlexGroup back online.
+func TestOntapAPIZAPI_FlexgroupDestroy_DestroyFailures(t *testing.T) {
+	tests := []struct {
+		name     string
+		response *azgo.VolumeDestroyAsyncResponse
+		err      error
+		wantErr  string
+	}{
+		{name: "destroy request fails", err: fmt.Errorf("connection reset"), wantErr: "connection reset"},
+		{
+			name: "destroy rejected",
+			response: &azgo.VolumeDestroyAsyncResponse{Result: azgo.VolumeDestroyAsyncResponseResult{
+				ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "has clones",
+			}},
+			wantErr: "has clones",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			gomock.InOrder(
+				mock.EXPECT().VolumeUnmount("fg1", true).Return(&azgo.VolumeUnmountResponse{
+					Result: azgo.VolumeUnmountResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1),
+				mock.EXPECT().VolumeOffline("fg1").Return(&azgo.VolumeOfflineResponse{
+					Result: azgo.VolumeOfflineResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1),
+				mock.EXPECT().FlexGroupDestroy(ctx, "fg1", true).Return(tt.response, tt.err).Times(1),
+				mock.EXPECT().VolumeOnline("fg1").Return(&azgo.VolumeOnlineResponse{
+					Result: azgo.VolumeOnlineResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1),
+			)
+			mock.EXPECT().VolumeRecoveryQueueGetIter(gomock.Any()).Times(0)
+
+			err := oapi.FlexgroupDestroy(ctx, "fg1", true, true)
+
+			assert.ErrorContains(t, err, tt.wantErr, "FlexgroupDestroy must report why the destroy failed")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_FlexgroupDestroy_RecoveryQueue pins that a destroyed FlexGroup is purged from the recovery
+// queue, under the name the queue reports, only when the caller asks to skip the queue.
+func TestOntapAPIZAPI_FlexgroupDestroy_RecoveryQueue(t *testing.T) {
+	tests := []struct {
+		name              string
+		skipRecoveryQueue bool
+		setupMocks        func(mock *mockapi.MockZapiClientInterface)
+	}{
+		{
+			name: "recovery queue kept",
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeRecoveryQueueGetIter(gomock.Any()).Times(0)
+				mock.EXPECT().VolumeRecoveryQueuePurge(gomock.Any()).Times(0)
+			},
+		},
+		{
+			name:              "recovery queue skipped",
+			skipRecoveryQueue: true,
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().VolumeRecoveryQueueGetIter("fg1*").Return(&azgo.VolumeRecoveryQueueGetIterResponse{
+					Result: azgo.VolumeRecoveryQueueGetIterResponseResult{
+						ResultStatusAttr: "passed",
+						AttributesListPtr: &azgo.VolumeRecoveryQueueGetIterResponseResultAttributesList{
+							VolumeRecoveryQueueInfoPtr: []azgo.VolumeRecoveryQueueInfoType{
+								{VolumeNamePtr: new("fg1_1771")},
+							},
+						},
+					},
+				}, nil).Times(1)
+				mock.EXPECT().VolumeRecoveryQueuePurge("fg1_1771").Return(&azgo.VolumeRecoveryQueuePurgeResponse{
+					Result: azgo.VolumeRecoveryQueuePurgeResponseResult{ResultStatusAttr: "passed"},
+				}, nil).Times(1)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().VolumeUnmount("fg1", true).Return(&azgo.VolumeUnmountResponse{
+				Result: azgo.VolumeUnmountResponseResult{ResultStatusAttr: "passed"},
+			}, nil).Times(1)
+			mock.EXPECT().VolumeOffline("fg1").Return(&azgo.VolumeOfflineResponse{
+				Result: azgo.VolumeOfflineResponseResult{ResultStatusAttr: "passed"},
+			}, nil).Times(1)
+			mock.EXPECT().FlexGroupDestroy(ctx, "fg1", false).Return(&azgo.VolumeDestroyAsyncResponse{
+				Result: azgo.VolumeDestroyAsyncResponseResult{ResultStatusAttr: "passed"},
+			}, nil).Times(1)
+			tt.setupMocks(mock)
+
+			err := oapi.FlexgroupDestroy(ctx, "fg1", false, tt.skipRecoveryQueue)
+
+			assert.NoError(t, err, "a destroyed FlexGroup must be reported as deleted")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_LunList_Failures pins that LunList reports a failed listing and a LUN whose size cannot be
+// represented, instead of returning a partial list.
+func TestOntapAPIZAPI_LunList_Failures(t *testing.T) {
+	tests := []struct {
+		name     string
+		response *azgo.LunGetIterResponse
+		err      error
+		wantErr  string
+	}{
+		{name: "listing fails", err: fmt.Errorf("connection reset"), wantErr: "connection reset"},
+		{
+			name: "LUN with a negative size",
+			response: &azgo.LunGetIterResponse{Result: azgo.LunGetIterResponseResult{
+				ResultStatusAttr: "passed",
+				AttributesListPtr: &azgo.LunGetIterResponseResultAttributesList{
+					LunInfoPtr: []azgo.LunInfoType{
+						{PathPtr: new("/vol/vol1/lun0"), SizePtr: new(1073741824)},
+						{PathPtr: new("/vol/vol1/lun1"), SizePtr: new(-1)},
+					},
+				},
+			}},
+			wantErr: "LUN size overflows uint64",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().LunGetAll("/vol/vol1/*").Return(tt.response, tt.err).Times(1)
+
+			luns, err := oapi.LunList(ctx, "/vol/vol1/*")
+
+			assert.ErrorContains(t, err, tt.wantErr, "LunList must report why the listing failed")
+			assert.Nil(t, luns, "no LUNs must be returned alongside the error")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_GetSVMAggregateSpace_SkipsIncompleteAndOtherAggregates pins that GetSVMAggregateSpace returns
+// only the entry for the requested aggregate and skips entries missing any of the space fields it needs.
+func TestOntapAPIZAPI_GetSVMAggregateSpace_SkipsIncompleteAndOtherAggregates(t *testing.T) {
+	complete := func(aggr string, size, used, footprint int) azgo.SpaceInformationType {
+		return azgo.SpaceInformationType{
+			AggregatePtr:                           new(aggr),
+			AggregateSizePtr:                       new(size),
+			VolumeFootprintsPtr:                    new(footprint),
+			VolumeFootprintsPercentPtr:             new(10),
+			UsedIncludingSnapshotReservePtr:        new(used),
+			UsedIncludingSnapshotReservePercentPtr: new(20),
+		}
+	}
+	without := func(clear func(s *azgo.SpaceInformationType)) azgo.SpaceInformationType {
+		s := complete("aggr1", 1, 1, 1)
+		clear(&s)
+		return s
+	}
+	entries := []azgo.SpaceInformationType{
+		without(func(s *azgo.SpaceInformationType) { s.AggregatePtr = nil }),
+		without(func(s *azgo.SpaceInformationType) { s.AggregateSizePtr = nil }),
+		without(func(s *azgo.SpaceInformationType) { s.VolumeFootprintsPtr = nil }),
+		without(func(s *azgo.SpaceInformationType) { s.VolumeFootprintsPercentPtr = nil }),
+		without(func(s *azgo.SpaceInformationType) { s.UsedIncludingSnapshotReservePtr = nil }),
+		without(func(s *azgo.SpaceInformationType) { s.UsedIncludingSnapshotReservePercentPtr = nil }),
+		complete("aggr2", 999, 999, 999),
+		complete("aggr1", 107374182400, 53687091200, 42949672960),
+	}
+
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().AggrSpaceGetIterRequest("aggr1").Return(&azgo.AggrSpaceGetIterResponse{
+		Result: azgo.AggrSpaceGetIterResponseResult{
+			ResultStatusAttr:  "passed",
+			AttributesListPtr: &azgo.AggrSpaceGetIterResponseResultAttributesList{SpaceInformationPtr: entries},
+		},
+	}, nil).Times(1)
+
+	spaces, err := oapi.GetSVMAggregateSpace(ctx, "aggr1")
+
+	assert.NoError(t, err, "reading the aggregate space must succeed")
+	if assert.Len(t, spaces, 1, "only the complete entry for the requested aggregate must be returned") {
+		assert.Equal(t, int64(107374182400), spaces[0].Size(), "the aggregate size must be reported")
+		assert.Equal(t, int64(53687091200), spaces[0].Used(), "the used space including reserve must be reported")
+		assert.Equal(t, int64(42949672960), spaces[0].Footprint(), "the volume footprints must be reported")
+	}
+}
+
+// TestOntapAPIZAPI_QuotaEntryList_SkipsUnparsableLimit pins that QuotaEntryList drops an entry whose disk limit
+// cannot be parsed and still returns the others, with the limit converted from KB to bytes.
+func TestOntapAPIZAPI_QuotaEntryList_SkipsUnparsableLimit(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().QuotaEntryList("vol1").Return(&azgo.QuotaListEntriesIterResponse{
+		Result: azgo.QuotaListEntriesIterResponseResult{
+			ResultStatusAttr: "passed",
+			AttributesListPtr: &azgo.QuotaListEntriesIterResponseResultAttributesList{
+				QuotaEntryPtr: []azgo.QuotaEntryType{
+					{VolumePtr: new("vol1"), QuotaTargetPtr: new("/vol/vol1/qtree1"), DiskLimitPtr: new("10KB")},
+					{VolumePtr: new("vol1"), QuotaTargetPtr: new("/vol/vol1/qtree2"), DiskLimitPtr: new("2048")},
+				},
+			},
+		},
+	}, nil).Times(1)
+
+	entries, err := oapi.QuotaEntryList(ctx, "vol1")
+
+	assert.NoError(t, err, "one unparsable quota entry must not fail the listing")
+	assert.Equal(t, api.QuotaEntries{{Target: "/vol/vol1/qtree2", DiskLimitBytes: 2048 * 1024}}, entries,
+		"only the parsable entry must be returned, with its limit in bytes")
+}
+
+// TestOntapAPIZAPI_VolumeSnapshotInfo_MissingAttributes pins that VolumeSnapshotInfo fails, rather than panicking
+// or returning an empty snapshot, when ONTAP reports one record but no snapshot attributes.
+func TestOntapAPIZAPI_VolumeSnapshotInfo_MissingAttributes(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().SnapshotInfo("snap1", "vol1").Return(&azgo.SnapshotGetIterResponse{
+		Result: azgo.SnapshotGetIterResponseResult{ResultStatusAttr: "passed", NumRecordsPtr: new(1)},
+	}, nil).Times(1)
+
+	snapshot, err := oapi.VolumeSnapshotInfo(ctx, "snap1", "vol1")
+
+	assert.ErrorContains(t, err, "unexpected error getting snapshot snap1 for volume vol1",
+		"a record without attributes must be an error")
+	assert.Equal(t, api.Snapshot{}, snapshot, "no snapshot must be returned")
+}
+
+// TestOntapAPIZAPI_VolumeSnapshotDeleteWithRetry_Failures pins that a delete that fails for a reason other than a
+// busy snapshot is reported once the retry budget is spent, and that a negative retry count is rejected before any
+// delete is sent.
+func TestOntapAPIZAPI_VolumeSnapshotDeleteWithRetry_Failures(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxRetries int
+		setupMocks func(mock *mockapi.MockZapiClientInterface)
+		wantErr    string
+	}{
+		{
+			name:       "delete fails and no retries are allowed",
+			maxRetries: 0,
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotDelete("snap1", "vol1").Return(nil, fmt.Errorf("connection reset")).Times(1)
+			},
+			wantErr: "snapshot snap1 was not deleted",
+		},
+		{
+			name:       "negative retry count",
+			maxRetries: -1,
+			setupMocks: func(mock *mockapi.MockZapiClientInterface) {
+				mock.EXPECT().SnapshotDelete(gomock.Any(), gomock.Any()).Times(0)
+			},
+			wantErr: "maxRetries -1 overflows uint64",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			tt.setupMocks(mock)
+
+			err := oapi.VolumeSnapshotDeleteWithRetry(ctx, "snap1", "vol1", tt.maxRetries, time.Second)
+
+			assert.ErrorContains(t, err, tt.wantErr, "VolumeSnapshotDeleteWithRetry must report why it gave up")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorGet_IncompleteInfo pins that SnapmirrorGet fails when the relationship has no mirror
+// state or no relationship status, and when the last transfer timestamp does not fit a Unix time.
+func TestOntapAPIZAPI_SnapmirrorGet_IncompleteInfo(t *testing.T) {
+	tests := []struct {
+		name    string
+		info    azgo.SnapmirrorInfoType
+		wantErr string
+	}{
+		{
+			name:    "mirror state missing",
+			info:    azgo.SnapmirrorInfoType{RelationshipStatusPtr: new("idle")},
+			wantErr: "error reading snapmirror state",
+		},
+		{
+			name:    "relationship status missing",
+			info:    azgo.SnapmirrorInfoType{MirrorStatePtr: new("snapmirrored")},
+			wantErr: "error reading snapmirror relationship status",
+		},
+		{
+			name: "last transfer timestamp out of range",
+			info: azgo.SnapmirrorInfoType{
+				MirrorStatePtr: new("snapmirrored"), RelationshipStatusPtr: new("idle"),
+				LastTransferEndTimestampPtr: new(uint(math.MaxUint64)),
+			},
+			wantErr: "invalid last transfer end timestamp",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorGet("vol1_dst", "svm-dst", "vol1", "svm-src").Return(&azgo.SnapmirrorGetResponse{
+				Result: azgo.SnapmirrorGetResponseResult{
+					ResultStatusAttr: "passed",
+					AttributesPtr:    &azgo.SnapmirrorGetResponseResultAttributes{SnapmirrorInfoPtr: &tt.info},
+				},
+			}, nil).Times(1)
+
+			snapmirror, err := oapi.SnapmirrorGet(ctx, "vol1_dst", "svm-dst", "vol1", "svm-src")
+
+			assert.ErrorContains(t, err, tt.wantErr, "SnapmirrorGet must name the unreadable field")
+			assert.Nil(t, snapmirror, "no relationship must be returned alongside the error")
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SnapmirrorResync_CleanupOnFailure pins that a failed resync deletes the relationship so a later
+// reconcile can recreate it, returns the resync error even when that delete fails, and that a transfer already in
+// progress is not a failure and deletes nothing.
+func TestOntapAPIZAPI_SnapmirrorResync_CleanupOnFailure(t *testing.T) {
+	resyncFailed := func(errno string) *azgo.SnapmirrorResyncResponse {
+		return &azgo.SnapmirrorResyncResponse{Result: azgo.SnapmirrorResyncResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: errno, ResultReasonAttr: "resync rejected",
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		response  *azgo.SnapmirrorResyncResponse
+		resyncErr error
+		deleteErr error
+		deletes   int
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "resync rejected and relationship deleted", response: resyncFailed(azgo.EINTERNALERROR), deletes: 1,
+			assertErr: assert.Error},
+		{name: "resync request fails and the delete fails too", resyncErr: fmt.Errorf("connection reset"),
+			deleteErr: fmt.Errorf("delete failed"), deletes: 1, assertErr: assert.Error},
+		{name: "transfer already in progress", response: resyncFailed(azgo.ETRANSFERINPROGRESS), deletes: 0,
+			assertErr: assert.NoError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().SnapmirrorResync("vol1_dst", "svm-dst", "vol1", "svm-src").
+				Return(tt.response, tt.resyncErr).Times(1)
+			mock.EXPECT().SnapmirrorDelete("vol1_dst", "svm-dst", "vol1", "svm-src").
+				Return(&azgo.SnapmirrorDestroyResponse{Result: azgo.SnapmirrorDestroyResponseResult{
+					ResultStatusAttr: "passed",
+				}}, tt.deleteErr).Times(tt.deletes)
+
+			err := oapi.SnapmirrorResync(ctx, "vol1_dst", "svm-dst", "vol1", "svm-src")
+
+			tt.assertErr(t, err, "SnapmirrorResync must fail only when the resync itself failed")
+			if tt.resyncErr != nil {
+				assert.ErrorIs(t, err, tt.resyncErr, "the resync error, not the delete error, must be returned")
+			}
+		})
+	}
+}
+
+// TestOntapAPIZAPI_SMBShareAccessControl_APIError pins that an EAPIERROR from an SMB share ACL create or delete is
+// reported as an ApiError, so callers can tell a rejected request from a transport failure.
+func TestOntapAPIZAPI_SMBShareAccessControl_APIError(t *testing.T) {
+	acl := map[string]string{"DOMAIN\\user1": "full_control"}
+	apiErr := azgo.NewZapiError(azgo.CifsShareAccessControlCreateResponseResult{
+		ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EAPIERROR, ResultReasonAttr: "invalid user",
+	})
+
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().SMBShareAccessControlCreate("share1", acl).Return(nil, apiErr).Times(1)
+	mock.EXPECT().SMBShareAccessControlDelete("share1", acl).Return(nil, apiErr).Times(1)
+
+	createErr := oapi.SMBShareAccessControlCreate(ctx, "share1", acl)
+	deleteErr := oapi.SMBShareAccessControlDelete(ctx, "share1", acl)
+
+	assert.True(t, api.IsApiError(createErr), "a rejected ACL create must be reported as an ApiError")
+	assert.True(t, api.IsApiError(deleteErr), "a rejected ACL delete must be reported as an ApiError")
+}
+
+// TestOntapAPIZAPI_VolumeWaitForStates_RetriesUntilDesired pins that VolumeWaitForStates keeps polling while the
+// volume is in neither a desired nor an abort state and succeeds once it reaches the desired state.
+func TestOntapAPIZAPI_VolumeWaitForStates_RetriesUntilDesired(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	withState := func(state string) *azgo.VolumeAttributesType {
+		return &azgo.VolumeAttributesType{
+			VolumeStateAttributesPtr: &azgo.VolumeStateAttributesType{StatePtr: new(state)},
+		}
+	}
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+	gomock.InOrder(
+		mock.EXPECT().VolumeGet("vol1").Return(withState("restricted"), nil).Times(1),
+		mock.EXPECT().VolumeGet("vol1").Return(withState("online"), nil).Times(1),
+	)
+
+	_, err := oapi.VolumeWaitForStates(ctx, "vol1", []string{"online"}, []string{"error"}, 10*time.Second)
+
+	assert.NoError(t, err, "a volume that comes online within the wait must be accepted")
+}
+
+// SUSPECTED BUG: LunCreate never returns TooManyLunsError: its second branch repeats the 'Job exists' check, so it is
+//   dead.
+// Expected: errno 9158 (EVDISK_ERROR_TOO_MANY_LUNS) maps to TooManyLunsError, as the pre-abstraction SAN economy code
+//   did, so ensureFlexvolForLUN retries on another FlexVol.
+// Today: the plain ZapiError is returned, IsTooManyLunsError is false, and the SAN economy create fails instead of
+//   moving to a new FlexVol.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestOntapAPIZAPI_LunCreate_SuspectedBug_ReportsTooManyLuns(t *testing.T) {
+// 	ctrl, mock, oapi := setupTestZAPIClient(t)
+// 	defer ctrl.Finish()
+// 	lun := api.Lun{
+// 		Name: "/vol/bucket1/lun0", Size: "1g", OsType: "linux", SpaceReserved: new(false), SpaceAllocated: new(true),
+// 	}
+// 	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+// 	mock.EXPECT().LunCreate(lun.Name, 1073741824, "linux", api.QosPolicyGroup{}, false, true).Return(
+// 		&azgo.LunCreateBySizeResponse{Result: azgo.LunCreateBySizeResponseResult{
+// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EVDISK_ERROR_TOO_MANY_LUNS,
+// 			ResultReasonAttr: "Maximum number of LUNs per volume reached",
+// 		}}, nil).Times(1)
+//
+// 	err := oapi.LunCreate(ctx, lun)
+//
+// 	assert.True(t, api.IsTooManyLunsError(err), "a full FlexVol must be reported as TooManyLunsError")
+// }
+
+// SUSPECTED BUG: VolumeCloneCreate probes for the source volume, not the clone, after a failed-to-load-job answer.
+// Expected: VolumeExists is called with the clone name, as the pre-abstraction createFlexvolClone code did and as
+//   LunCloneCreate does.
+// Today: VolumeExists(sourceName) is called; the source always exists, so a clone that was never created is reported as
+//   created.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestOntapAPIZAPI_VolumeCloneCreate_SuspectedBug_ProbesTheClone(t *testing.T) {
+// 	ctrl, mock, oapi := setupTestZAPIClient(t)
+// 	defer ctrl.Finish()
+// 	mock.EXPECT().VolumeCloneCreate("vol1-clone", "vol1", "snap1").Return(&azgo.VolumeCloneCreateResponse{
+// 		Result: azgo.VolumeCloneCreateResponseResult{
+// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "Failed to load job",
+// 		},
+// 	}, nil).Times(1)
+// 	mock.EXPECT().VolumeExists(ctx, "vol1-clone").Return(true, nil).Times(1)
+//
+// 	err := oapi.VolumeCloneCreate(ctx, "vol1-clone", "vol1", "snap1", false)
+//
+// 	assert.NoError(t, err, "the clone that ONTAP reports must be accepted")
+// }
+
+// SUSPECTED BUG: ExportRuleDestroy logs a rejected destroy and returns nil whenever ONTAP sent a response.
+// Expected: a failed (non not-found) destroy is returned as an error, as the REST twin does, so export policy reconcile
+//   does not count a rule that still grants access as removed.
+// Today: nil; the client already maps a missing rule to success, so every other rejection is silently lost.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestOntapAPIZAPI_ExportRuleDestroy_SuspectedBug_ReportsRejectedDestroy(t *testing.T) {
+// 	ctrl, mock, oapi := setupTestZAPIClient(t)
+// 	defer ctrl.Finish()
+// 	mock.EXPECT().ExportRuleDestroy("policy1", 3).Return(&azgo.ExportRuleDestroyResponse{
+// 		Result: azgo.ExportRuleDestroyResponseResult{
+// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "policy is locked",
+// 		},
+// 	}, nil).Times(1)
+//
+// 	err := oapi.ExportRuleDestroy(ctx, "policy1", 3)
+//
+// 	assert.ErrorContains(t, err, "policy is locked", "a rejected rule destroy must be reported with its reason")
+// }
+
+// SUSPECTED BUG: VolumeWaitForStates always returns an empty state: the state read inside the check shadows the result
+//   variable.
+// Expected: the last state read is returned, as the REST twin does, so createFlexvolClone's error names the state.
+// Today: "" is returned for both the desired and the abort state.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestOntapAPIZAPI_VolumeWaitForStates_SuspectedBug_ReturnsLastState(t *testing.T) {
+// 	tests := []struct {
+// 		name      string
+// 		state     string
+// 		assertErr assert.ErrorAssertionFunc
+// 	}{
+// 		{name: "desired state reached", state: "online", assertErr: assert.NoError},
+// 		{name: "abort state reached", state: "error", assertErr: assert.Error},
+// 	}
+//
+// 	for _, tt := range tests {
+// 		t.Run(tt.name, func(t *testing.T) {
+// 			ctrl, mock, oapi := setupTestZAPIClient(t)
+// 			defer ctrl.Finish()
+// 			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+// 			mock.EXPECT().VolumeGet("vol1").Return(&azgo.VolumeAttributesType{
+// 				VolumeStateAttributesPtr: &azgo.VolumeStateAttributesType{StatePtr: new(tt.state)},
+// 			}, nil).Times(1)
+//
+// 			state, err := oapi.VolumeWaitForStates(ctx, "vol1", []string{"online"}, []string{"error"}, time.Second)
+//
+// 			tt.assertErr(t, err, "VolumeWaitForStates must fail only in an abort state")
+// 			assert.Equal(t, tt.state, state, "VolumeWaitForStates must return the state the volume is in")
+// 		})
+// 	}
+// }

@@ -353,3 +353,91 @@ func TestHandleBackendDataLIFsChange_NothingPublished(t *testing.T) {
 	assert.NoError(t, controller.handleBackendDataLIFsChange(context.Background(), "unpublished"))
 	assert.Error(t, controller.handleBackendDataLIFsChange(context.Background(), ""))
 }
+
+// TestHandleTridentBackend_RequeuesBackendConfigByPhase pins that, when a TridentBackend is deleted,
+// handleTridentBackend queues its TridentBackendConfig for deletion if it is already deleting, forces an update
+// (to the Lost phase) if it is bound, and queues nothing if it is unbound, already lost, not found, cannot be
+// listed, or the key cannot be split.
+func TestHandleTridentBackend_RequeuesBackendConfigByPhase(t *testing.T) {
+	const (
+		tbcNamespace = "trident"
+		backendUUID  = "a11c-backend-uuid"
+	)
+	tbcWithPhase := func(phase tridentv1.TridentBackendConfigPhase) *tridentv1.TridentBackendConfig {
+		tbcCR := createTestBackendConfig("tbc-ontap", tbcNamespace)
+		tbcCR.Status.Phase = string(phase)
+		tbcCR.Status.BackendInfo.BackendUUID = backendUUID
+		return tbcCR
+	}
+
+	tests := []struct {
+		name      string
+		key       string
+		tbc       *tridentv1.TridentBackendConfig
+		failList  bool
+		wantEvent EventType
+	}{
+		{name: "bound config is forced to update", key: tbcNamespace + "/" + backendUUID,
+			tbc: tbcWithPhase(tridentv1.PhaseBound), wantEvent: EventForceUpdate},
+		{name: "deleting config is queued for deletion", key: tbcNamespace + "/" + backendUUID,
+			tbc: tbcWithPhase(tridentv1.PhaseDeleting), wantEvent: EventDelete},
+		{name: "unbound config is left alone", key: tbcNamespace + "/" + backendUUID,
+			tbc: tbcWithPhase(tridentv1.PhaseUnbound)},
+		{name: "lost config is left alone", key: tbcNamespace + "/" + backendUUID, tbc: tbcWithPhase(tridentv1.PhaseLost)},
+		{name: "no config for the backend", key: tbcNamespace + "/other-backend-uuid",
+			tbc: tbcWithPhase(tridentv1.PhaseBound)},
+		{name: "config list failure", key: tbcNamespace + "/" + backendUUID, tbc: tbcWithPhase(tridentv1.PhaseBound),
+			failList: true},
+		{name: "key that cannot be split", key: "a/b/c", tbc: tbcWithPhase(tridentv1.PhaseBound)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+			crdClient := controller.crdClientset.(*Clientset)
+			require.NoError(t, crdClient.Tracker().Add(tt.tbc), "the backend config must be stored")
+			if tt.failList {
+				failListReactor("tridentbackendconfigs")(crdClient)
+			}
+
+			err := controller.handleTridentBackend(&KeyItem{
+				key: tt.key, event: EventDelete, ctx: context.Background(), objectType: ObjectTypeTridentBackend,
+			})
+
+			require.NoError(t, err, "handleTridentBackend must never fail the backend work item")
+			if tt.wantEvent == "" {
+				assert.Equal(t, 0, controller.workqueue.Len(), "no backend config may be queued")
+				return
+			}
+			require.Equal(t, 1, controller.workqueue.Len(), "the backend config must be queued once")
+			obj, _ := controller.workqueue.Get()
+			keyItem, ok := obj.(KeyItem)
+			require.True(t, ok, "the queued item must be a KeyItem")
+			assert.Equal(t, tbcNamespace+"/tbc-ontap", keyItem.key, "the key must name the backend config")
+			assert.Equal(t, tt.wantEvent, keyItem.event, "the event must follow the backend config phase")
+			assert.Equal(t, ObjectTypeTridentBackendConfig, keyItem.objectType, "the item must be a backend config")
+		})
+	}
+}
+
+// TestDeleteTridentBackendHandler_UnusableObjects pins that deleteTridentBackendHandler queues nothing for an
+// object without metadata or a backend whose key cannot be split into namespace and name.
+func TestDeleteTridentBackendHandler_UnusableObjects(t *testing.T) {
+	tests := []struct {
+		name string
+		obj  interface{}
+	}{
+		{name: "object without metadata", obj: "tbe-orphan"},
+		{name: "name that cannot be split", obj: createTestTridentBackend("tbe/extra", "trident", "b0b0-backend-uuid")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+
+			controller.deleteTridentBackendHandler(tt.obj)
+
+			assert.Equal(t, 0, controller.workqueue.Len(), "an unusable delete must not queue work")
+		})
+	}
+}

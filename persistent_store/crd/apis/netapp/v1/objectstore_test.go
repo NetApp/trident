@@ -225,6 +225,97 @@ func TestTridentObjectStoreSpecRejectsInvalidCredentialsRef(t *testing.T) {
 	require.ErrorContains(t, err, "credentials.secretName is required")
 }
 
+// TestTridentObjectStore_Finalizers pins the finalizer helpers of an object store CR.
+func TestTridentObjectStore_Finalizers(t *testing.T) {
+	assertTridentFinalizers(t, func(finalizers []string) tridentFinalizerObject {
+		return &TridentObjectStore{ObjectMeta: metav1.ObjectMeta{Finalizers: finalizers}}
+	})
+}
+
+// TestTridentObjectStoreSpec_GetSecretName pins each outcome of reading the credentials secret name from the spec:
+// absent credentials, a malformed spec, credentials that are not an object, and a missing or empty secret name.
+func TestTridentObjectStoreSpec_GetSecretName(t *testing.T) {
+	tests := []struct {
+		name       string
+		raw        string
+		wantSecret string
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{name: "no credentials", raw: `{"objectStoreDriver":"fake"}`, assertErr: assert.NoError},
+		{
+			name:       "secret name set",
+			raw:        `{"credentials":{"secretName":"s3-creds"}}`,
+			wantSecret: "s3-creds",
+			assertErr:  assert.NoError,
+		},
+		{
+			name:      "malformed spec",
+			raw:       `{"credentials":`,
+			assertErr: errorContains("could not parse object store configuration"),
+		},
+		{
+			name:      "credentials not an object",
+			raw:       `{"credentials":"s3-creds"}`,
+			assertErr: errorContains("credentials must be an object"),
+		},
+		{
+			name:      "secret name empty",
+			raw:       `{"credentials":{"secretName":""}}`,
+			assertErr: errorContains("credentials.secretName is required"),
+		},
+		{
+			name:      "secret name not a string",
+			raw:       `{"credentials":{"secretName":7}}`,
+			assertErr: errorContains("credentials.secretName is required"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := TridentObjectStoreSpec{RawExtension: runtime.RawExtension{Raw: []byte(tc.raw)}}
+
+			secretName, err := spec.GetSecretName()
+
+			tc.assertErr(t, err, "GetSecretName must accept only a credentials object with a secret name")
+			assert.Equal(t, tc.wantSecret, secretName, "the secret name must be returned only when it is set")
+		})
+	}
+}
+
+// TestTridentObjectStoreSpec_GetDriverNameMissing pins that a spec without a driver name is refused.
+func TestTridentObjectStoreSpec_GetDriverNameMissing(t *testing.T) {
+	spec := TridentObjectStoreSpec{
+		RawExtension: runtime.RawExtension{Raw: []byte(`{"endpoint":"https://example.com"}`)},
+	}
+
+	driverName, err := spec.GetDriverName()
+
+	assert.ErrorContains(t, err, "objectStoreDriver is required", "a spec without a driver must be refused")
+	assert.Empty(t, driverName, "no driver name may be returned")
+}
+
+// TestSecretConfig_Empty pins that empty secret data yields no secret config.
+func TestSecretConfig_Empty(t *testing.T) {
+	for _, data := range []map[string][]byte{nil, {}} {
+		secretConfig, err := SecretConfig(data)
+
+		assert.NoError(t, err, "empty secret data must not fail")
+		assert.Nil(t, secretConfig, "empty secret data must yield no secret config")
+	}
+}
+
+// TestTridentObjectStore_PersistentUnknownDriver pins that a CR naming a driver that is not registered returns the
+// factory error.
+func TestTridentObjectStore_PersistentUnknownDriver(t *testing.T) {
+	tos := &TridentObjectStore{ObjectMeta: metav1.ObjectMeta{Name: "store-a"}}
+	tos.Spec.Raw = []byte(`{"objectStoreDriver":"not-a-driver"}`)
+
+	store, err := tos.Persistent(context.Background())
+
+	assert.ErrorContains(t, err, "driver not found: not-a-driver", "an unknown driver must be refused")
+	assert.Nil(t, store, "no store may be returned for an unknown driver")
+}
+
 func TestTridentBucketConversions(t *testing.T) {
 	bucket := &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-a"}
 	tb, err := NewTridentBucket(bucket)

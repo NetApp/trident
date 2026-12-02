@@ -9,16 +9,19 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -28,9 +31,14 @@ import (
 
 	"github.com/netapp/trident/config"
 	"github.com/netapp/trident/core/cache"
+	"github.com/netapp/trident/core/metrics"
 	"github.com/netapp/trident/logging"
+	mockfrontend "github.com/netapp/trident/mocks/mock_frontend"
 	mockpersistentstore "github.com/netapp/trident/mocks/mock_persistent_store"
 	mockstorage "github.com/netapp/trident/mocks/mock_storage"
+	mock_filesystem "github.com/netapp/trident/mocks/mock_utils/mock_filesystem"
+	mock_iscsi "github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
+	mock_mount "github.com/netapp/trident/mocks/mock_utils/mock_mount"
 	persistentstore "github.com/netapp/trident/persistent_store"
 	"github.com/netapp/trident/storage"
 	"github.com/netapp/trident/storage/fake"
@@ -3218,7 +3226,7 @@ func TestBackendUpdateAndDelete(t *testing.T) {
 }
 
 func backendPasswordsInLogsHelper(t *testing.T, debugTraceFlags map[string]bool) {
-	level := logging.GetLogLevel()
+	level := logging.GetDefaultLogLevel()
 	_ = logging.SetDefaultLogLevel("debug")
 	defer func() { _ = logging.SetDefaultLogLevel(level) }()
 
@@ -3485,6 +3493,8 @@ func TestBackendCleanup(t *testing.T) {
 	)
 
 	orchestrator := getOrchestrator(t, false)
+	// The online backend and storage class outlive this test in the shared in-memory store unless cleaned up.
+	t.Cleanup(func() { cleanup(t, orchestrator) })
 	addBackendStorageClass(t, orchestrator, offlineBackendName, scName, backendProtocol)
 	_, err := orchestrator.AddVolume(
 		ctx(), tu.GenerateVolumeConfig(
@@ -3517,6 +3527,7 @@ func TestBackendCleanup(t *testing.T) {
 	orchestrator.mutex.Unlock()
 
 	newOrchestrator := getOrchestrator(t, false)
+	t.Cleanup(newOrchestrator.bgTasks.stop)
 	if bootstrappedBackend, _ := newOrchestrator.GetBackend(ctx(), offlineBackendName); bootstrappedBackend != nil {
 		t.Error("Empty offline backend not deleted during bootstrap.")
 	}
@@ -4236,6 +4247,63 @@ func TestImportVolume(t *testing.T) {
 
 	}
 	cleanup(t, orchestrator)
+}
+
+// TestGetVolumeByInternalName_Orchestrator pins that GetVolumeByInternalName maps a cached volume's
+// internal name to its Trident name, reports unknown internal names as not found, and honours an
+// expired context.
+func TestGetVolumeByInternalName_Orchestrator(t *testing.T) {
+	tests := []struct {
+		name         string
+		ctx          context.Context
+		internalName string
+		expectName   string
+		assertErr    func(t *testing.T, err error)
+	}{
+		{
+			name:         "found",
+			internalName: "internal_vol1",
+			expectName:   "vol1",
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "a cached internal name must be resolved")
+			},
+		},
+		{
+			name:         "not found",
+			internalName: "vol1",
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "a Trident name is not an internal name and must not match")
+			},
+		},
+		{
+			name:         "context expired",
+			ctx:          expiredCtx,
+			internalName: "internal_vol1",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the lookup")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := getOrchestrator(t, false)
+			for _, name := range []string{"vol1", "vol2"} {
+				o.volumes[name] = &storage.Volume{
+					Config: &storage.VolumeConfig{Name: name, InternalName: "internal_" + name},
+				}
+			}
+			testCtx := tc.ctx
+			if testCtx == nil {
+				testCtx = ctx()
+			}
+
+			name, err := o.GetVolumeByInternalName(testCtx, tc.internalName)
+
+			tc.assertErr(t, err)
+			assert.Equal(t, tc.expectName, name, "the Trident name of the matching volume must be returned")
+		})
+	}
 }
 
 func TestValidateImportVolumeNasBackend(t *testing.T) {
@@ -11039,6 +11107,10 @@ func TestSetGetLogLevel(t *testing.T) {
 
 func TestSetGetLogWorkflows(t *testing.T) {
 	o := getOrchestrator(t, false)
+	// The rejected "foo=bar" call below leaves a "foo=" selection behind, which later tests would inherit.
+	t.Cleanup(func() {
+		assert.NoError(t, o.SetLoggingWorkflows(ctx(), ""), "clearing the logging workflows must succeed")
+	})
 
 	flows, err := o.GetSelectedLoggingWorkflows(ctx())
 	assert.Equal(t, "", flows)
@@ -15507,3 +15579,4492 @@ func TestTridentOrchestrator_bootstrapVolumeMoves(t *testing.T) {
 		assert.Equal(t, sourceNode, vol.Config.MoveInfo.SourceNode)
 	})
 }
+
+// attachMocks bundles the host-utility mocks that AttachVolume and DetachVolume call.
+type attachMocks struct {
+	fs    *mock_filesystem.MockFilesystem
+	mount *mock_mount.MockMount
+	iscsi *mock_iscsi.MockISCSI
+}
+
+func newAttachTestOrchestrator(t *testing.T, mockCtrl *gomock.Controller) (*TridentOrchestrator, attachMocks) {
+	t.Helper()
+	o := getOrchestrator(t, false)
+	t.Cleanup(func() { cleanup(t, o) })
+	mocks := attachMocks{
+		fs:    mock_filesystem.NewMockFilesystem(mockCtrl),
+		mount: mock_mount.NewMockMount(mockCtrl),
+		iscsi: mock_iscsi.NewMockISCSI(mockCtrl),
+	}
+	o.fs = mocks.fs
+	o.mount = mocks.mount
+	o.iscsi = mocks.iscsi
+	return o, mocks
+}
+
+// TestAttachVolume_Orchestrator pins that AttachVolume validates the volume and mountpoint, skips an
+// already-mounted target, and dispatches NFS and iSCSI attaches with the caller's publish info.
+func TestAttachVolume_Orchestrator(t *testing.T) {
+	const volName = "attach-vol"
+	t.Setenv(config.DockerPluginModeEnvVariable, "")
+
+	tests := []struct {
+		name        string
+		ctx         context.Context
+		volumeState storage.VolumeState
+		noVolume    bool
+		bootErr     error
+		mountpoint  func(t *testing.T) string
+		publishInfo *models.VolumePublishInfo
+		setup       func(mountpoint string, publishInfo *models.VolumePublishInfo, m attachMocks)
+		assertErr   func(t *testing.T, err error)
+	}{
+		{
+			name:    "bootstrap error",
+			bootErr: failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "context expired",
+			ctx:  expiredCtx,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the attach")
+			},
+		},
+		{
+			name:     "volume not found",
+			noVolume: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "an unknown volume must yield a not-found error")
+			},
+		},
+		{
+			name:        "volume deleting",
+			volumeState: storage.VolumeStateDeleting,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsVolumeStateError(err), "a deleting volume must yield a volume state error")
+			},
+		},
+		{
+			name: "mountpoint is a file",
+			mountpoint: func(t *testing.T) string {
+				path := filepath.Join(t.TempDir(), "file")
+				require.NoError(t, os.WriteFile(path, []byte("x"), 0o600), "seeding the file must succeed")
+				return path
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "not a directory", "a mountpoint that is a file must be rejected")
+			},
+		},
+		{
+			name: "mountpoint parent is a file",
+			mountpoint: func(t *testing.T) string {
+				path := filepath.Join(t.TempDir(), "file")
+				require.NoError(t, os.WriteFile(path, []byte("x"), 0o600), "seeding the file must succeed")
+				return filepath.Join(path, "child")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, syscall.ENOTDIR, "the Lstat failure on the mountpoint must be returned")
+			},
+		},
+		{
+			name:       "df lookup fails",
+			mountpoint: func(t *testing.T) string { return filepath.Join(t.TempDir(), "new") },
+			setup: func(_ string, _ *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "error checking if", "a df failure must abort the attach")
+			},
+		},
+		{
+			// The NFS publish info makes a missing early return reach the strict mount mock.
+			name:        "already mounted",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{FilesystemType: "nfs"},
+			setup: func(mountpoint string, _ *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).
+					Return([]models.DFInfo{{Target: "/other"}, {Target: mountpoint}}, nil).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "an already-mounted mountpoint must be a successful no-op")
+			},
+		},
+		{
+			name:        "nfs attach",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{FilesystemType: "nfs"},
+			setup: func(mountpoint string, publishInfo *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, nil).Times(1)
+				m.mount.EXPECT().AttachNFSVolume(gomock.Any(), volName, mountpoint, publishInfo).Return(failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the NFS attach error must be returned")
+			},
+		},
+		{
+			name:        "iscsi attach fails",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{SANType: sa.ISCSI},
+			setup: func(_ string, publishInfo *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, nil).Times(1)
+				m.iscsi.EXPECT().AttachVolumeRetry(gomock.Any(), publishInfo, AttachISCSIVolumeTimeoutLong).
+					Return(int64(0), failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the iSCSI attach error must be returned")
+			},
+		},
+		{
+			name:        "iscsi format and mount fails",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{SANType: sa.ISCSI},
+			setup: func(mountpoint string, publishInfo *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, nil).Times(1)
+				m.iscsi.EXPECT().AttachVolumeRetry(gomock.Any(), publishInfo, AttachISCSIVolumeTimeoutLong).
+					Return(int64(1), nil).Times(1)
+				m.iscsi.EXPECT().EnsureVolumeFormattedAndMounted(gomock.Any(), volName, mountpoint, publishInfo,
+					false, false).Return(failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the iSCSI format and mount error must be returned")
+			},
+		},
+		{
+			// A non-LUKS publish info skips the cryptsetup step, so no device is formatted as LUKS.
+			name:        "iscsi attach succeeds",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{SANType: sa.ISCSI},
+			setup: func(mountpoint string, publishInfo *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, nil).Times(1)
+				m.iscsi.EXPECT().AttachVolumeRetry(gomock.Any(), publishInfo, AttachISCSIVolumeTimeoutLong).
+					Return(int64(1), nil).Times(1)
+				m.iscsi.EXPECT().EnsureVolumeFormattedAndMounted(gomock.Any(), volName, mountpoint, publishInfo,
+					false, false).Return(nil).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "an attached, formatted and mounted iSCSI volume must succeed")
+			},
+		},
+		{
+			name:        "unknown SAN type is a no-op",
+			mountpoint:  func(t *testing.T) string { return t.TempDir() },
+			publishInfo: &models.VolumePublishInfo{},
+			setup: func(_ string, _ *models.VolumePublishInfo, m attachMocks) {
+				m.fs.EXPECT().GetDFOutput(gomock.Any()).Return(nil, nil).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "a publish info without a known protocol must attach nothing")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, mocks := newAttachTestOrchestrator(t, mockCtrl)
+			o.bootstrapError = tc.bootErr
+			if !tc.noVolume {
+				state := tc.volumeState
+				if state == "" {
+					state = storage.VolumeStateOnline
+				}
+				o.volumes[volName] = &storage.Volume{
+					Config: &storage.VolumeConfig{Name: volName, InternalName: "internal_" + volName}, State: state,
+				}
+			}
+			mountpoint := "/unused"
+			if tc.mountpoint != nil {
+				mountpoint = tc.mountpoint(t)
+			}
+			publishInfo := tc.publishInfo
+			if publishInfo == nil {
+				publishInfo = &models.VolumePublishInfo{}
+			}
+			if tc.setup != nil {
+				tc.setup(mountpoint, publishInfo, mocks)
+			}
+			testCtx := tc.ctx
+			if testCtx == nil {
+				testCtx = ctx()
+			}
+
+			tc.assertErr(t, o.AttachVolume(testCtx, volName, mountpoint, publishInfo))
+		})
+	}
+}
+
+// TestDetachVolume_Orchestrator pins that DetachVolume validates the volume, ignores a missing
+// mountpoint, returns unmount failures, and removes the mountpoint after a successful unmount.
+func TestDetachVolume_Orchestrator(t *testing.T) {
+	const volName = "detach-vol"
+	t.Setenv(config.DockerPluginModeEnvVariable, "")
+
+	tests := []struct {
+		name          string
+		bootErr       error
+		noVolume      bool
+		volumeState   storage.VolumeState
+		mountExists   bool
+		umountErr     error
+		expectUmount  bool
+		assertErr     func(t *testing.T, err error)
+		expectRemoved bool
+	}{
+		{
+			name:    "bootstrap error",
+			bootErr: failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name:     "volume not found",
+			noVolume: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "an unknown volume must yield a not-found error")
+			},
+		},
+		{
+			name:        "volume deleting",
+			volumeState: storage.VolumeStateDeleting,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsVolumeStateError(err), "a deleting volume must yield a volume state error")
+			},
+		},
+		{
+			name: "mountpoint missing is a no-op",
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "a missing mountpoint must be a successful no-op")
+			},
+		},
+		{
+			name:         "unmount fails",
+			mountExists:  true,
+			umountErr:    failed,
+			expectUmount: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the unmount error must be returned")
+			},
+		},
+		{
+			name:          "unmount succeeds and mountpoint is removed",
+			mountExists:   true,
+			expectUmount:  true,
+			expectRemoved: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "a successful unmount must detach without error")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, mocks := newAttachTestOrchestrator(t, mockCtrl)
+			o.bootstrapError = tc.bootErr
+			if !tc.noVolume {
+				state := tc.volumeState
+				if state == "" {
+					state = storage.VolumeStateOnline
+				}
+				o.volumes[volName] = &storage.Volume{
+					Config: &storage.VolumeConfig{Name: volName, InternalName: "internal_" + volName}, State: state,
+				}
+			}
+			mountpoint := filepath.Join(t.TempDir(), "mnt")
+			if tc.mountExists {
+				require.NoError(t, os.Mkdir(mountpoint, 0o755), "creating the mountpoint must succeed")
+			}
+			if tc.expectUmount {
+				mocks.mount.EXPECT().Umount(gomock.Any(), mountpoint).Return(tc.umountErr).Times(1)
+			}
+
+			tc.assertErr(t, o.DetachVolume(ctx(), volName, mountpoint))
+
+			if tc.expectRemoved {
+				_, statErr := os.Stat(mountpoint)
+				assert.True(t, os.IsNotExist(statErr), "the mountpoint must be removed after a successful unmount")
+			}
+		})
+	}
+}
+
+// TestListGroupSnapshots_Orchestrator pins that ListGroupSnapshots honours the bootstrap error and an
+// expired context, and returns the cached group snapshots sorted by ID.
+func TestListGroupSnapshots_Orchestrator(t *testing.T) {
+	t.Run("bootstrap error", func(t *testing.T) {
+		o := getOrchestrator(t, false)
+		o.bootstrapError = failed
+		groupSnapshots, err := o.ListGroupSnapshots(ctx())
+		assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+		assert.Nil(t, groupSnapshots, "no group snapshots must be returned on a bootstrap error")
+	})
+
+	t.Run("context expired", func(t *testing.T) {
+		o := getOrchestrator(t, false)
+		groupSnapshots, err := o.ListGroupSnapshots(expiredCtx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the listing")
+		assert.Nil(t, groupSnapshots, "no group snapshots must be returned on an expired context")
+	})
+
+	t.Run("sorted results", func(t *testing.T) {
+		o := getOrchestrator(t, false)
+		for _, name := range []string{"groupsnapshot-c", "groupsnapshot-a", "groupsnapshot-d", "groupsnapshot-b"} {
+			gs := storage.NewGroupSnapshot(&storage.GroupSnapshotConfig{Name: name}, nil, "now")
+			o.groupSnapshots[gs.ID()] = gs
+		}
+
+		groupSnapshots, err := o.ListGroupSnapshots(ctx())
+
+		require.NoError(t, err, "listing cached group snapshots must succeed")
+		ids := make([]string, 0, len(groupSnapshots))
+		for _, gs := range groupSnapshots {
+			ids = append(ids, gs.ID())
+		}
+		assert.Equal(t, []string{"groupsnapshot-a", "groupsnapshot-b", "groupsnapshot-c", "groupsnapshot-d"}, ids,
+			"group snapshots must be returned sorted by ID")
+	})
+}
+
+// TestSnapshotListings_Orchestrator pins that ListSnapshotsByName and ListSnapshotsForGroup filter the
+// cached snapshots, return them sorted by ID, and honour the bootstrap error and an expired context.
+func TestSnapshotListings_Orchestrator(t *testing.T) {
+	newSnapshot := func(volumeName, name, group string) *storage.Snapshot {
+		return &storage.Snapshot{
+			Config: &storage.SnapshotConfig{Name: name, VolumeName: volumeName, GroupSnapshotName: group},
+			State:  storage.SnapshotStateOnline,
+		}
+	}
+	seed := func(o *TridentOrchestrator) {
+		for _, s := range []*storage.Snapshot{
+			newSnapshot("vol2", "snap1", "group1"),
+			newSnapshot("vol1", "snap1", "group1"),
+			newSnapshot("vol1", "snap2", ""),
+		} {
+			o.snapshots[s.ID()] = s
+		}
+	}
+
+	tests := []struct {
+		name      string
+		bootErr   error
+		ctx       context.Context
+		call      func(ctx context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error)
+		expectIDs []string
+		assertErr func(t *testing.T, err error)
+	}{
+		{
+			name:    "by name bootstrap error",
+			bootErr: failed,
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsByName(c, "snap1")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "by name context expired",
+			ctx:  expiredCtx,
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsByName(c, "snap1")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the listing")
+			},
+		},
+		{
+			name: "by name",
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsByName(c, "snap1")
+			},
+			expectIDs: []string{"vol1/snap1", "vol2/snap1"},
+		},
+		{
+			name:    "for group bootstrap error",
+			bootErr: failed,
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsForGroup(c, "group1")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "for group context expired",
+			ctx:  expiredCtx,
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsForGroup(c, "group1")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the listing")
+			},
+		},
+		{
+			name: "for unknown group with grouped snapshots",
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				return o.ListSnapshotsForGroup(c, "group1")
+			},
+			expectIDs: []string{"vol1/snap1", "vol2/snap1"},
+		},
+		{
+			name: "for group without snapshots",
+			call: func(c context.Context, o *TridentOrchestrator) ([]*storage.SnapshotExternal, error) {
+				o.groupSnapshots["group2"] = storage.NewGroupSnapshot(
+					&storage.GroupSnapshotConfig{Name: "group2"}, nil, "now")
+				return o.ListSnapshotsForGroup(c, "group2")
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "a group without snapshots must yield a not-found error")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := getOrchestrator(t, false)
+			seed(o)
+			o.bootstrapError = tc.bootErr
+			testCtx := tc.ctx
+			if testCtx == nil {
+				testCtx = ctx()
+			}
+
+			snapshots, err := tc.call(testCtx, o)
+
+			if tc.assertErr != nil {
+				tc.assertErr(t, err)
+				assert.Nil(t, snapshots, "no snapshots must be returned on error")
+				return
+			}
+			require.NoError(t, err, "listing cached snapshots must succeed")
+			ids := make([]string, 0, len(snapshots))
+			for _, s := range snapshots {
+				ids = append(ids, s.ID())
+			}
+			assert.Equal(t, tc.expectIDs, ids, "only the matching snapshots must be returned, sorted by ID")
+		})
+	}
+}
+
+// TestReadSnapshotsForVolume_Orchestrator pins that ReadSnapshotsForVolume asks the volume's backend
+// for its snapshots, returns backend errors, and returns the snapshots sorted by ID.
+func TestReadSnapshotsForVolume_Orchestrator(t *testing.T) {
+	const backendUUID = "read-snap-backend"
+
+	tests := []struct {
+		name      string
+		bootErr   error
+		noVolume  bool
+		backend   func(b *mockstorage.MockBackend, volConfig *storage.VolumeConfig)
+		expectIDs []string
+		assertErr func(t *testing.T, err error)
+	}{
+		{
+			name:    "bootstrap error",
+			bootErr: failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name:     "volume not found",
+			noVolume: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "an unknown volume must yield a not-found error")
+			},
+		},
+		{
+			name: "backend error",
+			backend: func(b *mockstorage.MockBackend, volConfig *storage.VolumeConfig) {
+				b.EXPECT().GetSnapshots(gomock.Any(), volConfig).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the backend error must be returned")
+			},
+		},
+		{
+			name: "sorted snapshots",
+			backend: func(b *mockstorage.MockBackend, volConfig *storage.VolumeConfig) {
+				b.EXPECT().GetSnapshots(gomock.Any(), volConfig).Return([]*storage.Snapshot{
+					{Config: &storage.SnapshotConfig{Name: "snap2", VolumeName: "vol1"}},
+					{Config: &storage.SnapshotConfig{Name: "snap1", VolumeName: "vol1"}},
+				}, nil).Times(1)
+			},
+			expectIDs: []string{"vol1/snap1", "vol1/snap2"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o := getOrchestrator(t, false)
+			o.bootstrapError = tc.bootErr
+			mockBackend := getMockBackend(mockCtrl, "backend1", backendUUID)
+			o.backends[backendUUID] = mockBackend
+			volConfig := &storage.VolumeConfig{Name: "vol1", InternalName: "internal_vol1"}
+			if tc.backend != nil {
+				tc.backend(mockBackend, volConfig)
+			}
+			if !tc.noVolume {
+				o.volumes["vol1"] = &storage.Volume{Config: volConfig, BackendUUID: backendUUID}
+			}
+
+			snapshots, err := o.ReadSnapshotsForVolume(ctx(), "vol1")
+
+			if tc.assertErr != nil {
+				tc.assertErr(t, err)
+				return
+			}
+			require.NoError(t, err, "reading the volume's snapshots must succeed")
+			ids := make([]string, 0, len(snapshots))
+			for _, s := range snapshots {
+				ids = append(ids, s.ID())
+			}
+			assert.Equal(t, tc.expectIDs, ids, "the backend's snapshots must be returned sorted by ID")
+		})
+	}
+}
+
+// TestUpdateSnapshot_Orchestrator pins that updateSnapshot returns ready snapshots unchanged, refreshes
+// creating/uploading snapshots from the backend, caches and persists a changed state, and returns a nil
+// backend snapshot without touching the cache.
+func TestUpdateSnapshot_Orchestrator(t *testing.T) {
+	const backendUUID = "update-snap-backend"
+	newSnapshot := func(state storage.SnapshotState) *storage.Snapshot {
+		return &storage.Snapshot{Config: &storage.SnapshotConfig{Name: "snap1", VolumeName: "vol1"}, State: state}
+	}
+
+	tests := []struct {
+		name          string
+		snapshot      *storage.Snapshot
+		cacheSnap     bool
+		cacheVolume   bool
+		cacheBack     bool
+		expectGet     bool
+		backendSnap   *storage.Snapshot
+		backendErr    error
+		expectStore   bool
+		storeErr      error
+		expectSnap    func(input, backendSnap *storage.Snapshot) *storage.Snapshot
+		expectState   storage.SnapshotState
+		expectNilSnap bool
+		assertErr     func(t *testing.T, err error)
+	}{
+		{
+			name:        "ready snapshot is returned as-is",
+			snapshot:    newSnapshot(storage.SnapshotStateOnline),
+			expectSnap:  func(s, _ *storage.Snapshot) *storage.Snapshot { return s },
+			expectState: storage.SnapshotStateOnline,
+		},
+		{
+			name:      "volume not cached",
+			snapshot:  newSnapshot(storage.SnapshotStateCreating),
+			cacheSnap: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "a missing volume must yield a not-found error")
+				assert.ErrorContains(t, err, "volume vol1 not found", "the error must name the missing volume")
+			},
+		},
+		{
+			name:        "backend not cached",
+			snapshot:    newSnapshot(storage.SnapshotStateUploading),
+			cacheSnap:   true,
+			cacheVolume: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "a missing backend must yield a not-found error")
+				assert.ErrorContains(t, err, "backend update-snap-backend not found",
+					"the error must name the missing backend")
+			},
+		},
+		{
+			name:        "backend lookup fails",
+			snapshot:    newSnapshot(storage.SnapshotStateCreating),
+			cacheSnap:   true,
+			cacheVolume: true,
+			cacheBack:   true,
+			expectGet:   true,
+			backendErr:  failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the backend error must be returned")
+			},
+		},
+		{
+			name:        "state change is persisted even if store fails",
+			snapshot:    newSnapshot(storage.SnapshotStateCreating),
+			cacheSnap:   true,
+			cacheVolume: true,
+			cacheBack:   true,
+			expectGet:   true,
+			backendSnap: newSnapshot(storage.SnapshotStateOnline),
+			expectStore: true,
+			storeErr:    failed,
+			expectSnap:  func(_, b *storage.Snapshot) *storage.Snapshot { return b },
+			expectState: storage.SnapshotStateOnline,
+		},
+		{
+			name:        "unchanged state is not persisted",
+			snapshot:    newSnapshot(storage.SnapshotStateCreating),
+			cacheSnap:   true,
+			cacheVolume: true,
+			cacheBack:   true,
+			expectGet:   true,
+			backendSnap: newSnapshot(storage.SnapshotStateCreating),
+			expectSnap:  func(_, b *storage.Snapshot) *storage.Snapshot { return b },
+			expectState: storage.SnapshotStateCreating,
+		},
+		{
+			name:          "backend returns no snapshot",
+			snapshot:      newSnapshot(storage.SnapshotStateUploading),
+			cacheSnap:     true,
+			cacheVolume:   true,
+			cacheBack:     true,
+			expectGet:     true,
+			expectNilSnap: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockStore := mockpersistentstore.NewMockStoreClient(mockCtrl)
+			o := getOrchestrator(t, false)
+			o.storeClient = mockStore
+			mockBackend := getMockBackend(mockCtrl, "backend1", backendUUID)
+			volConfig := &storage.VolumeConfig{Name: "vol1", InternalName: "internal_vol1"}
+			if tc.cacheSnap {
+				o.snapshots[tc.snapshot.ID()] = tc.snapshot
+			}
+			if tc.cacheVolume {
+				o.volumes["vol1"] = &storage.Volume{Config: volConfig, BackendUUID: backendUUID}
+			}
+			if tc.cacheBack {
+				o.backends[backendUUID] = mockBackend
+			}
+			if tc.expectGet {
+				mockBackend.EXPECT().GetSnapshot(gomock.Any(), tc.snapshot.Config, volConfig).
+					Return(tc.backendSnap, tc.backendErr).Times(1)
+			}
+			if tc.expectStore {
+				mockStore.EXPECT().UpdateSnapshot(gomock.Any(), tc.backendSnap).Return(tc.storeErr).Times(1)
+			}
+
+			snapshot, err := o.updateSnapshot(ctx(), tc.snapshot)
+
+			if tc.assertErr != nil {
+				tc.assertErr(t, err)
+				return
+			}
+			require.NoError(t, err, "updating the snapshot must succeed")
+			if tc.expectNilSnap {
+				assert.Nil(t, snapshot, "a nil backend snapshot must be returned as nil")
+				assert.Same(t, tc.snapshot, o.snapshots[tc.snapshot.ID()],
+					"a nil backend snapshot must leave the cached snapshot untouched")
+				return
+			}
+			assert.Same(t, tc.expectSnap(tc.snapshot, tc.backendSnap), snapshot,
+				"the current snapshot object must be returned")
+			assert.Equal(t, tc.expectState, snapshot.State, "the returned snapshot must carry the current state")
+			if tc.cacheSnap {
+				assert.Equal(t, tc.expectState, o.snapshots[tc.snapshot.ID()].State,
+					"the cache must hold the current snapshot state")
+			}
+		})
+	}
+}
+
+// TestReconcileVolumeMove_Orchestrator pins that ReconcileVolumeMove requires a volume name, ignores
+// unknown volumes, and replaces the cached move info with a copy of the input (or clears it on nil).
+func TestReconcileVolumeMove_Orchestrator(t *testing.T) {
+	moveInfo := &models.VolumeMoveInfo{
+		State:      models.VolumeMoveStateMoving,
+		VolumeName: "vol1",
+		SourcePool: "pool-a",
+		SourceNode: "node-a",
+		TargetPool: "pool-b",
+		TargetNode: "node-b",
+	}
+
+	tests := []struct {
+		name       string
+		bootErr    error
+		volumeName string
+		seed       bool
+		moveInfo   *models.VolumeMoveInfo
+		assertErr  func(t *testing.T, err error)
+	}{
+		{
+			name:       "bootstrap error",
+			bootErr:    failed,
+			volumeName: "vol1",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "volume name required",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "volume name is required", "an empty volume name must be rejected")
+			},
+		},
+		{name: "unknown volume is ignored", volumeName: "vol1"},
+		{name: "move info is copied", volumeName: "vol1", seed: true, moveInfo: moveInfo},
+		{name: "move info is cleared", volumeName: "vol1", seed: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			o := getOrchestrator(t, false)
+			o.bootstrapError = tc.bootErr
+			if tc.seed {
+				o.volumes["vol1"] = &storage.Volume{
+					Config: &storage.VolumeConfig{
+						Name: "vol1",
+						MoveInfo: &models.VolumeMoveInfo{
+							State: models.VolumeMoveStatePending, VolumeName: "vol1", SourcePool: "seed-pool",
+						},
+					},
+				}
+			}
+
+			err := o.ReconcileVolumeMove(ctx(), tc.volumeName, tc.moveInfo)
+
+			if tc.assertErr != nil {
+				tc.assertErr(t, err)
+				return
+			}
+			require.NoError(t, err, "reconciling the volume move must succeed")
+			if tc.seed {
+				got := o.volumes["vol1"].Config.MoveInfo
+				if tc.moveInfo == nil {
+					assert.Nil(t, got, "a nil move info must clear the cached move info")
+				} else {
+					assert.Equal(t, tc.moveInfo, got, "the cached move info must equal the input")
+					assert.NotSame(t, tc.moveInfo, got, "the cached move info must be a copy of the input")
+				}
+			}
+		})
+	}
+}
+
+// TestAddGetFrontend_Orchestrator pins that GetFrontend reports unknown frontends and that AddFrontend
+// keeps the first plugin registered under a name.
+func TestAddGetFrontend_Orchestrator(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o := getOrchestrator(t, false)
+	first := mockfrontend.NewMockPlugin(mockCtrl)
+	first.EXPECT().GetName().Return("test-frontend").Times(1)
+	second := mockfrontend.NewMockPlugin(mockCtrl)
+	second.EXPECT().GetName().Return("test-frontend").Times(1)
+
+	_, err := o.GetFrontend(ctx(), "test-frontend")
+	assert.ErrorContains(t, err, "requested frontend test-frontend does not exist",
+		"an unregistered frontend must be reported as missing")
+
+	o.AddFrontend(ctx(), first)
+	o.AddFrontend(ctx(), second)
+
+	fe, err := o.GetFrontend(ctx(), "test-frontend")
+	assert.NoError(t, err, "a registered frontend must be found")
+	assert.Same(t, first, fe, "the first plugin registered under a name must win")
+}
+
+// TestMirrorOperations_Orchestrator pins that each mirror operation honours the bootstrap error, an
+// expired context and an unknown backend, and otherwise forwards to the backend and returns its result.
+func TestMirrorOperations_Orchestrator(t *testing.T) {
+	const backendUUID = "mirror-backend"
+
+	type replicationDetails struct{ policy, schedule, svm string }
+
+	calls := []struct {
+		name   string
+		want   any
+		expect func(b *mockstorage.MockBackend, err error)
+		call   func(ctx context.Context, o *TridentOrchestrator, uuid string) (any, error)
+	}{
+		{
+			name: "EstablishMirror",
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().EstablishMirror(gomock.Any(), "local", "remote", "policy", "schedule").Return(err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				return nil, o.EstablishMirror(c, uuid, "vol", "local", "remote", "policy", "schedule")
+			},
+		},
+		{
+			name: "ReestablishMirror",
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().ReestablishMirror(gomock.Any(), "local", "remote", "policy", "schedule").Return(err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				return nil, o.ReestablishMirror(c, uuid, "vol", "local", "remote", "policy", "schedule")
+			},
+		},
+		{
+			name: "PromoteMirror",
+			want: true,
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().PromoteMirror(gomock.Any(), "local", "remote", "snap").Return(true, err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				return o.PromoteMirror(c, uuid, "vol", "local", "remote", "snap")
+			},
+		},
+		{
+			name: "GetMirrorStatus",
+			want: "established",
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().GetMirrorStatus(gomock.Any(), "local", "remote").Return("established", err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				return o.GetMirrorStatus(c, uuid, "local", "remote")
+			},
+		},
+		{
+			name: "ReleaseMirror",
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().ReleaseMirror(gomock.Any(), "local").Return(err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				return nil, o.ReleaseMirror(c, uuid, "vol", "local")
+			},
+		},
+		{
+			name: "GetReplicationDetails",
+			want: replicationDetails{policy: "p", schedule: "s", svm: "svm"},
+			expect: func(b *mockstorage.MockBackend, err error) {
+				b.EXPECT().GetReplicationDetails(gomock.Any(), "local", "remote").Return("p", "s", "svm", err).Times(1)
+			},
+			call: func(c context.Context, o *TridentOrchestrator, uuid string) (any, error) {
+				policy, schedule, svm, err := o.GetReplicationDetails(c, uuid, "local", "remote")
+				return replicationDetails{policy: policy, schedule: schedule, svm: svm}, err
+			},
+		},
+	}
+
+	scenarios := []struct {
+		name       string
+		bootErr    error
+		ctx        context.Context
+		uuid       string
+		driverErr  error
+		expectCall bool
+		checkValue bool
+		assertErr  func(t *testing.T, err error)
+	}{
+		{
+			name:    "bootstrap error",
+			bootErr: failed,
+			uuid:    backendUUID,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "context expired",
+			ctx:  expiredCtx,
+			uuid: backendUUID,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must abort the operation")
+			},
+		},
+		{
+			name: "backend not found",
+			uuid: "missing",
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsNotFoundError(err), "an unknown backend must yield a not-found error")
+			},
+		},
+		{
+			name:       "driver error",
+			uuid:       backendUUID,
+			driverErr:  failed,
+			expectCall: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the driver error must be returned")
+			},
+		},
+		{
+			name:       "success",
+			uuid:       backendUUID,
+			expectCall: true,
+			checkValue: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.NoError(t, err, "a successful driver call must succeed")
+			},
+		},
+	}
+
+	for _, call := range calls {
+		t.Run(call.name, func(t *testing.T) {
+			for _, sc := range scenarios {
+				t.Run(sc.name, func(t *testing.T) {
+					mockCtrl := gomock.NewController(t)
+					o := getOrchestrator(t, false)
+					o.bootstrapError = sc.bootErr
+					mockBackend := getMockBackend(mockCtrl, "backend1", backendUUID)
+					o.backends[backendUUID] = mockBackend
+					if sc.expectCall {
+						call.expect(mockBackend, sc.driverErr)
+					}
+					testCtx := sc.ctx
+					if testCtx == nil {
+						testCtx = ctx()
+					}
+
+					got, err := call.call(testCtx, o, sc.uuid)
+
+					sc.assertErr(t, err)
+					if sc.checkValue {
+						assert.Equal(t, call.want, got, "the backend's result must be returned unchanged")
+					}
+				})
+			}
+		})
+	}
+}
+
+// newMockStoreTestOrchestrator returns a bootstrapped orchestrator backed by a gomock store client, so a test can
+// inject store failures and pin the exact store calls made.
+func newMockStoreTestOrchestrator(
+	t *testing.T, mockCtrl *gomock.Controller,
+) (*TridentOrchestrator, *mockpersistentstore.MockStoreClient) {
+	t.Helper()
+	store := mockpersistentstore.NewMockStoreClient(mockCtrl)
+	o := newTestTridentOrchestrator(t, store)
+	o.bootstrapped = true
+	o.bootstrapError = nil
+	o.volumePublicationsSynced = true
+	t.Cleanup(o.bgTasks.stop)
+	return o, store
+}
+
+// setDriverContextOnCleanup switches config.CurrentDriverContext for one test and restores the previous value.
+func setDriverContextOnCleanup(t *testing.T, driverContext config.DriverContext) {
+	t.Helper()
+	prev := config.CurrentDriverContext
+	t.Cleanup(func() { config.CurrentDriverContext = prev })
+	config.CurrentDriverContext = driverContext
+}
+
+// TestTransformPersistentState_Orchestrator pins that the persistent state version is created when missing, updated
+// to the current API version, and that a store failure is returned without recording the version.
+func TestTransformPersistentState_Orchestrator(t *testing.T) {
+	keyNotFound := persistentstore.NewPersistentStoreError(persistentstore.KeyNotFoundErr, "version")
+
+	tests := []struct {
+		name        string
+		stored      *config.PersistentStateVersion
+		getErr      error
+		expectSet   bool
+		setErr      error
+		wantSynced  bool
+		wantVersion *config.PersistentStateVersion
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "version missing is created with publications not synced",
+			getErr:    keyNotFound,
+			expectSet: true,
+			wantVersion: &config.PersistentStateVersion{
+				PersistentStoreVersion: string(persistentstore.CRDV1Store),
+				OrchestratorAPIVersion: config.OrchestratorAPIVersion,
+				PublicationsSynced:     false,
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "store read failure is returned",
+			getErr:    failed,
+			assertErr: assert.Error,
+		},
+		{
+			name: "older API version is moved to the current one",
+			stored: &config.PersistentStateVersion{
+				PersistentStoreVersion: "etcdv3",
+				OrchestratorAPIVersion: "v0",
+				PublicationsSynced:     true,
+			},
+			expectSet:  true,
+			wantSynced: true,
+			wantVersion: &config.PersistentStateVersion{
+				PersistentStoreVersion: string(persistentstore.CRDV1Store),
+				OrchestratorAPIVersion: config.OrchestratorAPIVersion,
+				PublicationsSynced:     true,
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "version write failure is returned",
+			stored: &config.PersistentStateVersion{
+				OrchestratorAPIVersion: config.OrchestratorAPIVersion,
+				PublicationsSynced:     true,
+			},
+			expectSet: true,
+			setErr:    failed,
+			wantVersion: &config.PersistentStateVersion{
+				PersistentStoreVersion: string(persistentstore.CRDV1Store),
+				OrchestratorAPIVersion: config.OrchestratorAPIVersion,
+				PublicationsSynced:     true,
+			},
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.volumePublicationsSynced = !tt.wantSynced
+
+			store.EXPECT().GetVersion(coreCtx).Return(tt.stored, tt.getErr).Times(1)
+			if tt.expectSet {
+				store.EXPECT().GetType().Return(persistentstore.CRDV1Store).Times(1)
+				store.EXPECT().SetVersion(coreCtx, tt.wantVersion).Return(tt.setErr).Times(1)
+			}
+
+			err := o.transformPersistentState(coreCtx)
+
+			tt.assertErr(t, err, "transformPersistentState must report only store failures")
+			if err == nil {
+				assert.Equal(t, tt.wantSynced, o.volumePublicationsSynced,
+					"the publications-synced flag must come from the stored version")
+			} else {
+				assert.Equal(t, !tt.wantSynced, o.volumePublicationsSynced,
+					"a failed transform must not change the publications-synced flag")
+			}
+		})
+	}
+}
+
+// expectEmptyBootstrapUpTo sets the store reads of a clean bootstrap, in the order bootstrap makes them, up to and
+// including the read of volume transactions.
+func expectEmptyBootstrapUpTo(store *mockpersistentstore.MockStoreClient, volTxns []*storage.VolumeTransaction) {
+	gomock.InOrder(
+		store.EXPECT().GetBackends(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetAutogrowPolicies(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetStorageClasses(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetVolumes(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetSnapshots(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetVolumeMoves(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetGroupSnapshots(gomock.Any()).Return(nil, nil).Times(1),
+		store.EXPECT().GetVolumeTransactions(gomock.Any()).Return(volTxns, nil).Times(1),
+	)
+}
+
+// TestBootstrap_Orchestrator_Errors pins that Bootstrap wraps every start-up failure in a bootstrap error, stays not
+// bootstrapped, and does not leave the orchestrator lock held when a half-finished transaction cannot be cleaned up.
+func TestBootstrap_Orchestrator_Errors(t *testing.T) {
+	const trackedUUID = "trident-uuid-1"
+	currentVersion := &config.PersistentStateVersion{OrchestratorAPIVersion: config.OrchestratorAPIVersion}
+	addTxn := &storage.VolumeTransaction{
+		Config: &storage.VolumeConfig{Name: "half-created-vol", InternalName: "trident_half_created_vol"},
+		Op:     storage.AddVolume,
+	}
+
+	tests := []struct {
+		name      string
+		setup     func(store *mockpersistentstore.MockStoreClient)
+		wantUUID  string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "persistent state transform fails",
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetVersion(gomock.Any()).Return(nil, failed).Times(1)
+				store.EXPECT().GetTridentUUID(gomock.Any()).Times(0)
+			},
+		},
+		{
+			name: "Trident UUID read fails",
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetVersion(gomock.Any()).Return(currentVersion, nil).Times(1)
+				store.EXPECT().GetType().Return(persistentstore.CRDV1Store).Times(1)
+				store.EXPECT().SetVersion(gomock.Any(), currentVersion).Return(nil).Times(1)
+				store.EXPECT().GetTridentUUID(gomock.Any()).Return("", failed).Times(1)
+				store.EXPECT().GetBackends(gomock.Any()).Times(0)
+			},
+		},
+		{
+			name: "half-finished transaction cleanup fails on the store",
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetVersion(gomock.Any()).Return(currentVersion, nil).Times(1)
+				store.EXPECT().GetType().Return(persistentstore.CRDV1Store).Times(1)
+				store.EXPECT().SetVersion(gomock.Any(), currentVersion).Return(nil).Times(1)
+				store.EXPECT().GetTridentUUID(gomock.Any()).Return(trackedUUID, nil).Times(1)
+				expectEmptyBootstrapUpTo(store, []*storage.VolumeTransaction{addTxn})
+				store.EXPECT().DeleteVolumeTransaction(gomock.Any(), addTxn).Return(failed).Times(1)
+				store.EXPECT().GetVolumePublications(gomock.Any()).Times(0)
+			},
+			wantUUID: trackedUUID,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.bootstrapped = false
+			tt.setup(store)
+
+			done := make(chan error, 1)
+			go func() { done <- o.Bootstrap(false) }()
+
+			var err error
+			select {
+			case err = <-done:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "Bootstrap must not block when a start-up step fails")
+			}
+
+			assert.True(t, errors.IsBootstrapError(err), "every start-up failure must be a bootstrap error")
+			assert.ErrorIs(t, o.bootstrapError, err, "the bootstrap error must be kept for later API calls")
+			assert.False(t, o.bootstrapped, "a failed bootstrap must leave the orchestrator not bootstrapped")
+			assert.Equal(t, tt.wantUUID, o.uuid, "the UUID must be set only once it was read")
+			require.True(t, o.mutex.TryLock(), "a failed bootstrap must not leave the orchestrator lock held")
+			o.mutex.Unlock()
+		})
+	}
+}
+
+// TestBootstrapInternal_Orchestrator pins how bootstrap treats step failures (a missing key is skipped, anything else
+// stops start-up) and that empty deleting backends are removed from the cache and the store.
+func TestBootstrapInternal_Orchestrator(t *testing.T) {
+	const backendUUID = "deleting-backend-uuid"
+
+	tests := []struct {
+		name        string
+		backendsErr error
+		stopsEarly  bool
+		deletingBE  bool
+		deleteErr   error
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name:        "missing key on a step continues start-up",
+			backendsErr: persistentstore.NewPersistentStoreError(persistentstore.KeyNotFoundErr, "backends"),
+			assertErr:   assert.NoError,
+		},
+		{
+			name:        "missing key error of an unexpected type stops start-up",
+			backendsErr: errors.New(persistentstore.KeyNotFoundErr),
+			stopsEarly:  true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "could not perform assertion",
+					"an untyped missing-key error must fail the type check")
+			},
+		},
+		{
+			name:        "other step failure stops start-up",
+			backendsErr: failed,
+			stopsEarly:  true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the step's error must be returned")
+			},
+		},
+		{
+			name:       "empty deleting backend is removed",
+			deletingBE: true,
+			assertErr:  assert.NoError,
+		},
+		{
+			name:       "empty deleting backend store delete fails",
+			deletingBE: true,
+			deleteErr:  failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, backendUUID, "the error must name the backend")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			store.EXPECT().GetBackends(gomock.Any()).Return(nil, tt.backendsErr).Times(1)
+			if !tt.stopsEarly {
+				store.EXPECT().GetAutogrowPolicies(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetStorageClasses(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetVolumes(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetSnapshots(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetVolumeMoves(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetGroupSnapshots(gomock.Any()).Return(nil, nil).Times(1)
+				store.EXPECT().GetVolumeTransactions(gomock.Any()).Return(nil, nil).Times(1)
+			} else {
+				store.EXPECT().GetAutogrowPolicies(gomock.Any()).Times(0)
+			}
+
+			var backend *mockstorage.MockBackend
+			if tt.deletingBE {
+				backend = mockstorage.NewMockBackend(mockCtrl)
+				backend.EXPECT().State().Return(storage.Deleting).Times(2)
+				backend.EXPECT().HasVolumes().Return(false).Times(1)
+				backend.EXPECT().Terminate(gomock.Any()).Times(1)
+				store.EXPECT().DeleteBackend(gomock.Any(), backend).Return(tt.deleteErr).Times(1)
+				o.backends[backendUUID] = backend
+			}
+
+			err := o.bootstrap(ctx())
+
+			tt.assertErr(t, err, "bootstrap must stop only on errors that are not a missing key")
+			if tt.deletingBE {
+				assert.NotContains(t, o.backends, backendUUID, "an empty deleting backend must leave the cache")
+			}
+		})
+	}
+}
+
+// TestBootstrapStoreReadErrors_Orchestrator pins that each bootstrap step returns its store read failure unchanged
+// and leaves the matching cache empty.
+func TestBootstrapStoreReadErrors_Orchestrator(t *testing.T) {
+	tests := []struct {
+		name   string
+		expect func(store *mockpersistentstore.MockStoreClient)
+		step   func(o *TridentOrchestrator) error
+		cached func(o *TridentOrchestrator) int
+	}{
+		{
+			name: "storage classes",
+			expect: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetStorageClasses(coreCtx).Return(nil, failed).Times(1)
+			},
+			step:   func(o *TridentOrchestrator) error { return o.bootstrapStorageClasses(coreCtx) },
+			cached: func(o *TridentOrchestrator) int { return len(o.storageClasses) },
+		},
+		{
+			name: "volumes",
+			expect: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetVolumes(coreCtx).Return(nil, failed).Times(1)
+			},
+			step:   func(o *TridentOrchestrator) error { return o.bootstrapVolumes(coreCtx) },
+			cached: func(o *TridentOrchestrator) int { return len(o.volumes) },
+		},
+		{
+			name: "snapshots",
+			expect: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetSnapshots(coreCtx).Return(nil, failed).Times(1)
+			},
+			step:   func(o *TridentOrchestrator) error { return o.bootstrapSnapshots(coreCtx) },
+			cached: func(o *TridentOrchestrator) int { return len(o.snapshots) },
+		},
+		{
+			name: "group snapshots",
+			expect: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetGroupSnapshots(coreCtx).Return(nil, failed).Times(1)
+			},
+			step:   func(o *TridentOrchestrator) error { return o.bootstrapGroupSnapshots(coreCtx) },
+			cached: func(o *TridentOrchestrator) int { return len(o.groupSnapshots) },
+		},
+		{
+			name: "backends",
+			expect: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().GetBackends(coreCtx).Return(nil, failed).Times(1)
+			},
+			step:   func(o *TridentOrchestrator) error { return o.bootstrapBackends(coreCtx) },
+			cached: func(o *TridentOrchestrator) int { return len(o.backends) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			tt.expect(store)
+
+			err := tt.step(o)
+
+			assert.ErrorIs(t, err, failed, "the store read failure must be returned")
+			assert.Zero(t, tt.cached(o), "nothing must be cached when the store read fails")
+		})
+	}
+}
+
+// TestBootstrapVolumes_Orchestrator pins that bootstrapVolumes drops cached volumes the store no longer has, marks
+// volumes of unknown backends, keeps subordinates apart, registers volumes on their backend, heals publish
+// enforcement, and rebuilds Autogrow policy associations in CSI mode.
+func TestBootstrapVolumes_Orchestrator(t *testing.T) {
+	const (
+		backendUUID = "backend-uuid-1"
+		goldPolicy  = "gold"
+		failedPol   = "broken"
+	)
+	setDriverContextOnCleanup(t, config.ContextCSI)
+
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+
+	backendVolumes := &sync.Map{}
+	backend := mockstorage.NewMockBackend(mockCtrl)
+	o.backends[backendUUID] = backend
+	o.volumes["stale-vol"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "stale-vol"}}
+	gold := storage.NewAutogrowPolicy(goldPolicy, "80%", "20%", "10Gi", storage.AutogrowPolicyStateSuccess)
+	broken := storage.NewAutogrowPolicy(failedPol, "80%", "20%", "10Gi", storage.AutogrowPolicyStateFailed)
+	o.autogrowPolicies[goldPolicy] = gold
+	o.autogrowPolicies[failedPol] = broken
+
+	persisted := []*storage.VolumeExternal{
+		{
+			Config:      &storage.VolumeConfig{Name: "backed-vol", RequestedAutogrowPolicy: goldPolicy},
+			BackendUUID: backendUUID,
+			Pool:        "pool-a",
+			State:       storage.VolumeStateOnline,
+		},
+		{
+			Config:      &storage.VolumeConfig{Name: "orphan-vol", RequestedAutogrowPolicy: failedPol},
+			BackendUUID: "unknown-backend-uuid",
+			State:       storage.VolumeStateOnline,
+		},
+		{
+			Config: &storage.VolumeConfig{
+				Name: "sub-vol", ShareSourceVolume: "backed-vol",
+				AccessInfo: models.VolumeAccessInfo{PublishEnforcement: true},
+			},
+			BackendUUID: backendUUID,
+			State:       storage.VolumeStateSubordinate,
+		},
+		{
+			Config:      &storage.VolumeConfig{Name: "missing-policy-vol", RequestedAutogrowPolicy: "absent"},
+			BackendUUID: "unknown-backend-uuid",
+			State:       storage.VolumeStateOnline,
+		},
+	}
+	store.EXPECT().GetVolumes(coreCtx).Return(persisted, nil).Times(1)
+	backend.EXPECT().Volumes().Return(backendVolumes).Times(1)
+	backend.EXPECT().Driver().Return(nil).Times(1)
+	backend.EXPECT().HealVolumePublishEnforcement(coreCtx, gomock.Any()).DoAndReturn(
+		func(_ context.Context, vol *storage.Volume) bool {
+			assert.Equal(t, "backed-vol", vol.Config.Name, "only the volume on a known backend must be healed")
+			vol.Config.AccessInfo.PublishEnforcement = true
+			return true
+		}).Times(1)
+
+	err := o.bootstrapVolumes(coreCtx)
+
+	require.NoError(t, err, "bootstrapVolumes must succeed when the store read succeeds")
+	assert.NotContains(t, o.volumes, "stale-vol", "a cached volume missing from the store must be dropped")
+	require.Contains(t, o.volumes, "backed-vol", "a stored volume must be cached")
+	assert.True(t, o.volumes["backed-vol"].Config.AccessInfo.PublishEnforcement,
+		"the healed volume must be the one in the cache")
+	_, onBackend := backendVolumes.Load("backed-vol")
+	assert.True(t, onBackend, "a volume on a known backend must be registered with that backend")
+	assert.Equal(t, storage.VolumeStateMissingBackend, o.volumes["orphan-vol"].State,
+		"a volume whose backend is unknown must be marked MissingBackend")
+	assert.Contains(t, o.subordinateVolumes, "sub-vol", "a subordinate volume must be cached as a subordinate")
+	assert.NotContains(t, o.volumes, "sub-vol", "a subordinate volume must not be cached as a regular volume")
+	assert.Equal(t, []string{"backed-vol"}, gold.GetVolumes(), "a usable policy must be associated again")
+	assert.Empty(t, broken.GetVolumes(), "a policy that is not usable must not be associated")
+	assert.Equal(t, goldPolicy, o.volumes["backed-vol"].EffectiveAGPolicy.PolicyName,
+		"the effective Autogrow policy must be set on the cached volume")
+}
+
+// TestHealTridentVolumePublishEnforcement_Orchestrator pins when publish enforcement is healed and that a healed
+// volume replaces the cached one, or is reported when it is not cached.
+func TestHealTridentVolumePublishEnforcement_Orchestrator(t *testing.T) {
+	const volName = "heal-vol"
+
+	tests := []struct {
+		name       string
+		enforced   bool
+		noBackend  bool
+		healed     bool
+		cached     bool
+		wantCached bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{name: "already enforced", enforced: true, cached: true, assertErr: assert.NoError},
+		{name: "backend missing", noBackend: true, cached: true, assertErr: assert.NoError},
+		{name: "backend does not heal", cached: true, assertErr: assert.NoError},
+		{name: "healed volume replaces the cached one", healed: true, cached: true, wantCached: true,
+			assertErr: assert.NoError},
+		{name: "healed volume not cached", healed: true, assertErr: assert.Error},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+			vol := &storage.Volume{Config: &storage.VolumeConfig{
+				Name: volName, AccessInfo: models.VolumeAccessInfo{PublishEnforcement: tt.enforced},
+			}}
+			original := &storage.Volume{Config: &storage.VolumeConfig{Name: volName}}
+			if tt.cached {
+				o.volumes[volName] = original
+			}
+
+			var backend storage.Backend
+			if !tt.noBackend {
+				mockBackend := mockstorage.NewMockBackend(mockCtrl)
+				calls := 1
+				if tt.enforced {
+					calls = 0
+				}
+				mockBackend.EXPECT().HealVolumePublishEnforcement(coreCtx, vol).Return(tt.healed).Times(calls)
+				backend = mockBackend
+			}
+
+			err := o.healTridentVolumePublishEnforcement(coreCtx, vol, backend)
+
+			tt.assertErr(t, err, "only a healed volume missing from the cache is an error")
+			if tt.wantCached {
+				assert.Same(t, vol, o.volumes[volName], "the healed volume must replace the cached one")
+			} else if tt.cached {
+				assert.Same(t, original, o.volumes[volName], "an unhealed volume must leave the cache alone")
+			}
+		})
+	}
+}
+
+// TestBootstrapGroupSnapshots_Orchestrator pins that every stored group snapshot is cached with its snapshot IDs,
+// even when a constituent snapshot is missing or disagrees with the group, and that snapshots are not changed.
+func TestBootstrapGroupSnapshots_Orchestrator(t *testing.T) {
+	const (
+		groupName = "groupsnapshot-1111"
+		created   = "2026-01-02T03:04:05Z"
+	)
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+
+	matching := storage.NewSnapshot(&storage.SnapshotConfig{
+		Name: "snap-a", VolumeName: "vol-a", GroupSnapshotName: groupName,
+	}, created, 1, storage.SnapshotStateOnline)
+	otherGroup := storage.NewSnapshot(&storage.SnapshotConfig{
+		Name: "snap-b", VolumeName: "vol-b", GroupSnapshotName: "groupsnapshot-other",
+	}, "2025-12-31T00:00:00Z", 1, storage.SnapshotStateOnline)
+	o.snapshots[matching.ID()] = matching
+	o.snapshots[otherGroup.ID()] = otherGroup
+	snapshotIDs := []string{matching.ID(), otherGroup.ID(), "vol-c/snap-missing"}
+
+	group := storage.NewGroupSnapshot(&storage.GroupSnapshotConfig{
+		Name: groupName, VolumeNames: []string{"vol-a", "vol-b", "vol-c"},
+	}, snapshotIDs, created)
+	store.EXPECT().GetGroupSnapshots(coreCtx).Return(
+		[]*storage.GroupSnapshotPersistent{storage.NewGroupSnapshotPersistent(group)}, nil).Times(1)
+
+	err := o.bootstrapGroupSnapshots(coreCtx)
+
+	require.NoError(t, err, "a mismatched constituent must not fail bootstrap")
+	require.Contains(t, o.groupSnapshots, groupName, "the stored group snapshot must be cached")
+	assert.Equal(t, snapshotIDs, o.groupSnapshots[groupName].GetSnapshotIDs(),
+		"the cached group must keep every stored snapshot ID")
+	assert.Equal(t, created, o.groupSnapshots[groupName].GetCreated(), "the cached group must keep its created time")
+	assert.Equal(t, "groupsnapshot-other", otherGroup.Config.GroupSnapshotName,
+		"bootstrap must not rewrite a constituent snapshot's group")
+	assert.Len(t, o.snapshots, 2, "bootstrap must not add or drop snapshots")
+}
+
+// TestBootstrapVolTxns_Orchestrator pins that half-finished transactions are cleaned up at start-up, that a failed
+// cleanup stops bootstrap without leaving the orchestrator lock held, and that an unreadable transaction list is
+// skipped.
+func TestBootstrapVolTxns_Orchestrator(t *testing.T) {
+	txnA := &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "txn-vol-a"}, Op: storage.AddVolume}
+	txnB := &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "txn-vol-b"}, Op: storage.AddVolume}
+
+	tests := []struct {
+		name      string
+		txns      []*storage.VolumeTransaction
+		listErr   error
+		setup     func(store *mockpersistentstore.MockStoreClient)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:    "list fails with a store error",
+			listErr: failed,
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "no transactions stored",
+			listErr: persistentstore.NewPersistentStoreError(persistentstore.KeyNotFoundErr, "transactions"),
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "every transaction is cleaned up in order",
+			txns: []*storage.VolumeTransaction{txnA, txnB},
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				gomock.InOrder(
+					store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txnA).Return(nil).Times(1),
+					store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txnB).Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "first cleanup fails on the store and stops the rest",
+			txns: []*storage.VolumeTransaction{txnA, txnB},
+			setup: func(store *mockpersistentstore.MockStoreClient) {
+				store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txnA).Return(failed).Times(1)
+				store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txnB).Times(0)
+			},
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			store.EXPECT().GetVolumeTransactions(coreCtx).Return(tt.txns, tt.listErr).Times(1)
+			tt.setup(store)
+
+			err := o.bootstrapVolTxns(coreCtx)
+
+			tt.assertErr(t, err, "only a failed cleanup must stop bootstrap")
+			require.True(t, o.mutex.TryLock(), "the orchestrator lock must be released after every transaction")
+			o.mutex.Unlock()
+		})
+	}
+}
+
+// TestBootstrapNodes_Orchestrator pins that nodes are bootstrapped only in CSI mode, that a store failure is
+// returned, and that a backend failing node access reconciliation does not stop start-up.
+func TestBootstrapNodes_Orchestrator(t *testing.T) {
+	const tridentUUID = "trident-uuid-nodes"
+	node := &models.Node{Name: "node-1", IQN: "iqn.1993-08.org.debian:01:node1"}
+
+	tests := []struct {
+		name          string
+		driverContext config.DriverContext
+		nodesErr      error
+		reconcileErr  error
+		wantNodes     int
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{name: "not CSI does nothing", driverContext: config.ContextDocker, assertErr: assert.NoError},
+		{
+			name: "store failure is returned", driverContext: config.ContextCSI, nodesErr: failed,
+			assertErr: assert.Error,
+		},
+		{
+			name: "nodes cached and backend reconciled", driverContext: config.ContextCSI, wantNodes: 1,
+			assertErr: assert.NoError,
+		},
+		{
+			name: "backend reconcile failure does not stop start-up", driverContext: config.ContextCSI,
+			reconcileErr: failed, wantNodes: 1, assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDriverContextOnCleanup(t, tt.driverContext)
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.uuid = tridentUUID
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends["backend-uuid"] = backend
+
+			getCalls, reconcileCalls, upToDateCalls := 0, 0, 0
+			if tt.driverContext == config.ContextCSI {
+				getCalls = 1
+				if tt.nodesErr == nil {
+					reconcileCalls = 1
+					if tt.reconcileErr == nil {
+						upToDateCalls = 1
+					}
+				}
+			}
+			store.EXPECT().GetNodes(coreCtx).Return([]*models.Node{node}, tt.nodesErr).Times(getCalls)
+			backend.EXPECT().CanEnablePublishEnforcement().Return(false).Times(reconcileCalls)
+			backend.EXPECT().ReconcileNodeAccess(coreCtx, gomock.Any(), tridentUUID).DoAndReturn(
+				func(_ context.Context, nodes []*models.Node, _ string) error {
+					assert.Equal(t, []*models.Node{node}, nodes, "every bootstrapped node must be reconciled")
+					return tt.reconcileErr
+				}).Times(reconcileCalls)
+			backend.EXPECT().Name().Return("backend-1").Times(reconcileCalls - upToDateCalls)
+			backend.EXPECT().SetNodeAccessUpToDate().Times(upToDateCalls)
+
+			err := o.bootstrapNodes(coreCtx)
+
+			tt.assertErr(t, err, "only a store failure must fail node bootstrap")
+			assert.Equal(t, tt.wantNodes, o.nodes.Len(), "stored nodes must be cached only in CSI mode")
+		})
+	}
+}
+
+// TestReconcileNodeAccessOnBackend_PublishEnforcement pins that a backend with publish enforcement reconciles each
+// cached volume with its published nodes, skips volumes the core does not know, and stops on the first failure.
+func TestReconcileNodeAccessOnBackend_PublishEnforcement(t *testing.T) {
+	setDriverContextOnCleanup(t, config.ContextCSI)
+	node := &models.Node{Name: "node-pe"}
+	volConfig := &storage.VolumeConfig{Name: "pe-vol", InternalName: "trident_pe_vol"}
+
+	tests := []struct {
+		name      string
+		volErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "volume reconciled then backend", assertErr: assert.NoError},
+		{
+			name: "volume reconcile fails", volErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the volume reconcile failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.volumes[volConfig.Name] = &storage.Volume{Config: volConfig}
+			o.nodes.Set(node.Name, node)
+			require.NoError(t, o.volumePublications.Set(volConfig.Name, node.Name,
+				&models.VolumePublication{Name: "pe-vol.node-pe", VolumeName: volConfig.Name, NodeName: node.Name}),
+				"the publication must be cached")
+			backendVolumes := &sync.Map{}
+			backendVolumes.Store(volConfig.Name, nil)
+			backendVolumes.Store("ghost-vol", nil)
+
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			backend.EXPECT().CanEnablePublishEnforcement().Return(true).Times(1)
+			backend.EXPECT().Volumes().Return(backendVolumes).Times(2)
+			backend.EXPECT().ReconcileVolumeNodeAccess(coreCtx, volConfig, []*models.Node{node}).
+				Return(tt.volErr).Times(1)
+			nodeCalls := 1
+			if tt.volErr != nil {
+				nodeCalls = 0
+			}
+			backend.EXPECT().ReconcileNodeAccess(coreCtx, []*models.Node{node}, o.uuid).Return(nil).Times(nodeCalls)
+			backend.EXPECT().SetNodeAccessUpToDate().Times(nodeCalls)
+
+			err := o.reconcileNodeAccessOnBackend(coreCtx, backend)
+
+			tt.assertErr(t, err, "a volume reconcile failure must stop the backend reconcile")
+		})
+	}
+}
+
+// TestSafeReconcileNodeAccessOnBackend_Orchestrator pins that the locked wrapper stops on a cancelled context,
+// otherwise reconciles, and always releases the orchestrator lock.
+func TestSafeReconcileNodeAccessOnBackend_Orchestrator(t *testing.T) {
+	setDriverContextOnCleanup(t, config.ContextCSI)
+
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		calls     int
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "expired context", ctx: expiredCtx,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must stop the reconcile")
+			},
+		},
+		{name: "reconciled", ctx: coreCtx, calls: 1, assertErr: assert.NoError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			backend.EXPECT().CanEnablePublishEnforcement().Return(false).Times(tt.calls)
+			backend.EXPECT().ReconcileNodeAccess(tt.ctx, []*models.Node{}, o.uuid).Return(nil).Times(tt.calls)
+			backend.EXPECT().SetNodeAccessUpToDate().Times(tt.calls)
+
+			err := o.safeReconcileNodeAccessOnBackend(tt.ctx, backend)
+
+			tt.assertErr(t, err, "the wrapper must return the context or reconcile result")
+			require.True(t, o.mutex.TryLock(), "the wrapper must release the orchestrator lock")
+			o.mutex.Unlock()
+		})
+	}
+}
+
+// TestStop_Orchestrator_SignalsLoops pins that Stop signals both periodic reconciliation loops when they run.
+func TestStop_Orchestrator_SignalsLoops(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.stopNodeAccessLoop = make(chan bool, 1)
+	o.stopReconcileBackendLoop = make(chan bool, 1)
+
+	o.Stop()
+
+	assert.Len(t, o.stopNodeAccessLoop, 1, "Stop must signal the node access loop")
+	assert.Len(t, o.stopReconcileBackendLoop, 1, "Stop must signal the backend state loop")
+}
+
+// TestBootstrapVolumePublications_Orchestrator pins that publications are bootstrapped only in CSI mode, that each one
+// is cached with the fields of its regular or subordinate volume, that only stale ones are persisted in the
+// background, and that a publication the cache rejects is reported.
+func TestBootstrapVolumePublications_Orchestrator(t *testing.T) {
+	const (
+		backendUUID = "vp-backend-uuid"
+		nodeName    = "vp-node"
+	)
+	newVolumes := func(o *TridentOrchestrator) {
+		o.volumes["vp-vol"] = &storage.Volume{
+			Config:      &storage.VolumeConfig{Name: "vp-vol", StorageClass: "gold-sc"},
+			BackendUUID: backendUUID, Pool: "aggr1",
+		}
+		o.subordinateVolumes["vp-sub"] = &storage.Volume{
+			Config:      &storage.VolumeConfig{Name: "vp-sub", ShareSourceVolume: "vp-vol", StorageClass: "gold-sc"},
+			BackendUUID: backendUUID, Pool: "aggr1", State: storage.VolumeStateSubordinate,
+		}
+	}
+	stale := func() *models.VolumePublication {
+		return &models.VolumePublication{Name: "vp-vol.vp-node", VolumeName: "vp-vol", NodeName: nodeName}
+	}
+	inSyncSub := func() *models.VolumePublication {
+		return &models.VolumePublication{
+			Name: "vp-sub.vp-node", VolumeName: "vp-sub", NodeName: nodeName, StorageClass: "gold-sc",
+			BackendUUID: backendUUID, Pool: "aggr1",
+			Labels: map[string]string{config.TridentNodeNameLabel: nodeName},
+		}
+	}
+	noNode := func() *models.VolumePublication {
+		return &models.VolumePublication{Name: "vp-orphan.", VolumeName: "vp-orphan"}
+	}
+
+	tests := []struct {
+		name          string
+		driverContext config.DriverContext
+		vps           []*models.VolumePublication
+		listErr       error
+		listCalls     int
+		wantPersisted []string
+		wantCached    []string
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{name: "not CSI does nothing", driverContext: config.ContextDocker, assertErr: assert.NoError},
+		{
+			name: "store failure is returned", driverContext: config.ContextCSI, listErr: failed, listCalls: 1,
+			assertErr: assert.Error,
+		},
+		{
+			name: "stale publication is cached and persisted", driverContext: config.ContextCSI, listCalls: 1,
+			vps: []*models.VolumePublication{stale()}, wantPersisted: []string{"vp-vol"},
+			wantCached: []string{"vp-vol"}, assertErr: assert.NoError,
+		},
+		{
+			name: "subordinate publication already in sync is only cached", driverContext: config.ContextCSI,
+			listCalls: 1, vps: []*models.VolumePublication{inSyncSub()}, wantCached: []string{"vp-sub"},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "publication without a node is reported", driverContext: config.ContextCSI, listCalls: 1,
+			vps: []*models.VolumePublication{inSyncSub(), noNode()}, wantCached: []string{"vp-sub"},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "vp-orphan", "the error must name the rejected publication")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDriverContextOnCleanup(t, tt.driverContext)
+			withUnlimitedVPSyncRateLimiter(t)
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			newVolumes(o)
+
+			store.EXPECT().GetVolumePublications(coreCtx).Return(tt.vps, tt.listErr).Times(tt.listCalls)
+			persisted := make([]string, 0)
+			store.EXPECT().UpdateVolumePublication(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, vp *models.VolumePublication) error {
+					assert.Equal(t, backendUUID, vp.BackendUUID, "the persisted publication must carry the backend")
+					assert.Equal(t, "gold-sc", vp.StorageClass, "the persisted publication must carry the class")
+					persisted = append(persisted, vp.VolumeName)
+					return nil
+				}).Times(len(tt.wantPersisted))
+
+			err := o.bootstrapVolumePublications(coreCtx)
+			o.bgTasks.stop()
+
+			tt.assertErr(t, err, "only a store failure or a rejected publication is an error")
+			assert.Equal(t, tt.wantPersisted, append([]string(nil), persisted...),
+				"only publications whose fields changed must be persisted")
+			for _, volName := range tt.wantCached {
+				assert.NotNil(t, o.volumePublications.Get(volName, nodeName), "the publication must be cached")
+			}
+		})
+	}
+}
+
+// TestUpdateMetrics_SubordinateAutogrowVolumes pins that updateMetrics tolerates nil cache entries and counts
+// subordinate volumes that have an effective Autogrow policy.
+func TestUpdateMetrics_SubordinateAutogrowVolumes(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.volumes["nil-vol"] = nil
+	o.subordinateVolumes["nil-sub"] = nil
+	o.subordinateVolumes["sub-ag"] = &storage.Volume{
+		Config:            &storage.VolumeConfig{Name: "sub-ag", StorageClass: "metrics-sc"},
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "metrics-policy"},
+	}
+
+	o.updateMetrics()
+
+	assert.Equal(t, float64(1),
+		testutil.ToFloat64(metrics.AutogrowVolumes.WithLabelValues("metrics-policy", "metrics-sc")),
+		"a subordinate volume with an effective policy must be counted once")
+}
+
+// SUSPECTED BUG: bootstrapVolumePublications overwrites the accumulated error on every loop pass, so a rejected publication followed by a valid one is lost.
+// Expected: the rejected publication is reported whatever its position, as the multierr.Append accumulation intends and as it is when the rejected one comes last.
+// Today: err is reassigned by the next o.volumePublications.Set call, so the function returns nil and bootstrap carries on without the publication in the cache.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestBootstrapVolumePublications_SuspectedBug_RejectedPublicationReportedInAnyOrder(t *testing.T) {
+// 	setDriverContextOnCleanup(t, config.ContextCSI)
+// 	mockCtrl := gomock.NewController(t)
+// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+// 	vps := []*models.VolumePublication{
+// 		{Name: "vp-orphan.", VolumeName: "vp-orphan"},
+// 		{Name: "vp-other.vp-node", VolumeName: "vp-other", NodeName: "vp-node"},
+// 	}
+// 	store.EXPECT().GetVolumePublications(coreCtx).Return(vps, nil).Times(1)
+//
+// 	err := o.bootstrapVolumePublications(coreCtx)
+//
+// 	assert.ErrorContains(t, err, "vp-orphan", "a rejected publication must be reported whatever follows it")
+// }
+
+// fakeBackendConfigWith returns a fake backend config with extra top-level fields set.
+func fakeBackendConfigWith(t *testing.T, failing bool, fields map[string]interface{}) string {
+	t.Helper()
+	var configMap map[string]interface{}
+	require.NoError(t, json.Unmarshal([]byte(unnamedFakeBackendConfig(t, failing)), &configMap),
+		"the fake config must be valid JSON")
+	configMap["backendName"] = "fake-be"
+	for k, v := range fields {
+		configMap[k] = v
+	}
+	configJSON, err := json.Marshal(configMap)
+	require.NoError(t, err, "the fake config must marshal")
+	return string(configJSON)
+}
+
+// persistedFakeBackend returns the persisted form of a fake backend built from configJSON, reading the backend
+// secret, when the config names one, from a store that returns secret.
+func persistedFakeBackend(
+	t *testing.T, configJSON, backendUUID, secretName string, secret map[string]string,
+) *storage.BackendPersistent {
+	t.Helper()
+	builderStore := mockpersistentstore.NewMockStoreClient(gomock.NewController(t))
+	if secretName != "" {
+		builderStore.EXPECT().GetBackendSecret(ctx(), secretName).Return(secret, nil).Times(1)
+	}
+	builder := newTestTridentOrchestrator(t, builderStore)
+	backend, _ := builder.validateAndCreateBackendFromConfig(ctx(), configJSON, "", backendUUID)
+	require.NotNil(t, backend, "the fake backend must be constructed")
+	t.Cleanup(func() { backend.Terminate(ctx()) })
+	return backend.ConstructPersistent(ctx())
+}
+
+// TestValidateAndCreateBackendFromConfig_Orchestrator pins config validation, credential secret lookup, and the
+// user state override, and that no backend is returned when a step before construction fails.
+func TestValidateAndCreateBackendFromConfig_Orchestrator(t *testing.T) {
+	const secretName = "backend-secret"
+	secret := map[string]string{"username": "admin", "password": "not-a-real-password"}
+
+	tests := []struct {
+		name        string
+		configJSON  func(t *testing.T) string
+		secret      map[string]string
+		secretErr   error
+		secretCalls int
+		wantBackend bool
+		wantState   storage.UserBackendState
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "invalid JSON",
+			configJSON: func(*testing.T) string { return "{not json" },
+			assertErr:  assert.Error,
+		},
+		{
+			name: "credentials with an unknown key",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{
+					"credentials": map[string]string{"name": secretName, "color": "blue"},
+				})
+			},
+			assertErr: assert.Error,
+		},
+		{
+			name: "credentials with an empty name",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{
+					"credentials": map[string]string{"name": ""},
+				})
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cannot be empty", "an empty secret name must be rejected")
+			},
+		},
+		{
+			name: "secret read fails",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{
+					"credentials": map[string]string{"name": secretName},
+				})
+			},
+			secretErr: failed, secretCalls: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the secret read failure must be returned")
+			},
+		},
+		{
+			name: "secret missing",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{
+					"credentials": map[string]string{"name": secretName, "type": "secret"},
+				})
+			},
+			secretCalls: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "credentials not found", "a missing secret must be reported")
+			},
+		},
+		{
+			name: "secret found",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{
+					"credentials": map[string]string{"name": secretName},
+				})
+			},
+			secret: secret, secretCalls: 1, wantBackend: true, wantState: storage.UserNormal,
+			assertErr: assert.NoError,
+		},
+		{
+			name: "user state suspends the backend",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{"userState": "Suspended"})
+			},
+			wantBackend: true, wantState: storage.UserSuspended, assertErr: assert.NoError,
+		},
+		{
+			name: "invalid user state",
+			configJSON: func(t *testing.T) string {
+				return fakeBackendConfigWith(t, false, map[string]interface{}{"userState": "paused"})
+			},
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			store.EXPECT().GetBackendSecret(ctx(), secretName).Return(tt.secret, tt.secretErr).Times(tt.secretCalls)
+
+			backend, err := o.validateAndCreateBackendFromConfig(ctx(), tt.configJSON(t), "", "validate-uuid")
+			if backend != nil {
+				t.Cleanup(func() { backend.Terminate(ctx()) })
+			}
+
+			tt.assertErr(t, err, "validateAndCreateBackendFromConfig must fail only on a bad config or secret")
+			if !tt.wantBackend {
+				assert.Nil(t, backend, "no backend must be returned when a step before construction fails")
+				return
+			}
+			require.NotNil(t, backend, "a backend must be returned")
+			assert.Equal(t, tt.wantState, backend.UserState(), "the backend must carry the configured user state")
+		})
+	}
+}
+
+// TestBootstrapBackends_Failures pins how bootstrapBackends handles a backend that cannot be loaded: Docker stops
+// start-up, an expired bootstrap budget still registers the backend as Failed, and a backend that cannot even be
+// constructed is skipped without failing start-up.
+func TestBootstrapBackends_Failures(t *testing.T) {
+	const (
+		backendUUID = "bootstrap-failing-uuid"
+		secretName  = "bootstrap-secret"
+	)
+	secret := map[string]string{"username": "admin", "password": "not-a-real-password"}
+	withSecret := map[string]interface{}{"credentials": map[string]string{"name": secretName}}
+
+	tests := []struct {
+		name          string
+		driverContext config.DriverContext
+		ctx           context.Context
+		failing       bool
+		fields        map[string]interface{}
+		secretResults []error
+		wantFailed    bool
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name: "Docker stops on a failing backend", driverContext: config.ContextDocker, ctx: coreCtx,
+			failing: true, assertErr: assert.Error,
+		},
+		{
+			name: "expired budget keeps the backend as failed", driverContext: config.ContextCSI, ctx: expiredCtx,
+			failing: true, wantFailed: true, assertErr: assert.NoError,
+		},
+		{
+			name: "backend that cannot be constructed is skipped", driverContext: config.ContextCSI, ctx: coreCtx,
+			fields: withSecret, secretResults: []error{failed}, assertErr: assert.NoError,
+		},
+		{
+			name: "retry that cannot construct the backend is skipped", driverContext: config.ContextCSI,
+			ctx: coreCtx, failing: true, fields: withSecret, secretResults: []error{nil, failed},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setDriverContextOnCleanup(t, tt.driverContext)
+			builderSecret := ""
+			if tt.fields != nil {
+				builderSecret = secretName
+			}
+			persisted := persistedFakeBackend(t, fakeBackendConfigWith(t, tt.failing, tt.fields), backendUUID,
+				builderSecret, secret)
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			t.Cleanup(func() {
+				for _, b := range o.backends {
+					b.Terminate(ctx())
+				}
+			})
+
+			store.EXPECT().GetBackends(tt.ctx).Return([]*storage.BackendPersistent{persisted}, nil).Times(1)
+			calls := make([]any, 0, len(tt.secretResults))
+			for _, secretErr := range tt.secretResults {
+				result := secret
+				if secretErr != nil {
+					result = nil
+				}
+				calls = append(calls,
+					store.EXPECT().GetBackendSecret(gomock.Any(), secretName).Return(result, secretErr).Times(1))
+			}
+			gomock.InOrder(calls...)
+
+			err := o.bootstrapBackends(tt.ctx)
+
+			tt.assertErr(t, err, "only Docker must stop start-up on a failing backend")
+			backend, found := o.backends[backendUUID]
+			assert.Equal(t, tt.wantFailed, found, "only a constructed backend must be registered")
+			if found {
+				assert.True(t, backend.State().IsFailed(), "a backend that failed to load must be Failed")
+				assert.Equal(t, "fake-be", backend.Name(), "the backend must keep its persisted name")
+			}
+		})
+	}
+}
+
+// newAutogrowSCTestOrchestrator returns an orchestrator with two Autogrow policies and three volumes: one inheriting
+// from storage class sc-ag, one with its own policy on sc-ag, and one on another class.
+func newAutogrowSCTestOrchestrator(
+	t *testing.T,
+) (*TridentOrchestrator, *mockpersistentstore.MockStoreClient, *storage.AutogrowPolicy, *storage.AutogrowPolicy) {
+	t.Helper()
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	gold := storage.NewAutogrowPolicy("gold", "80%", "20%", "10Gi", storage.AutogrowPolicyStateSuccess)
+	silver := storage.NewAutogrowPolicy("silver", "70%", "10%", "5Gi", storage.AutogrowPolicyStateSuccess)
+	o.autogrowPolicies["gold"] = gold
+	o.autogrowPolicies["silver"] = silver
+	o.volumes["inherit-vol"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "inherit-vol", StorageClass: "sc-ag"}}
+	o.volumes["own-vol"] = &storage.Volume{
+		Config:            &storage.VolumeConfig{Name: "own-vol", StorageClass: "sc-ag", RequestedAutogrowPolicy: "silver"},
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "silver"},
+	}
+	o.volumes["other-vol"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "other-vol", StorageClass: "sc-plain"}}
+	silver.AddVolume("own-vol")
+	return o, store, gold, silver
+}
+
+// TestStorageClassAutogrowPolicy_Orchestrator pins that adding, changing, and deleting a storage class's Autogrow
+// policy moves only the volumes that inherit from that class, and that a missing policy is reported.
+func TestStorageClassAutogrowPolicy_Orchestrator(t *testing.T) {
+	t.Run("add associates inheriting volumes", func(t *testing.T) {
+		o, store, gold, silver := newAutogrowSCTestOrchestrator(t)
+		store.EXPECT().AddStorageClass(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+		sc, err := o.AddStorageClass(ctx(), &storageclass.Config{Name: "sc-ag", AutogrowPolicy: "gold"})
+
+		require.NoError(t, err, "adding a class with a usable policy must succeed")
+		assert.Equal(t, "sc-ag", sc.GetName(), "the added class must be returned")
+		assert.Equal(t, []string{"inherit-vol"}, gold.GetVolumes(), "only the inheriting volume must join the policy")
+		assert.Equal(t, []string{"own-vol"}, silver.GetVolumes(), "a volume with its own policy must stay put")
+		assert.Empty(t, o.volumes["other-vol"].EffectiveAGPolicy.PolicyName, "a volume on another class is untouched")
+	})
+
+	t.Run("add with a missing policy is reported", func(t *testing.T) {
+		o, store, gold, _ := newAutogrowSCTestOrchestrator(t)
+		store.EXPECT().AddStorageClass(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+		_, err := o.AddStorageClass(ctx(), &storageclass.Config{Name: "sc-ag", AutogrowPolicy: "absent"})
+
+		assert.True(t, errors.IsAutogrowPolicyNotFoundError(err), "a missing policy must be reported")
+		assert.Contains(t, o.storageClasses, "sc-ag", "the class must still be added")
+		assert.Empty(t, gold.GetVolumes(), "no volume must be associated with another policy")
+	})
+
+	t.Run("update moves inheriting volumes to the new policy", func(t *testing.T) {
+		o, store, gold, silver := newAutogrowSCTestOrchestrator(t)
+		o.storageClasses["sc-ag"] = storageclass.New(&storageclass.Config{Name: "sc-ag", AutogrowPolicy: "gold"})
+		o.volumes["inherit-vol"].EffectiveAGPolicy = models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"}
+		gold.AddVolume("inherit-vol")
+		store.EXPECT().UpdateStorageClass(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+		_, err := o.UpdateStorageClass(ctx(), &storageclass.Config{Name: "sc-ag", AutogrowPolicy: "silver"})
+
+		require.NoError(t, err, "changing to a usable policy must succeed")
+		assert.Empty(t, gold.GetVolumes(), "the inheriting volume must leave the old policy")
+		assert.ElementsMatch(t, []string{"inherit-vol", "own-vol"}, silver.GetVolumes(),
+			"the inheriting volume must join the new policy")
+		assert.Equal(t, "silver", o.volumes["inherit-vol"].EffectiveAGPolicy.PolicyName,
+			"the inheriting volume's effective policy must change")
+	})
+
+	t.Run("update with an expired context", func(t *testing.T) {
+		o, store, _, _ := newAutogrowSCTestOrchestrator(t)
+		store.EXPECT().UpdateStorageClass(gomock.Any(), gomock.Any()).Times(0)
+
+		_, err := o.UpdateStorageClass(expiredCtx, &storageclass.Config{Name: "sc-ag"})
+
+		assert.ErrorIs(t, err, context.DeadlineExceeded, "an expired context must stop the update")
+	})
+
+	t.Run("delete falls inheriting volumes back to no policy", func(t *testing.T) {
+		o, store, gold, silver := newAutogrowSCTestOrchestrator(t)
+		sc := storageclass.New(&storageclass.Config{Name: "sc-ag", AutogrowPolicy: "gold"})
+		o.storageClasses["sc-ag"] = sc
+		o.volumes["inherit-vol"].EffectiveAGPolicy = models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"}
+		gold.AddVolume("inherit-vol")
+		store.EXPECT().DeleteStorageClass(gomock.Any(), sc).Return(nil).Times(1)
+
+		err := o.DeleteStorageClass(ctx(), "sc-ag")
+
+		require.NoError(t, err, "deleting a class must succeed")
+		assert.NotContains(t, o.storageClasses, "sc-ag", "the class must leave the cache")
+		assert.Empty(t, gold.GetVolumes(), "the inheriting volume must leave the class's policy")
+		assert.Empty(t, o.volumes["inherit-vol"].EffectiveAGPolicy.PolicyName,
+			"the inheriting volume must have no effective policy")
+		assert.Equal(t, []string{"own-vol"}, silver.GetVolumes(), "a volume with its own policy must stay put")
+	})
+}
+
+// TestStorageClassLookupAndDeleteErrors_Orchestrator pins the not-found and store-failure paths of the storage
+// class API and that listing returns every cached class.
+func TestStorageClassLookupAndDeleteErrors_Orchestrator(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	sc := storageclass.New(&storageclass.Config{Name: "sc-kept"})
+	o.storageClasses["sc-kept"] = sc
+	o.storageClasses["sc-second"] = storageclass.New(&storageclass.Config{Name: "sc-second"})
+
+	_, err := o.GetStorageClass(ctx(), "sc-missing")
+	assert.True(t, errors.IsNotFoundError(err), "getting an unknown class must be not found")
+
+	err = o.DeleteStorageClass(ctx(), "sc-missing")
+	assert.True(t, errors.IsNotFoundError(err), "deleting an unknown class must be not found")
+
+	store.EXPECT().DeleteStorageClass(gomock.Any(), sc).Return(failed).Times(1)
+	err = o.DeleteStorageClass(ctx(), "sc-kept")
+	assert.ErrorIs(t, err, failed, "a store failure must be returned")
+	assert.Contains(t, o.storageClasses, "sc-kept", "a class the store did not delete must stay cached")
+
+	classes, err := o.ListStorageClasses(ctx())
+	require.NoError(t, err, "listing classes must succeed")
+	names := make([]string, 0, len(classes))
+	for _, c := range classes {
+		names = append(names, c.GetName())
+	}
+	assert.ElementsMatch(t, []string{"sc-kept", "sc-second"}, names, "every cached class must be listed")
+}
+
+// allowBackendIdentityGetters lets the identity getters that updateMetrics and log lines read return fixed values;
+// tests pin the calls that carry behaviour with their own exact expectations, set before this one.
+func allowBackendIdentityGetters(b *mockstorage.MockBackend, name, backendUUID string) {
+	b.EXPECT().GetDriverName().Return("fake").AnyTimes()
+	b.EXPECT().Name().Return(name).AnyTimes()
+	b.EXPECT().BackendUUID().Return(backendUUID).AnyTimes()
+	b.EXPECT().State().Return(storage.Online).AnyTimes()
+}
+
+const (
+	testGroupSnapshotID = "groupsnapshot-6f1c2a8e-1d34-4c2a-9a7e-0e5b7a4f2d11"
+	testGroupSnapName   = "snapshot-6f1c2a8e-1d34-4c2a-9a7e-0e5b7a4f2d11"
+)
+
+// groupSnapshotFixture holds an orchestrator with two volumes on one mock backend that can group snapshot.
+type groupSnapshotFixture struct {
+	o       *TridentOrchestrator
+	store   *mockpersistentstore.MockStoreClient
+	backend *mockstorage.MockBackend
+	config  *storage.GroupSnapshotConfig
+	volA    *storage.VolumeConfig
+	volB    *storage.VolumeConfig
+	target  *storage.GroupSnapshotTargetInfo
+	snaps   []*storage.Snapshot
+	group   *storage.GroupSnapshot
+}
+
+func newGroupSnapshotFixture(t *testing.T) *groupSnapshotFixture {
+	t.Helper()
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	f := &groupSnapshotFixture{
+		o: o, store: store, backend: mockstorage.NewMockBackend(mockCtrl),
+		config: &storage.GroupSnapshotConfig{Name: testGroupSnapshotID, VolumeNames: []string{"gs-vol-a", "gs-vol-b"}},
+		volA:   &storage.VolumeConfig{Name: "gs-vol-a", InternalName: "trident_gs_vol_a"},
+		volB:   &storage.VolumeConfig{Name: "gs-vol-b", InternalName: "trident_gs_vol_b"},
+	}
+	f.target = storage.NewGroupSnapshotTargetInfo("ontap", "cluster-uuid-1", storage.GroupSnapshotTargetVolumes{
+		"flexvol1": {"gs-vol-a": f.volA, "gs-vol-b": f.volB},
+	})
+	created := "2026-03-04T05:06:07Z"
+	f.snaps = []*storage.Snapshot{
+		storage.NewSnapshot(&storage.SnapshotConfig{Name: testGroupSnapName, VolumeName: "gs-vol-a",
+			GroupSnapshotName: testGroupSnapshotID}, created, 10, storage.SnapshotStateOnline),
+		storage.NewSnapshot(&storage.SnapshotConfig{Name: testGroupSnapName, VolumeName: "gs-vol-b",
+			GroupSnapshotName: testGroupSnapshotID}, created, 20, storage.SnapshotStateOnline),
+	}
+	f.group = storage.NewGroupSnapshot(f.config, []string{f.snaps[0].ID(), f.snaps[1].ID()}, created)
+	o.backends["gs-backend-uuid"] = f.backend
+	o.volumes["gs-vol-a"] = &storage.Volume{Config: f.volA, BackendUUID: "gs-backend-uuid"}
+	o.volumes["gs-vol-b"] = &storage.Volume{Config: f.volB, BackendUUID: "gs-backend-uuid"}
+	return f
+}
+
+// expectValidated sets the per-volume capability checks and the target lookup of a valid request.
+func (f *groupSnapshotFixture) expectValidated() {
+	f.backend.EXPECT().CanGroupSnapshot().Return(true).Times(2)
+	f.backend.EXPECT().Online().Return(true).Times(2)
+	f.backend.EXPECT().GetGroupSnapshotTarget(gomock.Any(), []*storage.VolumeConfig{f.volA, f.volB}).
+		Return(f.target, nil).Times(1)
+}
+
+// expectTxn sets the transaction add; the transaction delete is set by each row.
+func (f *groupSnapshotFixture) expectTxn() {
+	f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+	f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, txn *storage.VolumeTransaction) error {
+			if txn.Op != storage.AddGroupSnapshot || txn.GroupSnapshotConfig != f.config {
+				return fmt.Errorf("unexpected transaction %v", txn.Op)
+			}
+			return nil
+		}).Times(1)
+}
+
+// TestCreateGroupSnapshot_Validation pins every request check CreateGroupSnapshot makes before it records a
+// transaction, and that no transaction is recorded when one fails.
+func TestCreateGroupSnapshot_Validation(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(f *groupSnapshotFixture)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:  "bootstrap error",
+			setup: func(f *groupSnapshotFixture) { f.o.bootstrapError = failed },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name:  "no source volumes",
+			setup: func(f *groupSnapshotFixture) { f.config.VolumeNames = nil },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsInvalidInputError(err), "an empty group must be invalid input")
+			},
+		},
+		{
+			name:      "malformed group snapshot ID",
+			setup:     func(f *groupSnapshotFixture) { f.config.Name = "not-a-group-id" },
+			assertErr: assert.Error,
+		},
+		{
+			name: "snapshot already exists",
+			setup: func(f *groupSnapshotFixture) {
+				f.o.snapshots[f.snaps[0].ID()] = f.snaps[0]
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "already exists", "an existing snapshot must be reported")
+			},
+		},
+		{
+			name: "subordinate source volume",
+			setup: func(f *groupSnapshotFixture) {
+				f.o.subordinateVolumes["gs-vol-a"] = f.o.volumes["gs-vol-a"]
+				delete(f.o.volumes, "gs-vol-a")
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a subordinate source must be not found")
+			},
+		},
+		{
+			name:  "unknown source volume",
+			setup: func(f *groupSnapshotFixture) { delete(f.o.volumes, "gs-vol-a") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown source must be not found")
+			},
+		},
+		{
+			name:  "deleting source volume",
+			setup: func(f *groupSnapshotFixture) { f.o.volumes["gs-vol-a"].State = storage.VolumeStateDeleting },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsVolumeStateError(err), "a deleting source must be a state error")
+			},
+		},
+		{
+			name:  "source volume backend missing",
+			setup: func(f *groupSnapshotFixture) { f.o.volumes["gs-vol-a"].BackendUUID = "gone-backend" },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing backend must be not found")
+			},
+		},
+		{
+			name:  "backend cannot group snapshot",
+			setup: func(f *groupSnapshotFixture) { f.backend.EXPECT().CanGroupSnapshot().Return(false).Times(1) },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsUnsupportedError(err), "an incapable backend must be unsupported")
+			},
+		},
+		{
+			name: "backend offline",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CanGroupSnapshot().Return(true).Times(1)
+				f.backend.EXPECT().Online().Return(false).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "not online", "an offline backend must be reported")
+			},
+		},
+		{
+			name: "target lookup fails",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CanGroupSnapshot().Return(true).Times(2)
+				f.backend.EXPECT().Online().Return(true).Times(2)
+				f.backend.EXPECT().GetGroupSnapshotTarget(gomock.Any(), []*storage.VolumeConfig{f.volA, f.volB}).
+					Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "storage target", "a failed target lookup must be reported")
+			},
+		},
+		{
+			name: "invalid target",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CanGroupSnapshot().Return(true).Times(2)
+				f.backend.EXPECT().Online().Return(true).Times(2)
+				f.backend.EXPECT().GetGroupSnapshotTarget(gomock.Any(), []*storage.VolumeConfig{f.volA, f.volB}).
+					Return(storage.NewGroupSnapshotTargetInfo("ontap", "", nil), nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsInvalidInputError(err), "an invalid target must be invalid input")
+			},
+		},
+		{
+			name: "transaction cannot be recorded",
+			setup: func(f *groupSnapshotFixture) {
+				f.expectValidated()
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newGroupSnapshotFixture(t)
+			tt.setup(f)
+			f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+
+			result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+
+			tt.assertErr(t, err, "a rejected request must fail")
+			assert.Nil(t, result, "a rejected request must return no group snapshot")
+			assert.Empty(t, f.o.groupSnapshots, "a rejected request must cache no group snapshot")
+		})
+	}
+}
+
+// TestCreateGroupSnapshot_TargetsNotShared pins that volumes on backends with different storage targets cannot be
+// grouped.
+func TestCreateGroupSnapshot_TargetsNotShared(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+	other := mockstorage.NewMockBackend(gomock.NewController(t))
+	f.o.backends["gs-other-uuid"] = other
+	f.o.volumes["gs-vol-b"].BackendUUID = "gs-other-uuid"
+	f.backend.EXPECT().CanGroupSnapshot().Return(true).Times(1)
+	f.backend.EXPECT().Online().Return(true).Times(1)
+	other.EXPECT().CanGroupSnapshot().Return(true).Times(1)
+	other.EXPECT().Online().Return(true).Times(1)
+	f.backend.EXPECT().GetGroupSnapshotTarget(gomock.Any(), []*storage.VolumeConfig{f.volA}).Return(
+		storage.NewGroupSnapshotTargetInfo("ontap", "cluster-uuid-1", storage.GroupSnapshotTargetVolumes{}), nil).
+		Times(1)
+	other.EXPECT().GetGroupSnapshotTarget(gomock.Any(), []*storage.VolumeConfig{f.volB}).Return(
+		storage.NewGroupSnapshotTargetInfo("ontap", "cluster-uuid-2", storage.GroupSnapshotTargetVolumes{}), nil).
+		Times(1)
+	f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+	allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+	allowBackendIdentityGetters(other, "gs-other", "gs-other-uuid")
+
+	_, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+
+	assert.True(t, errors.IsInvalidInputError(err), "volumes on different storage targets must be invalid input")
+}
+
+// TestCreateGroupSnapshot_BackendAndStoreFailures pins that a failure after the transaction is recorded removes the
+// snapshots the backend made, clears the transaction only when that cleanup worked, and leaves nothing cached.
+func TestCreateGroupSnapshot_BackendAndStoreFailures(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(f *groupSnapshotFixture)
+		txnDelete int
+		txnErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "backend reports the snapshot limit",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).
+					Return(errors.MaxLimitReachedError("too many snapshots")).Times(1)
+			},
+			txnDelete: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsMaxLimitReachedError(err), "the snapshot limit must be kept")
+			},
+		},
+		{
+			name: "backend create fails and the transaction cannot be cleared",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(failed).Times(1)
+			},
+			txnDelete: 1, txnErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "transaction", "a stuck transaction must be reported")
+			},
+		},
+		{
+			name: "processing fails and its snapshots are removed",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+				f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config,
+					[]*storage.VolumeConfig{f.volA, f.volB}).Return(f.snaps[:1], failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cleanup", "a failed backend cleanup must be reported")
+			},
+		},
+		{
+			name: "construct fails and snapshot cleanup fails",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+				f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config,
+					[]*storage.VolumeConfig{f.volA, f.volB}).Return(f.snaps, nil).Times(1)
+				f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(nil, failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cleanup", "a failed backend cleanup must be reported")
+			},
+		},
+		{
+			name: "group store write fails and snapshot cleanup fails",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+				f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config,
+					[]*storage.VolumeConfig{f.volA, f.volB}).Return(f.snaps, nil).Times(1)
+				f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1)
+				f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cleanup", "a failed backend cleanup must be reported")
+			},
+		},
+		{
+			name: "snapshot store write fails and snapshot cleanup fails",
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+				f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config,
+					[]*storage.VolumeConfig{f.volA, f.volB}).Return(f.snaps, nil).Times(1)
+				f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1)
+				f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(nil).Times(1)
+				f.store.EXPECT().AddSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1)
+				f.store.EXPECT().AddSnapshot(gomock.Any(), f.snaps[1]).Return(failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cleanup", "a failed backend cleanup must be reported")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newGroupSnapshotFixture(t)
+			f.expectValidated()
+			f.expectTxn()
+			tt.setup(f)
+			f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(tt.txnErr).Times(tt.txnDelete)
+			allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+
+			result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+
+			tt.assertErr(t, err, "a failure after the transaction is recorded must be returned")
+			assert.Nil(t, result, "a failed create must return no group snapshot")
+			assert.NotContains(t, f.o.groupSnapshots, testGroupSnapshotID, "a failed create must not cache the group")
+			assert.Empty(t, f.o.snapshots, "a failed create must not cache any snapshot")
+		})
+	}
+}
+
+// TestCreateGroupSnapshot_Success pins that a created group snapshot and each of its snapshots are persisted and
+// cached, and the transaction is cleared.
+func TestCreateGroupSnapshot_Success(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+	f.expectValidated()
+	f.expectTxn()
+	gomock.InOrder(
+		f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1),
+		f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config, []*storage.VolumeConfig{f.volA, f.volB}).
+			Return(f.snaps, nil).Times(1),
+		f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1),
+	)
+	f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(nil).Times(1)
+	f.store.EXPECT().AddSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1)
+	f.store.EXPECT().AddSnapshot(gomock.Any(), f.snaps[1]).Return(nil).Times(1)
+	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+	allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+
+	result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+
+	require.NoError(t, err, "a group snapshot the backend made must be created")
+	assert.Equal(t, testGroupSnapshotID, result.ID(), "the created group snapshot must be returned")
+	assert.Same(t, f.group, f.o.groupSnapshots[testGroupSnapshotID], "the group snapshot must be cached")
+	assert.Same(t, f.snaps[0], f.o.snapshots[f.snaps[0].ID()], "each snapshot must be cached")
+	assert.Same(t, f.snaps[1], f.o.snapshots[f.snaps[1].ID()], "each snapshot must be cached")
+}
+
+// SUSPECTED BUG: addGroupSnapshotCleanup assigns ParseSnapshotID's error to its err parameter, so the original create failure is replaced by nil once a snapshot ID parses.
+// Expected: the store failure is returned with no group snapshot, as the concurrent core does by using a separate parseErr.
+// Today: CreateGroupSnapshot returns a nil group snapshot and a nil error after AddGroupSnapshot fails and the backend snapshots are cleaned up.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestCreateGroupSnapshot_SuspectedBug_StoreFailureAfterCleanupIsReturned(t *testing.T) {
+// 	f := newGroupSnapshotFixture(t)
+// 	f.expectValidated()
+// 	f.expectTxn()
+// 	f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+// 	f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config, []*storage.VolumeConfig{f.volA, f.volB}).
+// 		Return(f.snaps, nil).Times(1)
+// 	f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1)
+// 	f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(failed).Times(1)
+// 	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
+// 	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+// 	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+// 	allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+//
+// 	result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+//
+// 	assert.ErrorIs(t, err, failed, "the store failure must be returned after the backend cleanup")
+// 	assert.Nil(t, result, "a failed create must return no group snapshot")
+// }
+
+// SUSPECTED BUG: addGroupSnapshotCleanup records a missing backend as not found but does not skip it, so it calls DeleteSnapshot on a nil backend.
+// Expected: the missing backend is reported as a not-found cleanup error and skipped; the concurrent core continues past it.
+// Today: a nil pointer panic in addGroupSnapshotCleanup when a backend in backendsToVolumes is no longer cached.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestAddGroupSnapshotCleanup_SuspectedBug_MissingBackendIsReportedWithoutPanic(t *testing.T) {
+// 	f := newGroupSnapshotFixture(t)
+// 	txn := &storage.VolumeTransaction{GroupSnapshotConfig: f.config, Op: storage.AddGroupSnapshot}
+// 	backendsToVolumes := map[string][]*storage.VolumeConfig{"gone-backend-uuid": {f.volA}}
+// 	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Times(0)
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		err = f.o.addGroupSnapshotCleanup(ctx(), failed, backendsToVolumes, nil, f.snaps[:1], txn, f.config)
+// 	}, "cleanup must not call a backend that is not cached")
+// 	assert.True(t, errors.IsNotFoundError(err), "a missing backend must be reported as not found")
+// }
+
+// TestGetGroupSnapshot_Errors pins the bootstrap and not-found paths of GetGroupSnapshot.
+func TestGetGroupSnapshot_Errors(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+
+	_, err := f.o.GetGroupSnapshot(ctx(), testGroupSnapshotID)
+	assert.True(t, errors.IsNotFoundError(err), "an unknown group snapshot must be not found")
+
+	f.o.groupSnapshots[testGroupSnapshotID] = f.group
+	got, err := f.o.GetGroupSnapshot(ctx(), testGroupSnapshotID)
+	require.NoError(t, err, "a cached group snapshot must be returned")
+	assert.Equal(t, f.group.GetSnapshotIDs(), got.GetSnapshotIDs(), "the group must keep its snapshot IDs")
+
+	f.o.bootstrapError = failed
+	_, err = f.o.GetGroupSnapshot(ctx(), testGroupSnapshotID)
+	assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+}
+
+// TestDeleteGroupSnapshot_Orchestrator pins that DeleteGroupSnapshot deletes every constituent snapshot it can,
+// removes stale references without a backend call, refuses to break a read-only clone, keeps the group when any
+// delete fails, and always clears its transaction.
+func TestDeleteGroupSnapshot_Orchestrator(t *testing.T) {
+	tests := []struct {
+		name       string
+		bootstrapE error
+		setup      func(f *groupSnapshotFixture)
+		noTxn      bool
+		txnErr     error
+		wantGroup  bool
+		wantSnaps  int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "bootstrap error", bootstrapE: failed, noTxn: true, wantGroup: true, wantSnaps: 2,
+			setup: func(*groupSnapshotFixture) {},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "group not found", noTxn: true, wantSnaps: 2,
+			setup: func(f *groupSnapshotFixture) { delete(f.o.groupSnapshots, testGroupSnapshotID) },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown group must be not found")
+			},
+		},
+		{
+			name: "transaction cannot be recorded", noTxn: true, wantGroup: true, wantSnaps: 2,
+			setup: func(f *groupSnapshotFixture) {
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+		{
+			name: "snapshot is the source of a read-only clone", wantGroup: true, wantSnaps: 2,
+			setup: func(f *groupSnapshotFixture) {
+				f.o.volumes["ro-clone"] = &storage.Volume{Config: &storage.VolumeConfig{
+					Name: "ro-clone", ReadOnlyClone: true, CloneSourceSnapshot: testGroupSnapName,
+				}}
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsConflictError(err), "a read-only clone source must be a conflict")
+			},
+		},
+		{
+			name: "source volume gone but snapshot not marked", wantGroup: true, wantSnaps: 2,
+			setup: func(f *groupSnapshotFixture) { delete(f.o.volumes, "gs-vol-a"); delete(f.o.volumes, "gs-vol-b") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unmarked missing volume must be not found")
+			},
+		},
+		{
+			name: "backend gone but snapshot not marked", wantGroup: true, wantSnaps: 2,
+			setup: func(f *groupSnapshotFixture) { delete(f.o.backends, "gs-backend-uuid") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unmarked missing backend must be not found")
+			},
+		},
+		{
+			name: "stale references are removed without the backend",
+			setup: func(f *groupSnapshotFixture) {
+				delete(f.o.volumes, "gs-vol-a")
+				f.snaps[0].State = storage.SnapshotStateMissingVolume
+				delete(f.o.backends, "gs-backend-uuid")
+				f.snaps[1].State = storage.SnapshotStateMissingBackend
+				f.group.SnapshotIDs = append(f.group.SnapshotIDs, "gs-vol-c/"+testGroupSnapName)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteGroupSnapshot(gomock.Any(), f.group).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "stale reference store delete fails", wantGroup: true, wantSnaps: 1,
+			setup: func(f *groupSnapshotFixture) {
+				delete(f.o.backends, "gs-backend-uuid")
+				f.snaps[0].State = storage.SnapshotStateMissingBackend
+				f.snaps[1].State = storage.SnapshotStateMissingBackend
+				gomock.InOrder(
+					f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1),
+					f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1]).Return(failed).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+		{
+			name: "one backend delete fails and the group is kept", wantGroup: true, wantSnaps: 1,
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(failed).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteGroupSnapshot(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the backend failure must be returned")
+			},
+		},
+		{
+			name: "group store delete fails", wantGroup: true,
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteGroupSnapshot(gomock.Any(), f.group).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+		{
+			name: "deleted but transaction cannot be cleared", txnErr: failed,
+			setup: func(f *groupSnapshotFixture) {
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
+				f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1]).Return(nil).Times(1)
+				f.store.EXPECT().DeleteGroupSnapshot(gomock.Any(), f.group).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "a stuck transaction must be reported")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newGroupSnapshotFixture(t)
+			f.o.groupSnapshots[testGroupSnapshotID] = f.group
+			f.o.snapshots[f.snaps[0].ID()] = f.snaps[0]
+			f.o.snapshots[f.snaps[1].ID()] = f.snaps[1]
+			f.o.bootstrapError = tt.bootstrapE
+			tt.setup(f)
+			if !tt.noTxn {
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+				f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, txn *storage.VolumeTransaction) error {
+						assert.Equal(t, storage.DeleteGroupSnapshot, txn.Op, "a delete transaction must be recorded")
+						return nil
+					}).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(tt.txnErr).Times(1)
+			}
+			allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
+
+			err := f.o.DeleteGroupSnapshot(ctx(), testGroupSnapshotID)
+
+			tt.assertErr(t, err, "DeleteGroupSnapshot must report every failure")
+			_, cached := f.o.groupSnapshots[testGroupSnapshotID]
+			assert.Equal(t, tt.wantGroup, cached, "the group must be dropped only after every snapshot is gone")
+			assert.Len(t, f.o.snapshots, tt.wantSnaps, "only deleted snapshots must leave the cache")
+		})
+	}
+}
+
+// TestDeleteGroupSnapshotInternal_BadName pins that the internal delete rejects an empty or unknown group name.
+func TestDeleteGroupSnapshotInternal_BadName(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+
+	err := f.o.deleteGroupSnapshot(ctx(), "")
+	require.Error(t, err, "an empty group name must be rejected")
+	assert.False(t, errors.IsNotFoundError(err), "an empty group name must be rejected before any lookup")
+	assert.True(t, errors.IsNotFoundError(f.o.deleteGroupSnapshot(ctx(), testGroupSnapshotID)),
+		"an unknown group must be not found")
+}
+
+// TestHandleFailedTransaction_RecoveryPaths pins how half-finished add, import, and volume-creating transactions are
+// rolled back: a failed rollback keeps the transaction for the next start-up, offline backends are skipped, and an
+// import is renamed back on the first backend that has it.
+func TestHandleFailedTransaction_RecoveryPaths(t *testing.T) {
+	volConfig := func() *storage.VolumeConfig {
+		return &storage.VolumeConfig{
+			Name: "txn-vol", InternalName: "trident_txn_vol", ImportOriginalName: "original_vol", Size: "1073741824",
+		}
+	}
+
+	tests := []struct {
+		name       string
+		op         storage.VolumeOperation
+		cached     bool
+		notManaged bool
+		setup      func(o *TridentOrchestrator, store *mockpersistentstore.MockStoreClient, cfg *storage.VolumeConfig,
+			backends []*mockstorage.MockBackend)
+		backends   int
+		txnDeletes int
+		txnErr     error
+		wantCached bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "volume creating needs no rollback", op: storage.VolumeCreating,
+			setup: func(*TridentOrchestrator, *mockpersistentstore.MockStoreClient, *storage.VolumeConfig,
+				[]*mockstorage.MockBackend) {
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "add of a cached volume whose delete fails", op: storage.AddVolume, cached: true, backends: 1,
+			wantCached: true,
+			setup: func(_ *TridentOrchestrator, _ *mockpersistentstore.MockStoreClient, cfg *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				b[0].EXPECT().RemoveVolume(gomock.Any(), cfg).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "txn-vol", "the error must name the volume")
+			},
+		},
+		{
+			name: "add skips an offline backend", op: storage.AddVolume, backends: 1, txnDeletes: 1,
+			setup: func(_ *TridentOrchestrator, _ *mockpersistentstore.MockStoreClient, _ *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				b[0].EXPECT().State().Return(storage.Offline).Times(2)
+				b[0].EXPECT().RemoveVolume(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "add whose backend delete fails keeps the transaction", op: storage.AddVolume, backends: 1,
+			setup: func(_ *TridentOrchestrator, _ *mockpersistentstore.MockStoreClient, cfg *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				b[0].EXPECT().State().Return(storage.Online).Times(1)
+				b[0].EXPECT().RemoveVolume(gomock.Any(), cfg).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "txn-backend-0", "the error must name the backend")
+			},
+		},
+		{
+			name: "add whose transaction delete fails", op: storage.AddVolume, txnDeletes: 1, txnErr: failed,
+			setup: func(*TridentOrchestrator, *mockpersistentstore.MockStoreClient, *storage.VolumeConfig,
+				[]*mockstorage.MockBackend) {
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "clean up", "the transaction delete failure must be returned")
+			},
+		},
+		{
+			name: "import of a cached volume whose store delete fails", op: storage.ImportVolume, cached: true,
+			wantCached: true,
+			setup: func(o *TridentOrchestrator, store *mockpersistentstore.MockStoreClient, _ *storage.VolumeConfig,
+				_ []*mockstorage.MockBackend) {
+				store.EXPECT().DeleteVolume(gomock.Any(), o.volumes["txn-vol"]).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+		{
+			name: "import of a cached volume is removed and renamed back", op: storage.ImportVolume, cached: true,
+			backends: 1, txnDeletes: 1,
+			setup: func(o *TridentOrchestrator, store *mockpersistentstore.MockStoreClient, cfg *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				store.EXPECT().DeleteVolume(gomock.Any(), o.volumes["txn-vol"]).Return(nil).Times(1)
+				b[0].EXPECT().RenameVolume(gomock.Any(), cfg, "original_vol").Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "import renamed nowhere still clears the transaction", op: storage.ImportVolume, backends: 2,
+			txnDeletes: 1,
+			setup: func(_ *TridentOrchestrator, _ *mockpersistentstore.MockStoreClient, cfg *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				b[0].EXPECT().RenameVolume(gomock.Any(), cfg, "original_vol").Return(failed).Times(1)
+				b[1].EXPECT().RenameVolume(gomock.Any(), cfg, "original_vol").Return(failed).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "unmanaged import is not renamed", op: storage.ImportVolume, notManaged: true, backends: 1,
+			txnDeletes: 1, txnErr: failed,
+			setup: func(_ *TridentOrchestrator, _ *mockpersistentstore.MockStoreClient, _ *storage.VolumeConfig,
+				b []*mockstorage.MockBackend) {
+				b[0].EXPECT().RenameVolume(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "clean up", "the transaction delete failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			cfg := volConfig()
+			cfg.ImportNotManaged = tt.notManaged
+			backends := make([]*mockstorage.MockBackend, 0, tt.backends)
+			for i := 0; i < tt.backends; i++ {
+				b := mockstorage.NewMockBackend(mockCtrl)
+				o.backends[fmt.Sprintf("txn-backend-uuid-%d", i)] = b
+				backends = append(backends, b)
+			}
+			if tt.cached {
+				o.volumes[cfg.Name] = &storage.Volume{Config: cfg, BackendUUID: "txn-backend-uuid-0"}
+			}
+			txn := &storage.VolumeTransaction{Config: cfg, Op: tt.op}
+			if tt.op == storage.VolumeCreating {
+				txn = &storage.VolumeTransaction{
+					VolumeCreatingConfig: &storage.VolumeCreatingConfig{VolumeConfig: *cfg, BackendUUID: "b1"},
+					Op:                   tt.op,
+				}
+			}
+			tt.setup(o, store, cfg, backends)
+			store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(tt.txnErr).Times(tt.txnDeletes)
+			for i, b := range backends {
+				allowBackendIdentityGetters(b, fmt.Sprintf("txn-backend-%d", i), fmt.Sprintf("txn-backend-uuid-%d", i))
+			}
+
+			err := o.handleFailedTransaction(ctx(), txn)
+
+			tt.assertErr(t, err, "handleFailedTransaction must fail only when the rollback cannot finish")
+			_, cached := o.volumes[cfg.Name]
+			assert.Equal(t, tt.wantCached, cached, "a rolled-back volume must leave the cache")
+		})
+	}
+}
+
+// TestAddVolumeTransaction_Preexisting pins that a leftover transaction is finished before a new one is recorded,
+// that a finished delete rejects the new operation, and that a leftover volume-creating transaction blocks it.
+func TestAddVolumeTransaction_Preexisting(t *testing.T) {
+	newTxn := &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "pre-vol"}, Op: storage.ResizeVolume}
+
+	tests := []struct {
+		name      string
+		oldTxn    *storage.VolumeTransaction
+		oldDelErr error
+		oldDels   int
+		adds      int
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "leftover volume creating transaction",
+			oldTxn: &storage.VolumeTransaction{Op: storage.VolumeCreating},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsFoundError(err), "a pending create must block a new transaction")
+			},
+		},
+		{
+			name:    "leftover add whose cleanup fails",
+			oldTxn:  &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "pre-vol"}, Op: storage.AddVolume},
+			oldDels: 1, oldDelErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "preexisting", "a failed cleanup must be reported")
+			},
+		},
+		{
+			name:    "leftover delete rejects the new operation",
+			oldTxn:  &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "pre-vol"}, Op: storage.DeleteVolume},
+			oldDels: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "rejecting", "a finished delete must reject the new operation")
+			},
+		},
+		{
+			name:    "leftover add is finished and the new transaction recorded",
+			oldTxn:  &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "pre-vol"}, Op: storage.AddVolume},
+			oldDels: 1, adds: 1, assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			store.EXPECT().GetVolumeTransaction(gomock.Any(), newTxn).Return(tt.oldTxn, nil).Times(1)
+			store.EXPECT().DeleteVolumeTransaction(gomock.Any(), tt.oldTxn).Return(tt.oldDelErr).Times(tt.oldDels)
+			store.EXPECT().AddVolumeTransaction(gomock.Any(), newTxn).Return(nil).Times(tt.adds)
+
+			err := o.AddVolumeTransaction(ctx(), newTxn)
+
+			tt.assertErr(t, err, "a leftover transaction must be finished or block the new one")
+		})
+	}
+}
+
+// TestGetVolumeTransactions_StoreErrors pins that the transaction getters return the store's answer and errors.
+func TestGetVolumeTransactions_StoreErrors(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	stored := &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "get-vol"}, Op: storage.AddVolume}
+	query := &storage.VolumeTransaction{Config: &storage.VolumeConfig{Name: "get-vol"}}
+	store.EXPECT().GetVolumeTransaction(gomock.Any(), query).Return(stored, nil).Times(1)
+	store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, failed).Times(1)
+
+	got, err := o.GetVolumeTransaction(ctx(), query)
+	require.NoError(t, err, "a stored transaction must be returned")
+	assert.Same(t, stored, got, "the store's transaction must be returned unchanged")
+
+	_, err = o.GetVolumeCreatingTransaction(ctx(), &storage.VolumeConfig{Name: "get-vol"})
+	assert.ErrorIs(t, err, failed, "a store failure must be returned")
+}
+
+// TestReloadVolumes_Orchestrator pins that ReloadVolumes clears each backend's volume cache, reloads volumes from the
+// store, and keeps the previous volumes when the reload fails.
+func TestReloadVolumes_Orchestrator(t *testing.T) {
+	const backendUUID = "reload-backend-uuid"
+
+	tests := []struct {
+		name      string
+		stored    []*storage.VolumeExternal
+		listErr   error
+		wantVols  []string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "volumes reloaded from the store",
+			stored: []*storage.VolumeExternal{{
+				Config: &storage.VolumeConfig{
+					Name: "reloaded-vol", AccessInfo: models.VolumeAccessInfo{PublishEnforcement: true},
+				},
+				BackendUUID: backendUUID, State: storage.VolumeStateOnline,
+			}},
+			wantVols: []string{"reloaded-vol"}, assertErr: assert.NoError,
+		},
+		{
+			name: "store failure keeps the previous volumes", listErr: failed, wantVols: []string{"cached-vol"},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends[backendUUID] = backend
+			o.volumes["cached-vol"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "cached-vol"}}
+			backendVolumes := &sync.Map{}
+
+			backend.EXPECT().ClearVolumes().Times(1)
+			store.EXPECT().GetVolumes(gomock.Any()).Return(tt.stored, tt.listErr).Times(1)
+			backend.EXPECT().Volumes().Return(backendVolumes).Times(len(tt.stored))
+			backend.EXPECT().Driver().Return(nil).Times(len(tt.stored))
+			allowBackendIdentityGetters(backend, "reload-backend", backendUUID)
+
+			err := o.ReloadVolumes(ctx())
+
+			tt.assertErr(t, err, "ReloadVolumes must report only a store failure")
+			names := make([]string, 0, len(o.volumes))
+			for name := range o.volumes {
+				names = append(names, name)
+			}
+			assert.ElementsMatch(t, tt.wantVols, names, "the cache must hold the reloaded or the previous volumes")
+		})
+	}
+}
+
+// TestGetVolumeForImport_Orchestrator pins that GetVolumeForImport finds the backend by name and returns the
+// backend's answer.
+func TestGetVolumeForImport_Orchestrator(t *testing.T) {
+	const volumeID = "import-source-vol"
+	found := &storage.VolumeExternal{Config: &storage.VolumeConfig{Name: volumeID, Size: "1073741824"}}
+
+	tests := []struct {
+		name      string
+		bootErr   error
+		backend   string
+		lookups   int
+		result    *storage.VolumeExternal
+		lookupErr error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "bootstrap error", bootErr: failed, backend: "import-be",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "unknown backend name", backend: "other-be",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown backend must be not found")
+			},
+		},
+		{
+			name: "backend lookup fails", backend: "import-be", lookups: 1, lookupErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the backend failure must be returned")
+			},
+		},
+		{name: "volume found", backend: "import-be", lookups: 1, result: found, assertErr: assert.NoError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.bootstrapError = tt.bootErr
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends["import-backend-uuid"] = backend
+			backend.EXPECT().GetVolumeForImport(gomock.Any(), volumeID).Return(tt.result, tt.lookupErr).Times(tt.lookups)
+			allowBackendIdentityGetters(backend, "import-be", "import-backend-uuid")
+
+			got, err := o.GetVolumeForImport(ctx(), volumeID, tt.backend)
+
+			tt.assertErr(t, err, "GetVolumeForImport must report lookup failures")
+			assert.Same(t, tt.result, got, "the backend's volume must be returned unchanged")
+		})
+	}
+}
+
+// TestAddVolumeCleanup_Orchestrator pins that a failed create removes the volume from the backend, clears the
+// transaction only when that worked, and reports every error.
+func TestAddVolumeCleanup_Orchestrator(t *testing.T) {
+	volConfig := &storage.VolumeConfig{Name: "cleanup-vol", InternalName: "trident_cleanup_vol"}
+	txn := &storage.VolumeTransaction{Config: volConfig, Op: storage.AddVolume}
+
+	tests := []struct {
+		name       string
+		err        error
+		removeErr  error
+		removes    int
+		txnDeletes int
+		txnErr     error
+		wantCached bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{name: "success clears the transaction", txnDeletes: 1, wantCached: true, assertErr: assert.NoError},
+		{
+			name: "volume still creating is left alone", err: errors.VolumeCreatingError("creating"),
+			wantCached: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsVolumeCreatingError(err), "a creating error must pass through")
+			},
+		},
+		{
+			name: "backend removal fails", err: failed, removes: 1, removeErr: errors.New("backend busy"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "backend busy", "the backend cleanup failure must be reported")
+			},
+		},
+		{
+			name: "transaction delete fails", err: failed, removes: 1, txnDeletes: 1,
+			txnErr: errors.New("store down"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "store down", "the transaction failure must be reported")
+			},
+		},
+		{
+			name: "rolled back cleanly", err: failed, removes: 1, txnDeletes: 1, wantCached: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the original failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			vol := &storage.Volume{Config: volConfig}
+			o.volumes[volConfig.Name] = vol
+			backend.EXPECT().RemoveVolume(ctx(), volConfig).Return(tt.removeErr).Times(tt.removes)
+			store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(tt.txnErr).Times(tt.txnDeletes)
+
+			err := o.addVolumeCleanup(ctx(), tt.err, backend, vol, txn, volConfig)
+
+			tt.assertErr(t, err, "addVolumeCleanup must report every failure")
+			_, cached := o.volumes[volConfig.Name]
+			assert.Equal(t, tt.wantCached, cached, "a volume whose cleanup failed must leave the cache")
+		})
+	}
+}
+
+// TestAddVolumeRetryCleanup_Orchestrator pins that a create still running on the backend turns the add transaction
+// into a volume-creating one, and leaves other cases alone.
+func TestAddVolumeRetryCleanup_Orchestrator(t *testing.T) {
+	volConfig := &storage.VolumeConfig{Name: "retry-vol", InternalName: "trident_retry_vol"}
+	txn := &storage.VolumeTransaction{Config: volConfig, Op: storage.AddVolume}
+	creating := errors.VolumeCreatingError("still creating")
+
+	tests := []struct {
+		name      string
+		err       error
+		existing  *storage.VolumeTransaction
+		getErr    error
+		gets      int
+		updates   int
+		updateErr error
+	}{
+		{name: "no error"},
+		{name: "other error", err: failed},
+		{name: "transaction lookup fails", err: creating, gets: 1, getErr: failed},
+		{name: "no transaction stored", err: creating, gets: 1},
+		{name: "add transaction replaced", err: creating, gets: 1, existing: txn, updates: 1},
+		{name: "replace fails", err: creating, gets: 1, existing: txn, updates: 1, updateErr: failed},
+		{
+			name: "volume creating transaction kept", err: creating, gets: 1,
+			existing: &storage.VolumeTransaction{Op: storage.VolumeCreating},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			pool := storage.NewStoragePool(nil, "retry-pool")
+			backend.EXPECT().BackendUUID().Return("retry-backend-uuid").Times(tt.updates)
+			store.EXPECT().GetVolumeTransaction(ctx(), txn).Return(tt.existing, tt.getErr).Times(tt.gets)
+			store.EXPECT().UpdateVolumeTransaction(ctx(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, updated *storage.VolumeTransaction) error {
+					assert.Equal(t, storage.VolumeCreating, updated.Op, "the add must become a volume-creating one")
+					assert.Equal(t, "retry-backend-uuid", updated.VolumeCreatingConfig.BackendUUID,
+						"the creating transaction must name the backend")
+					assert.Equal(t, "retry-pool", updated.VolumeCreatingConfig.Pool,
+						"the creating transaction must name the pool")
+					assert.Equal(t, "retry-vol", updated.VolumeCreatingConfig.Name,
+						"the creating transaction must carry the volume")
+					return tt.updateErr
+				}).Times(tt.updates)
+
+			err := o.addVolumeRetryCleanup(ctx(), tt.err, backend, pool, txn, volConfig, nil)
+
+			assert.Equal(t, tt.err, err, "addVolumeRetryCleanup must always return the original error")
+		})
+	}
+}
+
+// TestImportVolumeCleanup_Orchestrator pins that a failed import renames a managed volume back, drops it from the
+// backend and core caches and the store, and reports every cleanup failure.
+func TestImportVolumeCleanup_Orchestrator(t *testing.T) {
+	const backendUUID = "import-cleanup-uuid"
+	newConfig := func() *storage.VolumeConfig {
+		return &storage.VolumeConfig{
+			Name: "imp-vol", InternalName: "trident_imp_vol", ImportOriginalName: "legacy_vol",
+			ImportBackendUUID: backendUUID,
+		}
+	}
+
+	tests := []struct {
+		name       string
+		err        error
+		notManaged bool
+		cached     bool
+		noBackend  bool
+		renames    int
+		renameErr  error
+		storeDels  int
+		storeErr   error
+		txnDeletes int
+		txnErr     error
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "backend missing", err: failed, noBackend: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing backend must be not found")
+			},
+		},
+		{name: "success clears the transaction", txnDeletes: 1, assertErr: assert.NoError},
+		{
+			name: "transaction delete fails after success", txnDeletes: 1, txnErr: errors.New("store down"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "store down", "the transaction failure must be reported")
+			},
+		},
+		{
+			name: "rename back fails", err: failed, renames: 1, renameErr: errors.New("rename refused"), txnDeletes: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "rename refused", "the rename failure must be reported")
+			},
+		},
+		{
+			name: "unmanaged import is not renamed", err: failed, notManaged: true, txnDeletes: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the original failure must be returned")
+			},
+		},
+		{
+			name: "store delete of the cached volume fails", err: failed, cached: true, renames: 1, storeDels: 1,
+			storeErr: errors.New("store refused"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "store refused", "the store failure must be reported")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			cfg := newConfig()
+			cfg.ImportNotManaged = tt.notManaged
+			txn := &storage.VolumeTransaction{Config: cfg, Op: storage.ImportVolume}
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			if !tt.noBackend {
+				o.backends[backendUUID] = backend
+			}
+			vol := &storage.Volume{Config: cfg, BackendUUID: backendUUID}
+			if tt.cached {
+				o.volumes[cfg.Name] = vol
+			}
+			removals := 0
+			if tt.err != nil && !tt.noBackend {
+				removals = 1
+			}
+			backend.EXPECT().RenameVolume(gomock.Any(), cfg, "legacy_vol").Return(tt.renameErr).Times(tt.renames)
+			backend.EXPECT().RemoveCachedVolume("imp-vol").Times(removals)
+			store.EXPECT().DeleteVolume(gomock.Any(), vol).Return(tt.storeErr).Times(tt.storeDels)
+			store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(tt.txnErr).Times(tt.txnDeletes)
+
+			err := o.importVolumeCleanup(ctx(), tt.err, cfg, txn)
+
+			tt.assertErr(t, err, "importVolumeCleanup must report every failure")
+			assert.NotContains(t, o.volumes, "imp-vol", "a failed import must leave the core cache")
+		})
+	}
+}
+
+// SUSPECTED BUG: importVolumeCleanup assigns the store DeleteVolume result to err, so a successful store cleanup replaces the import failure with nil.
+// Expected: the original import error is returned with any cleanup errors, as the concurrent core does by combining importErr with them.
+// Today: importVolumeCleanup returns nil, so ImportVolume returns a nil volume and a nil error when it fails after the volume was cached (driverTypeForBackend failing).
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestImportVolumeCleanup_SuspectedBug_ImportFailureKeptAfterStoreCleanup(t *testing.T) {
+// 	const backendUUID = "import-cleanup-uuid"
+// 	mockCtrl := gomock.NewController(t)
+// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+// 	cfg := &storage.VolumeConfig{
+// 		Name: "imp-vol", InternalName: "trident_imp_vol", ImportOriginalName: "legacy_vol",
+// 		ImportBackendUUID: backendUUID,
+// 	}
+// 	txn := &storage.VolumeTransaction{Config: cfg, Op: storage.ImportVolume}
+// 	backend := mockstorage.NewMockBackend(mockCtrl)
+// 	o.backends[backendUUID] = backend
+// 	vol := &storage.Volume{Config: cfg, BackendUUID: backendUUID}
+// 	o.volumes[cfg.Name] = vol
+// 	backend.EXPECT().RenameVolume(gomock.Any(), cfg, "legacy_vol").Return(nil).Times(1)
+// 	backend.EXPECT().RemoveCachedVolume("imp-vol").Times(1)
+// 	store.EXPECT().DeleteVolume(gomock.Any(), vol).Return(nil).Times(1)
+// 	store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
+//
+// 	err := o.importVolumeCleanup(ctx(), failed, cfg, txn)
+//
+// 	assert.ErrorIs(t, err, failed, "the import failure must be returned after the cleanup succeeds")
+// }
+
+// importFixture holds an orchestrator with one mock backend whose pool serves storage class imp-sc.
+type importFixture struct {
+	o       *TridentOrchestrator
+	store   *mockpersistentstore.MockStoreClient
+	backend *mockstorage.MockBackend
+	cfg     *storage.VolumeConfig
+	extant  *storage.VolumeExternal
+}
+
+func newImportFixture(t *testing.T) *importFixture {
+	t.Helper()
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	f := &importFixture{
+		o: o, store: store, backend: mockstorage.NewMockBackend(mockCtrl),
+		cfg: &storage.VolumeConfig{
+			Name: "imp-pvc", InternalName: "trident_imp_pvc", ImportOriginalName: "legacy_vol",
+			ImportBackendUUID: "imp-be-uuid", Size: "1073741824", StorageClass: "imp-sc",
+			Protocol: config.File, VolumeMode: config.Filesystem, AccessMode: config.ReadWriteOnce,
+		},
+		extant: &storage.VolumeExternal{Config: &storage.VolumeConfig{InternalName: "legacy_vol", Size: "2147483648"}},
+	}
+	pool := storage.NewStoragePool(f.backend, "imp-pool")
+	pool.AddStorageClass("imp-sc")
+	pools := &sync.Map{}
+	pools.Store("imp-pool", pool)
+	// StoragePools is a read-only getter the storage class match reads; it carries no behaviour of its own.
+	f.backend.EXPECT().StoragePools().Return(pools).AnyTimes()
+	o.backends["imp-be-uuid"] = f.backend
+	o.storageClasses["imp-sc"] = storageclass.New(&storageclass.Config{Name: "imp-sc"})
+	return f
+}
+
+// TestValidateImportVolume_Orchestrator pins the import checks on the backend, sizes, storage class pools, and the
+// protocol defaulting to the backend's.
+func TestValidateImportVolume_Orchestrator(t *testing.T) {
+	tests := []struct {
+		name         string
+		setup        func(f *importFixture)
+		wantProtocol config.Protocol
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "backend unknown",
+			setup:     func(f *importFixture) { f.cfg.ImportBackendUUID = "missing-uuid" },
+			assertErr: assert.Error,
+		},
+		{
+			name: "requested size is not a number",
+			setup: func(f *importFixture) {
+				f.cfg.Size = "big"
+				f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(f.extant, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "requested size", "a bad requested size must be reported")
+			},
+		},
+		{
+			name: "actual size is not a number",
+			setup: func(f *importFixture) {
+				f.extant.Config.Size = "unknown"
+				f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(f.extant, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "actual size", "a bad actual size must be reported")
+			},
+		},
+		{
+			name: "storage class not served by the backend",
+			setup: func(f *importFixture) {
+				f.cfg.StorageClass = "other-sc"
+				f.o.storageClasses["other-sc"] = storageclass.New(&storageclass.Config{Name: "other-sc"})
+				f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(f.extant, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "does not match any storage pools", "an unserved class must fail")
+			},
+		},
+		{
+			name: "empty protocol takes the backend's",
+			setup: func(f *importFixture) {
+				f.cfg.Protocol = ""
+				f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(f.extant, nil).Times(1)
+				f.backend.EXPECT().GetProtocol(gomock.Any()).Return(config.File).Times(2)
+			},
+			wantProtocol: config.File,
+			assertErr:    assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newImportFixture(t)
+			tt.setup(f)
+			allowBackendIdentityGetters(f.backend, "imp-be", "imp-be-uuid")
+
+			err := f.o.validateImportVolume(ctx(), f.cfg)
+
+			tt.assertErr(t, err, "validateImportVolume must reject an import it cannot honour")
+			if tt.wantProtocol != "" {
+				assert.Equal(t, tt.wantProtocol, f.cfg.Protocol, "an empty protocol must become the backend's")
+			}
+		})
+	}
+}
+
+// TestImportVolume_Orchestrator pins the request checks of ImportVolume, that a backend or store failure rolls the
+// import back, and that a successful import is persisted, cached, and joined to its Autogrow policy.
+func TestImportVolume_Orchestrator(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(f *importFixture)
+		wantVol   bool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:  "bootstrap error",
+			setup: func(f *importFixture) { f.o.bootstrapError = failed },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name:      "no backend given",
+			setup:     func(f *importFixture) { f.cfg.ImportBackendUUID = "" },
+			assertErr: assert.Error,
+		},
+		{
+			name:      "no original name given",
+			setup:     func(f *importFixture) { f.cfg.ImportOriginalName = "" },
+			assertErr: assert.Error,
+		},
+		{
+			name:  "backend not found",
+			setup: func(f *importFixture) { f.cfg.ImportBackendUUID = "missing-uuid" },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown backend must be not found")
+			},
+		},
+		{
+			name: "source volume not found",
+			setup: func(f *importFixture) {
+				f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing source volume must be not found")
+			},
+		},
+		{
+			name: "transaction cannot be recorded",
+			setup: func(f *importFixture) {
+				f.expectValid()
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "transaction", "a transaction failure must be reported")
+			},
+		},
+		{
+			name: "backend import fails and is rolled back",
+			setup: func(f *importFixture) {
+				f.expectValid()
+				f.expectTxn()
+				f.backend.EXPECT().ImportVolume(gomock.Any(), f.cfg).Return(nil, failed).Times(1)
+				f.backend.EXPECT().RenameVolume(gomock.Any(), f.cfg, "legacy_vol").Return(nil).Times(1)
+				f.backend.EXPECT().RemoveCachedVolume("imp-pvc").Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "failed to import", "the backend failure must be reported")
+			},
+		},
+		{
+			name: "store write fails and is rolled back",
+			setup: func(f *importFixture) {
+				f.expectValid()
+				f.expectTxn()
+				vol := &storage.Volume{Config: f.cfg, BackendUUID: "imp-be-uuid"}
+				f.backend.EXPECT().ImportVolume(gomock.Any(), f.cfg).Return(vol, nil).Times(1)
+				f.store.EXPECT().AddVolume(gomock.Any(), vol).Return(failed).Times(1)
+				f.backend.EXPECT().RenameVolume(gomock.Any(), f.cfg, "legacy_vol").Return(nil).Times(1)
+				f.backend.EXPECT().RemoveCachedVolume("imp-pvc").Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "persist", "the store failure must be reported")
+			},
+		},
+		{
+			name: "imported and joined to its policy",
+			setup: func(f *importFixture) {
+				f.cfg.RequestedAutogrowPolicy = "gold"
+				f.o.autogrowPolicies["gold"] = storage.NewAutogrowPolicy("gold", "80%", "20%", "10Gi",
+					storage.AutogrowPolicyStateSuccess)
+				f.expectValid()
+				f.expectTxn()
+				vol := &storage.Volume{Config: f.cfg, BackendUUID: "imp-be-uuid"}
+				f.backend.EXPECT().ImportVolume(gomock.Any(), f.cfg).Return(vol, nil).Times(1)
+				f.store.EXPECT().AddVolume(gomock.Any(), vol).Return(nil).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				f.backend.EXPECT().RenameVolume(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			wantVol:   true,
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newImportFixture(t)
+			tt.setup(f)
+			allowBackendIdentityGetters(f.backend, "imp-be", "imp-be-uuid")
+
+			got, err := f.o.ImportVolume(ctx(), f.cfg)
+
+			tt.assertErr(t, err, "ImportVolume must report every failure")
+			_, cached := f.o.volumes["imp-pvc"]
+			assert.Equal(t, tt.wantVol, cached, "only a successful import must be cached")
+			if !tt.wantVol {
+				assert.Nil(t, got, "a failed import must return no volume")
+				return
+			}
+			require.NotNil(t, got, "a successful import must return the volume")
+			assert.Equal(t, "imp-pvc", got.Config.Name, "the imported volume must be returned")
+			assert.Equal(t, []string{"imp-pvc"}, f.o.autogrowPolicies["gold"].GetVolumes(),
+				"the imported volume must join its Autogrow policy")
+		})
+	}
+}
+
+// expectValid sets the backend calls of an import request that passes validation.
+func (f *importFixture) expectValid() {
+	f.backend.EXPECT().GetVolumeForImport(gomock.Any(), "legacy_vol").Return(f.extant, nil).Times(1)
+	f.backend.EXPECT().GetProtocol(gomock.Any()).Return(config.File).Times(1)
+}
+
+// expectTxn sets the import transaction add.
+func (f *importFixture) expectTxn() {
+	f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+	f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, txn *storage.VolumeTransaction) error {
+			if txn.Op != storage.ImportVolume {
+				return fmt.Errorf("unexpected transaction %v", txn.Op)
+			}
+			return nil
+		}).Times(1)
+}
+
+// TestListVolumes_IncludesSubordinates pins that ListVolumes returns regular and subordinate volumes sorted by name.
+func TestListVolumes_IncludesSubordinates(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.volumes["vol-b"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "vol-b"}}
+	o.volumes["vol-a"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "vol-a"}}
+	o.subordinateVolumes["vol-c"] = &storage.Volume{
+		Config: &storage.VolumeConfig{Name: "vol-c", ShareSourceVolume: "vol-a"}, State: storage.VolumeStateSubordinate,
+	}
+
+	volumes, err := o.ListVolumes(ctx())
+
+	require.NoError(t, err, "listing volumes must succeed")
+	names := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		names = append(names, v.Config.Name)
+	}
+	assert.Equal(t, []string{"vol-a", "vol-b", "vol-c"}, names, "all volumes must be listed in name order")
+}
+
+// TestDeleteBackendByBackendUUID_Orchestrator pins that a backend from a TridentBackendConfig can only be deleted by
+// the CR controller, that an empty backend is terminated and removed, and that a backend with volumes is only
+// marked deleting.
+func TestDeleteBackendByBackendUUID_Orchestrator(t *testing.T) {
+	const backendUUID = "del-be-uuid"
+	crdCtx := context.WithValue(ctx(), logging.ContextKeyRequestSource, logging.ContextSourceCRD)
+
+	tests := []struct {
+		name       string
+		ctx        context.Context
+		bootErr    error
+		uuid       string
+		configRef  string
+		hasVolumes bool
+		wantCached bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "bootstrap error", ctx: ctx(), bootErr: failed, uuid: backendUUID, wantCached: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "unknown backend", ctx: ctx(), uuid: "other-uuid", wantCached: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown backend must be not found")
+			},
+		},
+		{
+			name: "config-based backend outside the CR controller", ctx: ctx(), uuid: backendUUID,
+			configRef: "tbc-uid", wantCached: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "TridentBackendConfig", "the CR must be deleted first")
+			},
+		},
+		{
+			name: "config-based backend without volumes from the CR controller", ctx: crdCtx, uuid: backendUUID,
+			configRef: "tbc-uid", assertErr: assert.NoError,
+		},
+		{
+			name: "backend with volumes is only marked deleting", ctx: ctx(), uuid: backendUUID, hasVolumes: true,
+			wantCached: true, assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			o.bootstrapError = tt.bootErr
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends[backendUUID] = backend
+			pool := storage.NewStoragePool(backend, "del-pool")
+			pool.AddStorageClass("del-sc")
+			pools := &sync.Map{}
+			pools.Store("del-pool", pool)
+			o.storageClasses["del-sc"] = storageclass.New(&storageclass.Config{Name: "del-sc"})
+
+			proceeds := tt.bootErr == nil && tt.uuid == backendUUID && (tt.configRef == "" || tt.ctx == crdCtx)
+			marks, deletes, updates := 0, 0, 0
+			if proceeds {
+				marks = 1
+				if tt.hasVolumes {
+					updates = 1
+				} else {
+					deletes = 1
+				}
+			}
+			refCalls := 0
+			if tt.bootErr == nil && tt.uuid == backendUUID {
+				refCalls = 1
+				if tt.configRef != "" && tt.ctx != crdCtx {
+					refCalls = 2
+				}
+			}
+			backend.EXPECT().ConfigRef().Return(tt.configRef).Times(refCalls)
+			backend.EXPECT().SetOnline(false).Times(marks)
+			backend.EXPECT().SetState(storage.Deleting).Times(marks)
+			backend.EXPECT().StoragePools().Return(pools).Times(marks)
+			backend.EXPECT().HasVolumes().Return(tt.hasVolumes).Times(marks)
+			backend.EXPECT().Terminate(gomock.Any()).Times(deletes)
+			backend.EXPECT().Online().Return(false).Times(updates)
+			store.EXPECT().DeleteBackend(gomock.Any(), backend).Return(nil).Times(deletes)
+			store.EXPECT().UpdateBackend(gomock.Any(), backend).Return(nil).Times(updates)
+			allowBackendIdentityGetters(backend, "del-be", backendUUID)
+
+			err := o.DeleteBackendByBackendUUID(tt.ctx, "del-be", tt.uuid)
+
+			tt.assertErr(t, err, "DeleteBackendByBackendUUID must refuse only what it cannot delete")
+			_, cached := o.backends[backendUUID]
+			assert.Equal(t, tt.wantCached, cached, "only an empty deleted backend must leave the cache")
+			if proceeds {
+				assert.Empty(t, pool.StorageClasses(), "a deleted backend's pools must serve no storage class")
+			} else {
+				assert.Equal(t, []string{"del-sc"}, pool.StorageClasses(), "a refused delete must leave the pools alone")
+			}
+		})
+	}
+}
+
+// TestRemoveBackendConfigRef_Orchestrator pins that only the owning TridentBackendConfig can unlink a backend and that
+// the change is persisted.
+func TestRemoveBackendConfigRef_Orchestrator(t *testing.T) {
+	const backendUUID = "ref-be-uuid"
+
+	tests := []struct {
+		name      string
+		uuid      string
+		configRef string
+		request   string
+		refCalls  int
+		clears    int
+		updates   int
+		updateErr error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "unknown backend", uuid: "other-uuid", request: "tbc-1",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown backend must be not found")
+			},
+		},
+		{
+			name: "another config owns the backend", uuid: backendUUID, configRef: "tbc-1", request: "tbc-2",
+			refCalls: 3,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cannot request removal", "a foreign config must be refused")
+			},
+		},
+		{
+			name: "owner unlinks the backend", uuid: backendUUID, configRef: "tbc-1", request: "tbc-1", clears: 1,
+			refCalls: 2, updates: 1, assertErr: assert.NoError,
+		},
+		{
+			name: "unlinked backend is persisted as is", uuid: backendUUID, request: "tbc-1", refCalls: 1, updates: 1,
+			updateErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends[backendUUID] = backend
+			backend.EXPECT().ConfigRef().Return(tt.configRef).Times(tt.refCalls)
+			backend.EXPECT().SetConfigRef("").Times(tt.clears)
+			store.EXPECT().UpdateBackend(gomock.Any(), backend).Return(tt.updateErr).Times(tt.updates)
+			allowBackendIdentityGetters(backend, "ref-be", backendUUID)
+
+			err := o.RemoveBackendConfigRef(ctx(), tt.uuid, tt.request)
+
+			tt.assertErr(t, err, "RemoveBackendConfigRef must refuse a foreign config")
+		})
+	}
+}
+
+// TestGetBackendByConfigRef_Orchestrator pins the lookup of a backend by its TridentBackendConfig reference.
+func TestGetBackendByConfigRef_Orchestrator(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	backend := mockstorage.NewMockBackend(mockCtrl)
+	backend.EXPECT().ConfigRef().Return("tbc-owner").Times(2)
+	o.backends["cfg-be-uuid"] = backend
+
+	found, err := o.getBackendByConfigRef("tbc-owner")
+	require.NoError(t, err, "a backend with the reference must be found")
+	assert.Same(t, backend, found, "the backend with the reference must be returned")
+
+	_, err = o.getBackendByConfigRef("tbc-other")
+	assert.True(t, errors.IsNotFoundError(err), "an unknown reference must be not found")
+}
+
+// TestSnapshotListsAndMirrorCapability_Orchestrator pins that the snapshot lists are sorted and filtered by volume,
+// and that the mirror capability is the backend's.
+func TestSnapshotListsAndMirrorCapability_Orchestrator(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.volumes["list-vol"] = &storage.Volume{Config: &storage.VolumeConfig{Name: "list-vol"}}
+	for _, s := range []*storage.Snapshot{
+		storage.NewSnapshot(&storage.SnapshotConfig{Name: "snap-b", VolumeName: "list-vol"}, "", 1,
+			storage.SnapshotStateOnline),
+		storage.NewSnapshot(&storage.SnapshotConfig{Name: "snap-a", VolumeName: "list-vol"}, "", 1,
+			storage.SnapshotStateOnline),
+		storage.NewSnapshot(&storage.SnapshotConfig{Name: "snap-c", VolumeName: "other-vol"}, "", 1,
+			storage.SnapshotStateOnline),
+	} {
+		o.snapshots[s.ID()] = s
+	}
+	backend := mockstorage.NewMockBackend(mockCtrl)
+	backend.EXPECT().CanMirror().Return(true).Times(1)
+	o.backends["mirror-be-uuid"] = backend
+	allowBackendIdentityGetters(backend, "mirror-be", "mirror-be-uuid")
+	ids := func(snaps []*storage.SnapshotExternal) []string {
+		out := make([]string, 0, len(snaps))
+		for _, s := range snaps {
+			out = append(out, s.ID())
+		}
+		return out
+	}
+
+	all, err := o.ListSnapshots(ctx())
+	require.NoError(t, err, "listing snapshots must succeed")
+	assert.Equal(t, []string{"list-vol/snap-a", "list-vol/snap-b", "other-vol/snap-c"}, ids(all),
+		"every snapshot must be listed in ID order")
+
+	forVol, err := o.ListSnapshotsForVolume(ctx(), "list-vol")
+	require.NoError(t, err, "listing a volume's snapshots must succeed")
+	assert.Equal(t, []string{"list-vol/snap-a", "list-vol/snap-b"}, ids(forVol),
+		"only the volume's snapshots must be listed, in ID order")
+
+	_, err = o.ListSnapshotsForVolume(ctx(), "missing-vol")
+	assert.True(t, errors.IsNotFoundError(err), "an unknown volume must be not found")
+
+	capable, err := o.CanBackendMirror(ctx(), "mirror-be-uuid")
+	require.NoError(t, err, "a known backend must answer")
+	assert.True(t, capable, "the backend's mirror capability must be returned")
+
+	_, err = o.CanBackendMirror(ctx(), "missing-uuid")
+	assert.True(t, errors.IsNotFoundError(err), "an unknown backend must be not found")
+
+	o.bootstrapError = failed
+	_, err = o.ListSnapshotsForVolume(ctx(), "list-vol")
+	assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+	_, err = o.CanBackendMirror(ctx(), "mirror-be-uuid")
+	assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+}
+
+// TestGetSnapshot_RefreshesCreatingSnapshot pins that a snapshot still being created is refreshed from the backend
+// and persisted when its state changes, and that a failed refresh returns the cached snapshot with the error.
+func TestGetSnapshot_RefreshesCreatingSnapshot(t *testing.T) {
+	snapConfig := &storage.SnapshotConfig{Name: "creating-snap", VolumeName: "snap-vol"}
+	volConfig := &storage.VolumeConfig{Name: "snap-vol"}
+
+	tests := []struct {
+		name      string
+		noVolume  bool
+		refreshes int
+		wantState storage.SnapshotState
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "refresh fails without the volume", noVolume: true, wantState: storage.SnapshotStateCreating,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing volume must be not found")
+			},
+		},
+		{name: "refreshed and persisted", refreshes: 1, wantState: storage.SnapshotStateOnline, assertErr: assert.NoError},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+			snapshot := storage.NewSnapshot(snapConfig, "", 0, storage.SnapshotStateCreating)
+			o.snapshots[snapshot.ID()] = snapshot
+			if !tt.noVolume {
+				o.volumes["snap-vol"] = &storage.Volume{Config: volConfig, BackendUUID: "snap-be-uuid"}
+			}
+			backend := mockstorage.NewMockBackend(mockCtrl)
+			o.backends["snap-be-uuid"] = backend
+			ready := storage.NewSnapshot(snapConfig, "2026-01-01T00:00:00Z", 100, storage.SnapshotStateOnline)
+			backend.EXPECT().GetSnapshot(gomock.Any(), snapConfig, volConfig).Return(ready, nil).Times(tt.refreshes)
+			store.EXPECT().UpdateSnapshot(gomock.Any(), ready).Return(failed).Times(tt.refreshes)
+
+			got, err := o.GetSnapshot(ctx(), "snap-vol", "creating-snap")
+
+			tt.assertErr(t, err, "GetSnapshot must report a failed refresh")
+			require.NotNil(t, got, "a cached snapshot must always be returned")
+			assert.Equal(t, tt.wantState, got.State, "the refreshed state must be returned")
+		})
+	}
+
+	t.Run("unknown snapshot", func(t *testing.T) {
+		o, _ := newMockStoreTestOrchestrator(t, gomock.NewController(t))
+		_, err := o.GetSnapshot(ctx(), "snap-vol", "missing-snap")
+		assert.True(t, errors.IsNotFoundError(err), "an unknown snapshot must be not found")
+	})
+}
+
+// TestDeleteSnapshot_GroupedSnapshot pins that a grouped snapshot is protected while its group exists, can be
+// deleted once the group is gone, and that a stuck transaction after a successful delete is reported.
+func TestDeleteSnapshot_GroupedSnapshot(t *testing.T) {
+	const groupName = "groupsnapshot-del-1"
+	snapConfig := func() *storage.SnapshotConfig {
+		return &storage.SnapshotConfig{
+			Name: "grp-snap", VolumeName: "grp-vol", InternalName: "grp_snap_internal", GroupSnapshotName: groupName,
+		}
+	}
+
+	t.Run("group still exists", func(t *testing.T) {
+		o, store := newMockStoreTestOrchestrator(t, gomock.NewController(t))
+		snap := storage.NewSnapshot(snapConfig(), "", 0, storage.SnapshotStateOnline)
+		o.snapshots[snap.ID()] = snap
+		o.groupSnapshots[groupName] = storage.NewGroupSnapshot(&storage.GroupSnapshotConfig{Name: groupName},
+			[]string{snap.ID()}, "")
+		store.EXPECT().DeleteSnapshot(gomock.Any(), gomock.Any()).Times(0)
+
+		err := o.DeleteSnapshot(ctx(), "grp-vol", "grp-snap")
+
+		assert.True(t, errors.IsConflictError(err), "a snapshot in a live group must be a conflict")
+		assert.Contains(t, o.snapshots, snap.ID(), "a protected snapshot must stay cached")
+	})
+
+	t.Run("group gone and volume missing", func(t *testing.T) {
+		o, store := newMockStoreTestOrchestrator(t, gomock.NewController(t))
+		snap := storage.NewSnapshot(snapConfig(), "", 0, storage.SnapshotStateMissingVolume)
+		o.snapshots[snap.ID()] = snap
+		store.EXPECT().DeleteSnapshot(gomock.Any(), snap).Return(nil).Times(1)
+
+		err := o.DeleteSnapshot(ctx(), "grp-vol", "grp-snap")
+
+		require.NoError(t, err, "a grouped snapshot whose group is gone must be deletable")
+		assert.NotContains(t, o.snapshots, snap.ID(), "the deleted snapshot must leave the cache")
+	})
+
+	t.Run("deleted but transaction cannot be cleared", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+		snap := storage.NewSnapshot(snapConfig(), "", 0, storage.SnapshotStateOnline)
+		o.snapshots[snap.ID()] = snap
+		volConfig := &storage.VolumeConfig{Name: "grp-vol"}
+		o.volumes["grp-vol"] = &storage.Volume{Config: volConfig, BackendUUID: "grp-be-uuid"}
+		backend := mockstorage.NewMockBackend(mockCtrl)
+		o.backends["grp-be-uuid"] = backend
+		store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+		store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+		backend.EXPECT().DeleteSnapshot(gomock.Any(), snap.Config, volConfig).Return(nil).Times(1)
+		store.EXPECT().DeleteSnapshot(gomock.Any(), snap).Return(nil).Times(1)
+		store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(failed).Times(1)
+		allowBackendIdentityGetters(backend, "grp-be", "grp-be-uuid")
+
+		err := o.DeleteSnapshot(ctx(), "grp-vol", "grp-snap")
+
+		assert.ErrorIs(t, err, failed, "a stuck transaction after a delete must be reported")
+		assert.NotContains(t, o.snapshots, snap.ID(), "the deleted snapshot must leave the cache")
+	})
+}
+
+// cloneFixture holds an orchestrator with one source volume on a mock backend.
+type cloneFixture struct {
+	o       *TridentOrchestrator
+	store   *mockpersistentstore.MockStoreClient
+	backend *mockstorage.MockBackend
+	driver  *mockstorage.MockDriver
+	source  *storage.Volume
+	request *storage.VolumeConfig
+}
+
+func newCloneFixture(t *testing.T) *cloneFixture {
+	t.Helper()
+	t.Setenv(config.DockerPluginModeEnvVariable, "")
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	f := &cloneFixture{
+		o: o, store: store, backend: mockstorage.NewMockBackend(mockCtrl), driver: mockstorage.NewMockDriver(mockCtrl),
+		source: &storage.Volume{
+			Config: &storage.VolumeConfig{
+				Name: "clone-src", InternalName: "trident_clone_src", Size: "2147483648", StorageClass: "clone-sc",
+				SplitOnClone: "false", SkipRecoveryQueue: "false",
+			},
+			BackendUUID: "clone-be-uuid", Pool: drivers.UnsetPool, State: storage.VolumeStateOnline,
+		},
+		request: &storage.VolumeConfig{
+			Name: "clone-dst", CloneSourceVolume: "clone-src", StorageClass: "clone-sc", Size: "1073741824",
+		},
+	}
+	o.volumes["clone-src"] = f.source
+	o.backends["clone-be-uuid"] = f.backend
+	return f
+}
+
+// expectNoRetryTxn sets the lookup that finds no creating transaction for the clone.
+func (f *cloneFixture) expectNoRetryTxn() {
+	f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+}
+
+// TestCloneVolumeInitial_Validation pins every request check of a first clone attempt, each of which must stop the
+// clone before a transaction is recorded.
+func TestCloneVolumeInitial_Validation(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(f *cloneFixture)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "source is a subordinate volume",
+			setup: func(f *cloneFixture) {
+				f.o.subordinateVolumes["clone-src"] = f.source
+				delete(f.o.volumes, "clone-src")
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "subordinate", "cloning a subordinate must be refused")
+			},
+		},
+		{
+			name:  "source missing",
+			setup: func(f *cloneFixture) { delete(f.o.volumes, "clone-src") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing source must be not found")
+			},
+		},
+		{
+			name:  "source size unreadable",
+			setup: func(f *cloneFixture) { f.source.Config.Size = "big" },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "clone source volume", "a bad source size must be reported")
+			},
+		},
+		{
+			name:  "clone size unreadable",
+			setup: func(f *cloneFixture) { f.request.Size = "big" },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "size of the clone volume", "a bad clone size must be reported")
+			},
+		},
+		{
+			name:  "clone larger than the source",
+			setup: func(f *cloneFixture) { f.request.Size = "4294967296" },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "too large", "a clone larger than its source must be refused")
+			},
+		},
+		{
+			name: "source backend missing",
+			setup: func(f *cloneFixture) {
+				f.source.Orphaned = true
+				delete(f.o.backends, "clone-be-uuid")
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing backend must be not found")
+			},
+		},
+		{
+			name: "CSI source snapshot missing",
+			setup: func(f *cloneFixture) {
+				setDriverContextOnCleanup(t, config.ContextCSI)
+				f.request.CloneSourceSnapshot = "missing-snap"
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing source snapshot must be not found")
+			},
+		},
+		{
+			name: "CSI source snapshot without an internal name",
+			setup: func(f *cloneFixture) {
+				setDriverContextOnCleanup(t, config.ContextCSI)
+				f.request.CloneSourceSnapshot = "bare-snap"
+				snap := storage.NewSnapshot(&storage.SnapshotConfig{Name: "bare-snap", VolumeName: "clone-src"}, "", 0,
+					storage.SnapshotStateOnline)
+				f.o.snapshots[snap.ID()] = snap
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "internal snapshot name", "a nameless snapshot must be refused")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCloneFixture(t)
+			tt.setup(f)
+			f.expectNoRetryTxn()
+			f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			f.backend.EXPECT().CloneVolume(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).Times(0)
+			allowBackendIdentityGetters(f.backend, "clone-be", "clone-be-uuid")
+
+			got, err := f.o.CloneVolume(ctx(), f.request)
+
+			tt.assertErr(t, err, "a refused clone must fail")
+			assert.Nil(t, got, "a refused clone must return no volume")
+			assert.NotContains(t, f.o.volumes, "clone-dst", "a refused clone must cache nothing")
+		})
+	}
+}
+
+// TestCloneVolumeInitial_BackendPaths pins what a first clone attempt passes to the backend: the clone's own
+// overrides win over the source's, Docker uses the snapshot name as the internal name, and a backend or store
+// failure is reported after the transaction is cleared.
+func TestCloneVolumeInitial_BackendPaths(t *testing.T) {
+	tests := []struct {
+		name      string
+		setup     func(f *cloneFixture)
+		wantVol   bool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "Docker snapshot clone cannot record its transaction",
+			setup: func(f *cloneFixture) {
+				setDriverContextOnCleanup(t, config.ContextDocker)
+				f.request.CloneSourceSnapshot = "docker-snap"
+				f.backend.EXPECT().Driver().Return(f.driver).Times(1)
+				f.driver.EXPECT().CreatePrepare(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+					func(_ context.Context, cfg *storage.VolumeConfig, _ storage.Pool) {
+						assert.Equal(t, "docker-snap", cfg.CloneSourceSnapshotInternal,
+							"Docker must use the snapshot name as the internal name")
+					}).Times(1)
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store failure must be returned")
+			},
+		},
+		{
+			name: "backend clone fails",
+			setup: func(f *cloneFixture) {
+				f.backend.EXPECT().Driver().Return(f.driver).Times(1)
+				f.driver.EXPECT().CreatePrepare(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+				f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config, gomock.Any(), gomock.Any(), false).
+					Return(nil, failed).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "clone-be", "the error must name the backend")
+			},
+		},
+		{
+			name: "clone overrides win over the source",
+			setup: func(f *cloneFixture) {
+				f.source.Orphaned = true
+				f.request.SplitOnClone = "true"
+				f.request.SecureSMBEnabled = true
+				f.request.SMBShareACL = map[string]string{"user1": "full_control"}
+				f.request.SkipRecoveryQueue = "true"
+				f.request.TieringPolicy = "snapshot-only"
+				f.request.TieringMinimumCoolingDays = "7"
+				f.backend.EXPECT().Driver().Return(f.driver).Times(1)
+				f.driver.EXPECT().CreatePrepare(gomock.Any(), gomock.Any(), gomock.Any()).Times(1)
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil, nil).Times(1)
+				f.store.EXPECT().AddVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config, gomock.Any(), gomock.Any(), false).
+					DoAndReturn(func(_ context.Context, _, cfg *storage.VolumeConfig, _ storage.Pool,
+						_ bool,
+					) (*storage.Volume, error) {
+						assert.Equal(t, "true", cfg.SplitOnClone, "the clone's split setting must win")
+						assert.True(t, cfg.SecureSMBEnabled, "the clone's SMB setting must win")
+						assert.Equal(t, map[string]string{"user1": "full_control"}, cfg.SMBShareACL,
+							"the clone's SMB ACL must be used")
+						assert.Equal(t, "true", cfg.SkipRecoveryQueue, "the clone's recovery queue setting must win")
+						assert.Equal(t, "snapshot-only", cfg.TieringPolicy, "the clone's tiering policy must win")
+						assert.Equal(t, "7", cfg.TieringMinimumCoolingDays, "the clone's cooling days must win")
+						return &storage.Volume{Config: cfg, BackendUUID: "clone-be-uuid"}, nil
+					}).Times(1)
+				f.backend.EXPECT().GetProtocol(gomock.Any()).Return(config.File).Times(1)
+				f.store.EXPECT().AddVolume(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			},
+			wantVol:   true,
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCloneFixture(t)
+			f.expectNoRetryTxn()
+			tt.setup(f)
+			allowBackendIdentityGetters(f.backend, "clone-be", "clone-be-uuid")
+
+			got, err := f.o.CloneVolume(ctx(), f.request)
+
+			tt.assertErr(t, err, "CloneVolume must report a backend or store failure")
+			_, cached := f.o.volumes["clone-dst"]
+			assert.Equal(t, tt.wantVol, cached, "only a successful clone must be cached")
+			if tt.wantVol {
+				require.NotNil(t, got, "a successful clone must be returned")
+				assert.Equal(t, "clone-dst", got.Config.Name, "the clone must be returned")
+			}
+		})
+	}
+}
+
+// TestCloneVolumeRetry_Orchestrator pins that a clone retried from a volume-creating transaction checks its source
+// and backend, uses the recorded pool, keeps the transaction while the backend is still creating, and caches the
+// clone once it is ready.
+func TestCloneVolumeRetry_Orchestrator(t *testing.T) {
+	newTxn := func(f *cloneFixture) *storage.VolumeTransaction {
+		cfg := *f.request
+		cfg.InternalName = "trident_clone_dst"
+		return &storage.VolumeTransaction{
+			VolumeCreatingConfig: &storage.VolumeCreatingConfig{
+				VolumeConfig: cfg, BackendUUID: "clone-be-uuid", Pool: "clone-pool",
+			},
+			Op: storage.VolumeCreating,
+		}
+	}
+
+	tests := []struct {
+		name      string
+		setup     func(f *cloneFixture, txn *storage.VolumeTransaction)
+		wantVol   bool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:  "source missing",
+			setup: func(f *cloneFixture, _ *storage.VolumeTransaction) { delete(f.o.volumes, "clone-src") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing source must be not found")
+			},
+		},
+		{
+			name: "recorded backend missing",
+			setup: func(_ *cloneFixture, txn *storage.VolumeTransaction) {
+				txn.VolumeCreatingConfig.BackendUUID = "gone-uuid"
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing backend must be not found")
+			},
+		},
+		{
+			name: "backend still creating keeps the transaction",
+			setup: func(f *cloneFixture, txn *storage.VolumeTransaction) {
+				pool := storage.NewStoragePool(f.backend, "clone-pool")
+				pools := &sync.Map{}
+				pools.Store("clone-pool", pool)
+				f.backend.EXPECT().StoragePools().Return(pools).Times(1)
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config,
+					&txn.VolumeCreatingConfig.VolumeConfig, pool, true).
+					Return(nil, errors.VolumeCreatingError("still cloning")).Times(1)
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), txn).Return(txn, nil).Times(1)
+				f.store.EXPECT().UpdateVolumeTransaction(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, updated *storage.VolumeTransaction) error {
+						assert.Equal(t, storage.VolumeCreating, updated.Op,
+							"the kept transaction must stay volume-creating")
+						assert.Equal(t, txn.VolumeCreatingConfig.VolumeConfig, updated.VolumeCreatingConfig.VolumeConfig,
+							"the kept transaction must carry the volume config the driver left")
+						assert.Equal(t, "clone-pool", updated.VolumeCreatingConfig.Pool,
+							"the recorded pool must be kept")
+						assert.Equal(t, "clone-be-uuid", updated.VolumeCreatingConfig.BackendUUID,
+							"the recorded backend must be kept")
+						return nil
+					}).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsVolumeCreatingError(err), "a running clone must stay creating")
+			},
+		},
+		{
+			name: "backend clone fails and the leftover cannot be removed keeps the transaction",
+			setup: func(f *cloneFixture, txn *storage.VolumeTransaction) {
+				f.backend.EXPECT().StoragePools().Return(&sync.Map{}).Times(1)
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config,
+					&txn.VolumeCreatingConfig.VolumeConfig, gomock.Any(), true).Return(nil, failed).Times(1)
+				f.backend.EXPECT().RemoveVolume(gomock.Any(), &txn.VolumeCreatingConfig.VolumeConfig).
+					Return(failed).Times(1)
+				f.store.EXPECT().GetVolumeTransaction(gomock.Any(), txn).Return(txn, nil).Times(1)
+				f.store.EXPECT().UpdateVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsVolumeCreatingError(err),
+					"a leftover that cannot be removed must keep the create in progress")
+			},
+		},
+		{
+			name: "backend clone fails with no recorded pool",
+			setup: func(f *cloneFixture, txn *storage.VolumeTransaction) {
+				f.backend.EXPECT().StoragePools().Return(&sync.Map{}).Times(1)
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config,
+					&txn.VolumeCreatingConfig.VolumeConfig, gomock.Any(), true).Return(nil, failed).Times(1)
+				f.backend.EXPECT().RemoveVolume(gomock.Any(), &txn.VolumeCreatingConfig.VolumeConfig).
+					Return(nil).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the backend failure must be returned")
+			},
+		},
+		{
+			name: "clone ready",
+			setup: func(f *cloneFixture, txn *storage.VolumeTransaction) {
+				f.backend.EXPECT().StoragePools().Return(&sync.Map{}).Times(1)
+				vol := &storage.Volume{Config: &txn.VolumeCreatingConfig.VolumeConfig, BackendUUID: "clone-be-uuid"}
+				f.backend.EXPECT().CloneVolume(gomock.Any(), f.source.Config,
+					&txn.VolumeCreatingConfig.VolumeConfig, gomock.Any(), true).Return(vol, nil).Times(1)
+				f.backend.EXPECT().GetProtocol(gomock.Any()).Return(config.File).Times(1)
+				f.store.EXPECT().AddVolume(gomock.Any(), vol).Return(nil).Times(1)
+				f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
+			},
+			wantVol:   true,
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCloneFixture(t)
+			txn := newTxn(f)
+			f.store.EXPECT().GetVolumeTransaction(gomock.Any(), gomock.Any()).Return(txn, nil).Times(1)
+			tt.setup(f, txn)
+			allowBackendIdentityGetters(f.backend, "clone-be", "clone-be-uuid")
+
+			_, err := f.o.CloneVolume(ctx(), f.request)
+
+			tt.assertErr(t, err, "a retried clone must report why it did not finish")
+			_, cached := f.o.volumes["clone-dst"]
+			assert.Equal(t, tt.wantVol, cached, "only a finished clone must be cached")
+		})
+	}
+}
+
+// TestCloneVolumeRetry_WrongTransaction pins that a retry refuses a transaction that is not volume-creating.
+func TestCloneVolumeRetry_WrongTransaction(t *testing.T) {
+	f := newCloneFixture(t)
+
+	_, err := f.o.cloneVolumeRetry(ctx(), &storage.VolumeTransaction{Op: storage.AddVolume})
+
+	assert.ErrorContains(t, err, "wrong transaction type", "only a volume-creating transaction can be retried")
+}
+
+// TestUpdateVolumeLUKSPassphraseNames_NotFoundAndClear pins that an unknown volume is not found without a store
+// write, and that a nil name list clears the cached names to an empty list.
+func TestUpdateVolumeLUKSPassphraseNames_NotFoundAndClear(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.volumes["luks-vol"] = &storage.Volume{Config: &storage.VolumeConfig{
+		Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"},
+	}}
+	var cleared []string
+	store.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "luks-vol",
+		&models.NodeVolumeUpdate{LUKSPassphraseNames: &cleared}).Return(nil).Times(1)
+
+	err := o.UpdateVolumeLUKSPassphraseNames(ctx(), "missing-vol", &[]string{"luks-b"})
+	assert.True(t, errors.IsNotFoundError(err), "an unknown volume must be not found")
+
+	err = o.UpdateVolumeLUKSPassphraseNames(ctx(), "luks-vol", &cleared)
+	require.NoError(t, err, "clearing the names must succeed")
+	assert.Equal(t, []string{}, o.volumes["luks-vol"].Config.LUKSPassphraseNames,
+		"a nil name list must clear the cached names to an empty list")
+}
+
+// TestUpdateVolumeLUKSPassphraseNames_Concurrent pins that concurrent passphrase updates, refreshes, and reads of
+// one volume finish without deadlock or data race, each update is persisted once, and the cache ends on one of the
+// written name sets.
+func TestUpdateVolumeLUKSPassphraseNames_Concurrent(t *testing.T) {
+	const writers = 8
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	o.volumes["luks-vol"] = &storage.Volume{Config: &storage.VolumeConfig{
+		Name: "luks-vol", LUKSPassphraseNames: []string{"luks-initial"},
+	}}
+	store.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "luks-vol", gomock.Any()).Return(nil).Times(writers)
+
+	written := make([][]string, writers)
+	for i := range written {
+		written[i] = []string{fmt.Sprintf("luks-%d", i), "luks-shared"}
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 3*writers)
+	for i := 0; i < writers; i++ {
+		names := written[i]
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			errs <- o.UpdateVolumeLUKSPassphraseNames(ctx(), "luks-vol", &names)
+		}()
+		go func() {
+			defer wg.Done()
+			errs <- o.RefreshVolumeNodeConfig(ctx(), "luks-vol", names)
+		}()
+		go func() {
+			defer wg.Done()
+			_, err := o.GetVolume(ctx(), "luks-vol")
+			errs <- err
+		}()
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		require.FailNow(t, "concurrent passphrase updates must not deadlock")
+	}
+	close(errs)
+	for err := range errs {
+		assert.NoError(t, err, "every concurrent call must succeed")
+	}
+
+	o.mutex.Lock()
+	final := o.volumes["luks-vol"].Config.LUKSPassphraseNames
+	o.mutex.Unlock()
+	assert.Contains(t, written, final, "the cache must end on one of the written name sets")
+}
+
+// SUSPECTED BUG: UpdateVolumeLUKSPassphraseNames rebuilds the cached volume with storage.NewVolume, dropping its EffectiveAGPolicy and AutogrowStatus.
+// Expected: only LUKSPassphraseNames changes; the concurrent core deep-copies the volume and keeps both fields.
+// Today: after a passphrase update the cached volume has an empty effective Autogrow policy and a nil Autogrow status.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestUpdateVolumeLUKSPassphraseNames_SuspectedBug_KeepsAutogrowState(t *testing.T) {
+// 	mockCtrl := gomock.NewController(t)
+// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+// 	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
+// 	o.volumes["luks-vol"] = &storage.Volume{
+// 		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
+// 		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
+// 		AutogrowStatus:    status,
+// 	}
+// 	store.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "luks-vol", gomock.Any()).Return(nil).Times(1)
+//
+// 	err := o.UpdateVolumeLUKSPassphraseNames(ctx(), "luks-vol", &[]string{"luks-b"})
+//
+// 	require.NoError(t, err, "the passphrase update must succeed")
+// 	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
+// 		"a passphrase update must keep the effective Autogrow policy")
+// 	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a passphrase update must keep the Autogrow status")
+// }
+
+// SUSPECTED BUG: RefreshVolumeNodeConfig rebuilds the cached volume with storage.NewVolume, dropping its EffectiveAGPolicy and AutogrowStatus.
+// Expected: only LUKSPassphraseNames changes; the concurrent core updates the copied volume in place and keeps both fields.
+// Today: after a refresh the cached volume has an empty effective Autogrow policy and a nil Autogrow status.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestRefreshVolumeNodeConfig_SuspectedBug_KeepsAutogrowState(t *testing.T) {
+// 	mockCtrl := gomock.NewController(t)
+// 	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+// 	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
+// 	o.volumes["luks-vol"] = &storage.Volume{
+// 		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
+// 		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
+// 		AutogrowStatus:    status,
+// 	}
+//
+// 	err := o.RefreshVolumeNodeConfig(ctx(), "luks-vol", []string{"luks-b"})
+//
+// 	require.NoError(t, err, "the refresh must succeed")
+// 	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
+// 		"a refresh must keep the effective Autogrow policy")
+// 	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a refresh must keep the Autogrow status")
+// }

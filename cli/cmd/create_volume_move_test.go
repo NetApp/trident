@@ -4,7 +4,11 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,11 +17,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
 	mockK8sClient "github.com/netapp/trident/mocks/mock_cli/mock_k8s_client"
 	netappv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
+	tridentclientset "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned"
 	fakeTridentClient "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned/fake"
 	"github.com/netapp/trident/utils/models"
 )
@@ -380,6 +387,60 @@ func TestCreateTridentVolumeMove_AlreadyExists(t *testing.T) {
 	assert.Contains(t, err.Error(), `TridentVolumeMove "dup-move" already exists`)
 }
 
+// TestCreateTridentVolumeMove_CreateError pins that, without a test override, the move is created through the
+// Trident clientset that client creation returned, and that a create failure other than AlreadyExists is returned
+// as an API error and nothing is written.
+func TestCreateTridentVolumeMove_CreateError(t *testing.T) {
+	createVolumeMoveTestMutex.Lock()
+	defer createVolumeMoveTestMutex.Unlock()
+
+	prev := saveCreateVolumeMoveGlobals()
+	prevHook := createVolumeMoveCreateK8SClients
+	prevTridentOverride := createVolumeMoveTridentClientOverride
+	t.Cleanup(func() {
+		restoreCreateVolumeMoveGlobals(prev)
+		createVolumeMoveCreateK8SClients = prevHook
+		createVolumeMoveTridentClientOverride = prevTridentOverride
+	})
+
+	var (
+		mu    sync.Mutex
+		posts []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		posts = append(posts, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, writeErr := w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden",` +
+			`"message":"admission webhook denied the request","code":403}`))
+		assert.NoError(t, writeErr, "the test server must write its response")
+	}))
+	t.Cleanup(server.Close)
+	tridentClient, err := tridentclientset.NewForConfig(&rest.Config{Host: server.URL})
+	require.NoError(t, err, "a Trident clientset must build for the test server")
+
+	volume, volumeMoveTargetPool, volumeMoveTargetNode = "pv-err", "tp", "tn"
+	createVolumeMoveTridentClientOverride = nil
+	mockK8s := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+	mockK8s.EXPECT().SetTimeout(k8sTimeout).Times(1)
+	createVolumeMoveCreateK8SClients = func(_, _, _ string) (*k8sclient.Clients, error) {
+		return &k8sclient.Clients{Namespace: "trident", K8SClient: mockK8s, TridentClient: tridentClient}, nil
+	}
+
+	_, finish := captureStdout(t)
+	err = createTridentVolumeMove(context.Background(), nil)
+	output := finish()
+
+	assert.True(t, apierrors.IsForbidden(err), "a create failure must be returned as the API error")
+	assert.Empty(t, output, "nothing may be written when the create fails")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"POST /apis/trident.netapp.io/v1/namespaces/trident/tridentvolumemoves"}, posts,
+		"the create must go through the clientset from client creation, in the client's namespace")
+}
+
 func TestCreateVolumeMoveCmd_InvalidDeleteAfterSuccess_TunnelMode(t *testing.T) {
 	var execCalled bool
 	withCreateVolumeMoveTestMode(t, ModeTunnel, func() *exec.Cmd {
@@ -511,4 +572,88 @@ func TestVolumeMovesForDisplay_OmitsManagedFields(t *testing.T) {
 	output := finish()
 	assert.NotContains(t, output, "managedFields")
 	assert.NotContains(t, output, "f:spec")
+}
+
+// TestWriteVolumeMoves_ManyEmptyAndNil pins that several moves are written as a JSON list or YAML documents
+// separated by "---", that nil entries are skipped in every format, and that no moves writes nothing.
+func TestWriteVolumeMoves_ManyEmptyAndNil(t *testing.T) {
+	first := testTridentVolumeMove()
+	second := testTridentVolumeMove()
+	second.Name = "pv-2"
+	moves := []*netappv1.TridentVolumeMove{first, nil, second}
+
+	tests := []struct {
+		name   string
+		format string
+		moves  []*netappv1.TridentVolumeMove
+		check  func(t *testing.T, output string)
+	}{
+		{
+			name:   "json list",
+			format: FormatJSON,
+			moves:  moves,
+			check: func(t *testing.T, output string) {
+				var got []netappv1.TridentVolumeMove
+				require.NoError(t, json.Unmarshal([]byte(output), &got), "several moves must be a JSON list")
+				require.Len(t, got, 2, "the nil move must be skipped")
+				assert.Equal(t, []string{"pv-1", "pv-2"}, []string{got[0].Name, got[1].Name},
+					"the moves must keep their order")
+			},
+		},
+		{
+			name:   "yaml documents",
+			format: FormatYAML,
+			moves:  moves,
+			check: func(t *testing.T, output string) {
+				assert.Equal(t, 1, strings.Count(output, "---\n"), "two moves must be separated by one ---")
+				assert.Less(t, strings.Index(output, "name: pv-1"), strings.Index(output, "name: pv-2"),
+					"the moves must keep their order")
+			},
+		},
+		{
+			name:   "names",
+			format: FormatName,
+			moves:  moves,
+			check: func(t *testing.T, output string) {
+				assert.Equal(t, "pv-1\npv-2\n", output, "only the non-nil moves must be named")
+			},
+		},
+		{
+			name:   "table",
+			format: "",
+			moves:  moves,
+			check: func(t *testing.T, output string) {
+				assert.Contains(t, output, "pv-1", "the first move must be listed")
+				assert.Contains(t, output, "pv-2", "the second move must be listed")
+			},
+		},
+		{
+			name:   "wide table",
+			format: FormatWide,
+			moves:  moves,
+			check: func(t *testing.T, output string) {
+				assert.Contains(t, output, "pv-1", "the first move must be listed")
+				assert.Contains(t, output, "pv-2", "the second move must be listed")
+			},
+		},
+		{
+			name:   "no moves",
+			format: FormatJSON,
+			check: func(t *testing.T, output string) {
+				assert.Empty(t, output, "no moves must write nothing")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origFormat := OutputFormat
+			t.Cleanup(func() { OutputFormat = origFormat })
+			OutputFormat = tc.format
+
+			_, finish := captureStdout(t)
+			WriteVolumeMoves(tc.moves)
+			tc.check(t, finish())
+		})
+	}
 }

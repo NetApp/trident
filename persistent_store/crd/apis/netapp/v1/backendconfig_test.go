@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -233,4 +235,213 @@ func toStringOfSpec(t *testing.T, specJSON string) string {
 	}
 
 	return spec.ToString()
+}
+
+// TestTridentBackendConfigSpec_ToString_InvalidJSON pins that ToString returns an empty string for a malformed spec.
+func TestTridentBackendConfigSpec_ToString_InvalidJSON(t *testing.T) {
+	assert.Empty(t, toStringOfSpec(t, "{invalid"), "a malformed spec must not be rendered")
+}
+
+// TestTridentBackendConfig_Metadata pins the kind, object metadata and idempotent finalizer helpers of a backend
+// config CR.
+func TestTridentBackendConfig_Metadata(t *testing.T) {
+	tbc := &TridentBackendConfig{ObjectMeta: metav1.ObjectMeta{Name: "tbc"}}
+
+	assert.Equal(t, "TridentBackendConfig", tbc.GetKind(), "GetKind must return the CR kind")
+	assert.Equal(t, tbc.ObjectMeta, tbc.GetObjectMeta(), "GetObjectMeta must return the CR metadata")
+	assert.Equal(t, []string{}, tbc.GetFinalizers(), "nil finalizers must be returned as an empty slice")
+	assert.False(t, tbc.HasTridentFinalizers(), "a CR without finalizers has no Trident finalizers")
+
+	tbc.AddTridentFinalizers()
+	assert.Equal(t, GetTridentFinalizers(), tbc.GetFinalizers(), "AddTridentFinalizers must add the finalizers")
+	assert.True(t, tbc.HasTridentFinalizers(), "a CR with the Trident finalizers must report them")
+
+	tbc.AddTridentFinalizers()
+	assert.Equal(t, GetTridentFinalizers(), tbc.GetFinalizers(), "adding again must not duplicate the finalizer")
+
+	tbc.RemoveTridentFinalizers()
+	assert.False(t, tbc.HasTridentFinalizers(), "RemoveTridentFinalizers must drop the Trident finalizers")
+	assert.Empty(t, tbc.GetFinalizers(), "no finalizers may remain after removing the Trident ones")
+}
+
+// TestTridentBackendConfig_Validate pins that Validate rejects an empty spec, a malformed spec and an invalid
+// (or non-string) deletion policy with their own messages, and otherwise fills in the backend name and the Delete
+// policy without overwriting explicit values.
+func TestTridentBackendConfig_Validate(t *testing.T) {
+	tests := []struct {
+		name         string
+		specJSON     string
+		assertErr    assert.ErrorAssertionFunc
+		expectedSpec map[string]interface{}
+	}{
+		{
+			name:      "EmptySpec",
+			specJSON:  "",
+			assertErr: errorContains("empty Spec is not allowed"),
+		},
+		{
+			name:      "InvalidJSON",
+			specJSON:  "{invalid",
+			assertErr: errorContains("could not parse JSON configuration"),
+		},
+		{
+			name:      "InvalidDeletionPolicy",
+			specJSON:  `{"deletionPolicy": "destroy"}`,
+			assertErr: errorContains("invalid deletion policy applied: destroy"),
+		},
+		{
+			name:      "NonStringDeletionPolicy",
+			specJSON:  `{"deletionPolicy": 5}`,
+			assertErr: errorContains("invalid deletion policy applied: 5"),
+		},
+		{
+			name:      "DefaultsApplied",
+			specJSON:  `{"version": 1}`,
+			assertErr: assert.NoError,
+			expectedSpec: map[string]interface{}{
+				"version":        float64(1),
+				"backendName":    "tbc",
+				"deletionPolicy": BackendDeletionPolicyDelete,
+			},
+		},
+		{
+			name:      "ExplicitValuesPreserved",
+			specJSON:  `{"backendName": "custom", "deletionPolicy": "Retain"}`,
+			assertErr: assert.NoError,
+			expectedSpec: map[string]interface{}{
+				"backendName":    "custom",
+				"deletionPolicy": "Retain",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tbc := &TridentBackendConfig{
+				ObjectMeta: metav1.ObjectMeta{Name: "tbc"},
+				Spec: TridentBackendConfigSpec{
+					RawExtension: runtime.RawExtension{Raw: []byte(tc.specJSON)},
+				},
+			}
+
+			err := tbc.Validate()
+			if !tc.assertErr(t, err, "Validate must reject exactly the invalid backend config specs") ||
+				tc.expectedSpec == nil {
+				return
+			}
+
+			var actual map[string]interface{}
+			require.NoError(t, json.Unmarshal(tbc.Spec.Raw, &actual), "the validated spec must stay valid JSON")
+			assert.Equal(t, tc.expectedSpec, actual, "Validate must set only the missing defaults")
+		})
+	}
+}
+
+// TestTridentBackendConfig_IsSpecValid pins that only a CR with a non-empty raw spec is valid.
+func TestTridentBackendConfig_IsSpecValid(t *testing.T) {
+	assert.False(t, (&TridentBackendConfig{}).IsSpecValid(), "an empty spec must be invalid")
+
+	tbc := &TridentBackendConfig{
+		Spec: TridentBackendConfigSpec{RawExtension: runtime.RawExtension{Raw: []byte("{}")}},
+	}
+	assert.True(t, tbc.IsSpecValid(), "a non-empty spec must be valid")
+}
+
+// TestTridentBackendConfigSpec_GetDeletionPolicy pins that the policy defaults to Delete, an explicit policy is
+// returned as written and a malformed spec is an error.
+func TestTridentBackendConfigSpec_GetDeletionPolicy(t *testing.T) {
+	tests := []struct {
+		name      string
+		specJSON  string
+		expected  string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "InvalidJSON", specJSON: "{invalid", assertErr: errorContains("could not parse JSON configuration")},
+		{name: "DefaultPolicy", specJSON: `{}`, expected: BackendDeletionPolicyDelete, assertErr: assert.NoError},
+		{
+			name:      "ExplicitPolicy",
+			specJSON:  `{"deletionPolicy": "retain"}`,
+			expected:  BackendDeletionPolicyRetain,
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &TridentBackendConfigSpec{RawExtension: runtime.RawExtension{Raw: []byte(tc.specJSON)}}
+
+			policy, err := spec.GetDeletionPolicy()
+			tc.assertErr(t, err, "only a malformed spec may fail")
+			assert.Equal(t, tc.expected, policy, "the policy must be the explicit one or the Delete default")
+		})
+	}
+}
+
+// TestTridentBackendConfigSpec_GetSecretName pins that the secret name comes from credentials.name, is empty when
+// absent, and that a malformed spec or wrongly typed credentials/name is an error.
+func TestTridentBackendConfigSpec_GetSecretName(t *testing.T) {
+	tests := []struct {
+		name      string
+		specJSON  string
+		expected  string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "InvalidJSON", specJSON: "{invalid", assertErr: errorContains("could not parse JSON configuration")},
+		{name: "NoCredentials", specJSON: `{}`, expected: "", assertErr: assert.NoError},
+		{
+			name:      "CredentialsNotAMap",
+			specJSON:  `{"credentials": "secret"}`,
+			assertErr: errorContains("could not perform assertion: credentials"),
+		},
+		{
+			name:      "CredentialsWithoutName",
+			specJSON:  `{"credentials": {"type": "secret"}}`,
+			expected:  "",
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "NameNotAString",
+			specJSON:  `{"credentials": {"name": 5}}`,
+			assertErr: errorContains("could not perform assertion: name"),
+		},
+		{
+			name:      "ValidName",
+			specJSON:  `{"credentials": {"name": "my-secret"}}`,
+			expected:  "my-secret",
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &TridentBackendConfigSpec{RawExtension: runtime.RawExtension{Raw: []byte(tc.specJSON)}}
+
+			secretName, err := spec.GetSecretName()
+			tc.assertErr(t, err, "only a malformed spec or wrongly typed credentials may fail")
+			assert.Equal(t, tc.expected, secretName, "the secret name must come from credentials.name")
+		})
+	}
+}
+
+// TestTridentBackendConfigSpec_ValidateDeletionPolicy pins that Delete and Retain are accepted in any case and
+// every other value is rejected.
+func TestTridentBackendConfigSpec_ValidateDeletionPolicy(t *testing.T) {
+	tests := []struct {
+		name      string
+		policy    string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "Delete", policy: BackendDeletionPolicyDelete, assertErr: assert.NoError},
+		{name: "Retain", policy: BackendDeletionPolicyRetain, assertErr: assert.NoError},
+		{name: "MixedCase", policy: "ReTaIn", assertErr: assert.NoError},
+		{name: "Empty", policy: "", assertErr: errorContains("invalid deletion policy applied")},
+		{name: "Unknown", policy: "destroy", assertErr: errorContains("invalid deletion policy applied: destroy")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := (&TridentBackendConfigSpec{}).ValidateDeletionPolicy(tc.policy)
+			tc.assertErr(t, err, "only Delete and Retain (any case) are valid deletion policies")
+		})
+	}
 }

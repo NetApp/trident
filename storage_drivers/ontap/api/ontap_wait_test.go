@@ -413,6 +413,77 @@ func TestWaitForNVMeNamespaceSize_RetriesNotFoundThenSucceeds(t *testing.T) {
 	assert.Equal(t, 2, g.i)
 }
 
+// TestWaitForNVMeNamespaceToExist_EmptyResultWithoutRetryFailsImmediately pins that an empty lookup result is a
+// NotFound error after one lookup when the caller did not ask to retry on empty results.
+func TestWaitForNVMeNamespaceToExist_EmptyResultWithoutRetryFailsImmediately(t *testing.T) {
+	g := &seqNVMeNamespaceGetter{
+		responses: []struct {
+			ns  *NVMeNamespace
+			err error
+		}{
+			{nil, nil},
+			{&NVMeNamespace{Name: "/vol/flex/namespace0", UUID: "uuid-1"}, nil},
+		},
+	}
+
+	ns, err := WaitForNVMeNamespaceToExist(context.Background(), g, "/vol/flex/namespace0", false)
+
+	assert.True(t, terr.IsNotFoundError(err), "an empty result must be reported as not found")
+	assert.Nil(t, ns, "no namespace must be returned")
+	assert.Equal(t, 1, g.i, "an empty result must not be retried when retryOnEmptyResult is false")
+}
+
+// TestWaitForNVMeNamespaceSize_NonNotFoundFailsImmediately pins that a size lookup failure other than NotFound is
+// returned as-is after one lookup.
+func TestWaitForNVMeNamespaceSize_NonNotFoundFailsImmediately(t *testing.T) {
+	lookupErr := errors.New("permission denied")
+	g := &seqNVMeNamespaceSizeGetter{
+		responses: []struct {
+			size int
+			err  error
+		}{
+			{0, lookupErr},
+			{1024, nil},
+		},
+	}
+
+	size, err := WaitForNVMeNamespaceSize(context.Background(), g, "/vol/flex/namespace0")
+
+	assert.ErrorIs(t, err, lookupErr, "the lookup failure must be returned unchanged")
+	assert.Zero(t, size, "no size must be returned")
+	assert.Equal(t, 1, g.i, "a failure other than NotFound must not be retried")
+}
+
+// cancellingNVMeNamespaceSizeGetter cancels the caller's context and then fails the lookup, as a request that is
+// interrupted while it runs does.
+type cancellingNVMeNamespaceSizeGetter struct {
+	cancel context.CancelFunc
+	err    error
+	calls  int
+}
+
+func (c *cancellingNVMeNamespaceSizeGetter) NVMeNamespaceGetSize(ctx context.Context, name string) (int, error) {
+	c.calls++
+	c.cancel()
+	return 0, c.err
+}
+
+// TestWaitForNVMeNamespaceSize_ContextCancelledDuringLookup pins that a lookup failure seen after the caller's
+// context was cancelled is reported as an interrupted wait that carries the cancellation.
+func TestWaitForNVMeNamespaceSize_ContextCancelledDuringLookup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	g := &cancellingNVMeNamespaceSizeGetter{cancel: cancel, err: errors.New("request aborted")}
+
+	size, err := WaitForNVMeNamespaceSize(ctx, g, "/vol/flex/namespace0")
+
+	assert.ErrorIs(t, err, context.Canceled, "the cancellation must be in the error chain")
+	assert.ErrorContains(t, err, "waiting for NVMe namespace size /vol/flex/namespace0 interrupted",
+		"the error must say the wait was interrupted")
+	assert.Zero(t, size, "no size must be returned")
+	assert.Equal(t, 1, g.calls, "a cancelled wait must not look up the size again")
+}
+
 func TestWaitForVolumeInfoState(t *testing.T) {
 	readErr := errors.New("read failed")
 

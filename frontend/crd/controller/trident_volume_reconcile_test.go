@@ -5,6 +5,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,10 +13,12 @@ import (
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/netapp/trident/core"
 	mockcore "github.com/netapp/trident/mocks/mock_core"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
+	tridentlisters "github.com/netapp/trident/persistent_store/crd/client/listers/netapp/v1"
 	"github.com/netapp/trident/utils/errors"
 )
 
@@ -223,4 +226,146 @@ func TestUpdateTridentVolumeHandler_WrongTypeDoesNotPanic(t *testing.T) {
 		controller.updateTridentVolumeHandler("not-a-volume", "also-not-a-volume")
 	})
 	assert.Equal(t, initialLen, controller.workqueue.Len())
+}
+
+// TestHandleTridentVolume_ContextKeyAndErrors pins that handleTridentVolume falls back to a background context,
+// returns an invalid key, a lister failure, and a core refresh failure other than not found, and pushes nothing
+// to the core when the CR cannot be read.
+func TestHandleTridentVolume_ContextKeyAndErrors(t *testing.T) {
+	const volumeName = "pvc-9e21"
+	listerFailed := fmt.Errorf("informer cache unavailable")
+	refreshFailed := fmt.Errorf("store unavailable")
+	volumeCR := createTestTridentVolumeWithConfig(t, volumeName, testVolumeReconcileNamespace, map[string]any{
+		"name": volumeName, "luksPassphraseNames": []string{"luks-2026-a"},
+	})
+
+	tests := []struct {
+		name       string
+		key        string
+		ctx        context.Context
+		listerErr  error
+		setupMocks func(o *mockcore.MockOrchestrator)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "nil context falls back to a background context", key: testVolumeReconcileNamespace + "/" + volumeName,
+			setupMocks: func(o *mockcore.MockOrchestrator) {
+				o.EXPECT().RefreshVolumeNodeConfig(context.Background(), volumeName, []string{"luks-2026-a"}).
+					Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "invalid key is returned", key: "a/b/c", ctx: context.Background(),
+			setupMocks: func(o *mockcore.MockOrchestrator) {
+				o.EXPECT().RefreshVolumeNodeConfig(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: assert.Error,
+		},
+		{
+			name: "lister failure is returned", key: testVolumeReconcileNamespace + "/" + volumeName,
+			ctx: context.Background(), listerErr: listerFailed,
+			setupMocks: func(o *mockcore.MockOrchestrator) {
+				o.EXPECT().RefreshVolumeNodeConfig(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
+			},
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, listerFailed, msgAndArgs...)
+			},
+		},
+		{
+			name: "core refresh failure is returned", key: testVolumeReconcileNamespace + "/" + volumeName,
+			ctx: context.Background(),
+			setupMocks: func(o *mockcore.MockOrchestrator) {
+				o.EXPECT().RefreshVolumeNodeConfig(context.Background(), volumeName, []string{"luks-2026-a"}).
+					Return(refreshFailed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, refreshFailed, msgAndArgs...)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			orchestrator := mockcore.NewMockOrchestrator(mockCtrl)
+			controller := newTestVolumeReconcileController(t, orchestrator)
+			if tt.listerErr != nil {
+				controller.volumesLister = tridentlisters.NewTridentVolumeLister(newErrIndexer(tt.listerErr))
+			} else {
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+				require.NoError(t, indexer.Add(volumeCR), "the volume must be cached")
+				controller.volumesLister = tridentlisters.NewTridentVolumeLister(indexer)
+			}
+			tt.setupMocks(orchestrator)
+
+			err := controller.handleTridentVolume(&KeyItem{
+				key: tt.key, event: EventUpdate, ctx: tt.ctx, objectType: ObjectTypeTridentVolume,
+			})
+
+			tt.assertErr(t, err, "handleTridentVolume must report the refresh outcome")
+		})
+	}
+}
+
+// TestUpdateTridentVolumeHandler_UnreadableObjects pins that updateTridentVolumeHandler queues nothing when the new
+// object is not a TridentVolume or when either config cannot be parsed for LUKS passphrase names.
+func TestUpdateTridentVolumeHandler_UnreadableObjects(t *testing.T) {
+	good := createTestTridentVolumeWithConfig(t, "vol1", testVolumeReconcileNamespace, map[string]any{
+		"name": "vol1", "luksPassphraseNames": []string{"a"},
+	})
+	malformed := &tridentv1.TridentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: "vol1", Namespace: testVolumeReconcileNamespace},
+		Config:     runtime.RawExtension{Raw: []byte(`{"luksPassphraseNames": "not-a-list"}`)},
+	}
+
+	tests := []struct {
+		name     string
+		old, new interface{}
+	}{
+		{name: "new object is not a TridentVolume", old: good, new: "not-a-volume"},
+		{name: "old config cannot be parsed", old: malformed, new: good},
+		{name: "new config cannot be parsed", old: good, new: malformed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			controller := newTestVolumeReconcileController(t, mockcore.NewMockOrchestrator(mockCtrl))
+
+			controller.updateTridentVolumeHandler(tt.old, tt.new)
+
+			assert.Equal(t, 0, controller.workqueue.Len(), "an unreadable update must not queue work")
+		})
+	}
+}
+
+// TestConfigLUKSPassphraseNames pins that configLUKSPassphraseNames reads only the LUKS passphrase names from a raw
+// volume config, returns no names for an empty config or one without the key, and rejects malformed JSON and a
+// value that is not a list of names.
+func TestConfigLUKSPassphraseNames(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		want      []string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "empty config", raw: "", assertErr: assert.NoError},
+		{name: "config without the key", raw: `{"name":"vol1"}`, assertErr: assert.NoError},
+		{
+			name: "names are read", raw: `{"name":"vol1","luksPassphraseNames":["luks-a","luks-b"]}`,
+			want: []string{"luks-a", "luks-b"}, assertErr: assert.NoError,
+		},
+		{name: "malformed JSON", raw: `{"name":`, assertErr: assert.Error},
+		{name: "names are not a list", raw: `{"luksPassphraseNames":"luks-a"}`, assertErr: assert.Error},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := configLUKSPassphraseNames([]byte(tt.raw))
+
+			tt.assertErr(t, err, "configLUKSPassphraseNames must report whether the names could be read")
+			assert.Equal(t, tt.want, got, "only the LUKS passphrase names may be returned")
+		})
+	}
 }

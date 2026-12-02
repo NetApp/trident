@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -95,4 +96,25 @@ func TestStorageClass_Persistent(t *testing.T) {
 	if !reflect.DeepEqual(persistent, expected) {
 		t.Fatalf("TridentStorageClass does not match expected result, got %v expected %v", persistent, expected)
 	}
+}
+
+// TestTridentStorageClass_ApplyNameMismatch pins that Apply refuses a storage class with another name and leaves
+// the CR unchanged.
+func TestTridentStorageClass_ApplyNameMismatch(t *testing.T) {
+	crd := &TridentStorageClass{ObjectMeta: metav1.ObjectMeta{Name: "gold"}}
+
+	err := crd.Apply(&storageclass.Persistent{Config: &storageclass.Config{Name: "silver"}})
+
+	assert.ErrorIs(t, err, ErrNamesDontMatch, "a storage class with another name must be refused")
+	assert.Nil(t, crd.Spec.Raw, "a refused Apply must not write the spec")
+}
+
+// TestTridentStorageClass_PersistentInvalidSpec pins that a storage class CR with a corrupt spec returns the decode
+// error.
+func TestTridentStorageClass_PersistentInvalidSpec(t *testing.T) {
+	crd := &TridentStorageClass{Spec: runtime.RawExtension{Raw: []byte("{invalid")}}
+
+	_, err := crd.Persistent()
+
+	assertJSONSyntaxError(t, err, "a corrupt spec must return the JSON decode error")
 }

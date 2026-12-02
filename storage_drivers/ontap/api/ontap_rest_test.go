@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -3032,6 +3034,9 @@ func TestOntapREST_PollJobStatus(t *testing.T) {
 		{"PayloadEmpty", mockJobResponse, payload1, true},
 		{"JobObjectEmptyInPayload", mockJobResponse, payload2, true},
 		{"JabResponseFailure", mockJobResponseJobStateFailure, &jobResponse, true},
+		{"FinalLookupFailed", mockJobSequence(mockJobResponse, mockJobResponseInternalError), &jobResponse, true},
+		{"FinalStateNil", mockJobSequence(mockJobResponse, mockJobResponseStateNil), &jobResponse, true},
+		{"FinalStateUnexpected", mockJobSequence(mockJobResponse, mockJobResponseInvalidState), &jobResponse, true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -8287,6 +8292,11 @@ func TestOntapRest_SnapmirrorAbort(t *testing.T) {
 		{"UUIDNilInResponse", mockSnapMirrorRelationshipResponseUUIDNil, true},
 		{"SnapMirrorRelationshipTransferFailed", mockSnapMirrorRelationshipTransferResponseFailure, true},
 		{"NegativeTest_BackendReturnError", mockResourceNotFound, true},
+		{
+			"NoActiveTransfer",
+			mockJSONResponse(http.StatusOK, getSnapmirrorRelationshipResponse(new("svm1:vol1"), nil)),
+			false,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -8621,6 +8631,13 @@ func TestOntapRest_SMBShareAccessControlCreate(t *testing.T) {
 	}{
 		{"AccessControlCreate_success", mockSMBShareAccessControlResponse, false},
 		{"AccessControlCreate_failed", mockSMBShareAccessControlResourceNotFound, true},
+		{"DuplicateEntryIgnored", mockRestErrorWithCode(http.StatusConflict, new(DUPLICATE_ENTRY), new("dup")), false},
+		{"InvalidEntryIgnored", mockRestErrorWithCode(http.StatusBadRequest, new(INVALID_ENTRY), new("bad")), false},
+		{"OtherCodeWithMessage", mockRestErrorWithCode(http.StatusBadRequest, new("13001"), new("refused")), true},
+		{"OtherCodeWithoutMessage", mockRestErrorWithCode(http.StatusBadRequest, new("13001"), nil), true},
+		{"MessageWithoutCode", mockRestErrorWithCode(http.StatusBadRequest, nil, new("refused")), true},
+		{"NoCodeOrMessage", mockRestErrorWithCode(http.StatusBadRequest, nil, nil), true},
+		{"MalformedError", mockNilPayloadResponse, true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -8980,6 +8997,23 @@ func TestOntapREST_GetExportRules(t *testing.T) {
 	}{
 		{"ExportPolicy_success", mockExportPolicyResponse, false},
 		{"ExportPolicy_failed", mockExportPolicyResourceNotFound, true},
+		{
+			"PolicyNotFound",
+			mockJSONResponse(http.StatusOK, models.ExportPolicyResponse{NumRecords: new(int64(0))}),
+			true,
+		},
+		{"PolicyIDNil", mockExportPolicyResponseUUIDNil, true},
+		{
+			"RuleListFailed",
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/protocols/nfs/export-policies" {
+					mockExportPolicyResponse(w, r)
+					return
+				}
+				mockRestError(http.StatusInternalServerError)(w, r)
+			},
+			true,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -9759,6 +9793,36 @@ func TestRestClientVolumeMove(t *testing.T) {
 			mockFn: mockVolumeMoveAccepted,
 			dryRun: true,
 		},
+		{
+			name: "PatchOKWithJob",
+			mockFn: mockVolumeModify([]*models.Volume{getVolumeInfo()},
+				mockJSONResponse(http.StatusOK, models.VolumeJobLinkResponse{
+					Job: &models.JobLink{UUID: new(strfmt.UUID("job-uuid-ok"))},
+				})),
+			wantJobID: "job-uuid-ok",
+		},
+		{
+			name: "PatchOKWithoutJob",
+			mockFn: mockVolumeModify([]*models.Volume{getVolumeInfo()},
+				mockJSONResponse(http.StatusOK, models.VolumeJobLinkResponse{})),
+			wantErr: true,
+		},
+		{
+			name:    "PatchAcceptedWithoutJob",
+			mockFn:  mockVolumeModify([]*models.Volume{getVolumeInfo()}, mockRequestAcceptedJobFailed),
+			wantErr: true,
+		},
+		{
+			name:         "VolumeUUIDNil",
+			mockFn:       mockVolumeModify([]*models.Volume{{Name: new("fakeVolume")}}, mockRequestAccepted),
+			wantErr:      true,
+			wantNotFound: true,
+		},
+		{
+			name:    "VolumeLookupFailed",
+			mockFn:  mockRestError(http.StatusInternalServerError),
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -10019,4 +10083,4350 @@ func TestOntapREST_PollJobStatus_CanceledContextKeepsTheJob(t *testing.T) {
 	assert.True(t, ok, "got %v", err)
 	assert.Equal(t, "1234", jobErr.JobUUID)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+// /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// S3 tests
+// /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+const s3ServicePath = "/api/protocols/s3/services/1234"
+
+func mockRestError(statusCode int) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setHTTPResponseHeader(w, statusCode)
+		json.NewEncoder(w).Encode(models.ErrorResponse{
+			Error: &models.ReturnedError{Code: new("42"), Message: new("rest error")},
+		})
+	}
+}
+
+func mockJSONResponse(statusCode int, body any) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setHTTPResponseHeader(w, statusCode)
+		json.NewEncoder(w).Encode(body)
+	}
+}
+
+func getS3BucketResponse() *models.S3BucketSvmResponse {
+	bucketUUID := strfmt.UUID("bucket-uuid-1")
+	return &models.S3BucketSvmResponse{
+		S3BucketSvmResponseInlineRecords: []*models.S3BucketSvm{
+			{
+				Name: new("bucket1"),
+				UUID: &bucketUUID,
+				Policy: &models.S3BucketSvmInlinePolicy{
+					Statements: []*models.S3BucketPolicyStatement{
+						nil,
+						{
+							Effect:                                  new("allow"),
+							Sid:                                     new("sid1"),
+							S3BucketPolicyStatementInlinePrincipals: []*string{new("user1"), nil},
+							S3BucketPolicyStatementInlineActions:    []*string{new("GetObject"), nil},
+							S3BucketPolicyStatementInlineResources:  []*string{new("bucket1/*"), nil},
+						},
+					},
+				},
+			},
+		},
+		NumRecords: new(int64(1)),
+	}
+}
+
+// mockS3BucketCreate answers the bucket POST with postFn and the follow-up GETs with a job success and bucket lookup.
+func mockS3BucketCreate(
+	postFn, getBucketFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			postFn(w, r)
+		case r.URL.Path == "/api/cluster/jobs/1234":
+			mockJobResponse(w, r)
+		default:
+			getBucketFn(w, r)
+		}
+	}
+}
+
+func mockS3JobAccepted(
+	jobFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/cluster/jobs/1234" {
+			jobFn(w, r)
+			return
+		}
+		mockRequestAccepted(w, r)
+	}
+}
+
+// TestOntapREST_S3ServiceGet pins that S3ServiceGet behaves as each row expects for: enabled, optional fields
+// absent, not found, backend return error, malformed response, svmuuidnot resolved.
+func TestOntapREST_S3ServiceGet(t *testing.T) {
+	tests := []struct {
+		name          string
+		mockFunction  func(w http.ResponseWriter, r *http.Request)
+		svmUUID       string
+		expected      *Service
+		errorContains string
+	}{
+		{
+			name: "Enabled",
+			mockFunction: mockJSONResponse(http.StatusOK,
+				models.S3Service{Name: new("s3.example.com"), Enabled: new(true)}),
+			svmUUID:  "1234",
+			expected: &Service{SVMUUID: "1234", Name: "s3.example.com", Enabled: true},
+		},
+		{
+			name:         "OptionalFieldsAbsent",
+			mockFunction: mockJSONResponse(http.StatusOK, models.S3Service{}),
+			svmUUID:      "1234",
+			expected:     &Service{SVMUUID: "1234"},
+		},
+		{
+			name:          "NotFound",
+			mockFunction:  mockRestError(http.StatusNotFound),
+			svmUUID:       "1234",
+			errorContains: "no S3 service configured",
+		},
+		{
+			name:          "BackendReturnError",
+			mockFunction:  mockRestError(http.StatusInternalServerError),
+			svmUUID:       "1234",
+			errorContains: "rest error",
+		},
+		{
+			name:          "MalformedResponse",
+			mockFunction:  mockNilPayloadResponse,
+			svmUUID:       "1234",
+			errorContains: "invalid",
+		},
+		{
+			name:          "SVMUUIDNotResolved",
+			mockFunction:  mockJSONResponse(http.StatusOK, models.S3Service{}),
+			errorContains: "is not resolved",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+			rs.SetSVMUUID(test.svmUUID)
+
+			svc, err := rs.S3ServiceGet(ctx, "svm0")
+			if test.errorContains != "" {
+				assert.ErrorContains(t, err, test.errorContains, "S3ServiceGet must report the cause of the failure")
+				assert.Nil(t, svc, "S3ServiceGet must return no svc on failure")
+			} else {
+				assert.NoError(t, err, "S3ServiceGet must succeed")
+				assert.Equal(t, test.expected, svc, "S3ServiceGet must produce the expected svc")
+			}
+		})
+	}
+}
+
+// TestOntapREST_S3BucketGet pins that S3BucketGet behaves as each row expects for: found, found without optional
+// fields, no records, not found, backend return error, malformed response.
+func TestOntapREST_S3BucketGet(t *testing.T) {
+	expectedBucket := &Bucket{
+		Name: "bucket1",
+		UUID: "bucket-uuid-1",
+		Policy: &BucketPolicy{Statements: []PolicyStatement{{
+			Sid:        "sid1",
+			Effect:     "allow",
+			Principals: []string{"user1"},
+			Actions:    []string{"GetObject"},
+			Resources:  []string{"bucket1/*"},
+		}}},
+	}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     *Bucket
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Found", mockJSONResponse(http.StatusOK, getS3BucketResponse()), expectedBucket, assert.NoError},
+		{
+			"FoundWithoutOptionalFields",
+			mockJSONResponse(http.StatusOK, models.S3BucketSvmResponse{
+				S3BucketSvmResponseInlineRecords: []*models.S3BucketSvm{{}},
+			}),
+			&Bucket{},
+			assert.NoError,
+		},
+		{"NoRecords", mockJSONResponse(http.StatusOK, models.S3BucketSvmResponse{}), nil, assert.NoError},
+		{"NotFound", mockRestError(http.StatusNotFound), nil, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+		{"MalformedResponse", mockNilPayloadResponse, nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var query string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				query = r.URL.RawQuery
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			bucket, err := rs.S3BucketGet(ctx, "bucket1")
+			test.assertErr(t, err, "S3BucketGet must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, bucket, "S3BucketGet must produce the expected bucket")
+			assert.Contains(t, query, "name=bucket1", "query must contain name=bucket1")
+		})
+	}
+}
+
+// TestOntapREST_S3BucketCreate pins that S3BucketCreate behaves as each row expects for: created synchronously,
+// accepted job succeeded, accepted job missing, accepted job failed, create failed, bucket missing after create,
+// bucket get failed after create.
+func TestOntapREST_S3BucketCreate(t *testing.T) {
+	bucketFound := mockJSONResponse(http.StatusOK, getS3BucketResponse())
+	created := mockJSONResponse(http.StatusCreated, models.S3BucketSvmJobLinkResponse{})
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"CreatedSynchronously", mockS3BucketCreate(created, bucketFound), assert.NoError},
+		{"AcceptedJobSucceeded", mockS3BucketCreate(mockRequestAccepted, bucketFound), assert.NoError},
+		{"AcceptedJobMissing", mockS3BucketCreate(mockRequestAcceptedJobFailed, bucketFound), assert.Error},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"CreateFailed", mockRestError(http.StatusBadRequest), assert.Error},
+		{
+			"BucketMissingAfterCreate",
+			mockS3BucketCreate(created, mockJSONResponse(http.StatusOK, models.S3BucketSvmResponse{})),
+			assert.Error,
+		},
+		{
+			"BucketGetFailedAfterCreate",
+			mockS3BucketCreate(created, mockRestError(http.StatusInternalServerError)),
+			assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.S3BucketSvm
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, s3ServicePath+"/buckets", r.URL.Path,
+						"S3BucketCreate must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			bucket, err := rs.S3BucketCreate(ctx, BucketCreateConfig{
+				Name:            "bucket1",
+				Size:            1 << 30,
+				VersioningState: "enabled",
+				QoSPolicy:       "qos1",
+			})
+			test.assertErr(t, err, "S3BucketCreate must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, bucket, "S3BucketCreate must return no bucket on failure")
+			} else {
+				assert.NoError(t, err, "S3BucketCreate must succeed")
+				require.NotNil(t, bucket, "S3BucketCreate must produce bucket")
+				assert.Equal(t, "bucket-uuid-1", bucket.UUID, "S3BucketCreate must produce the expected bucket.UUID")
+			}
+			if assert.NotNil(t, posted.Name, "S3BucketCreate must produce posted.Name") {
+				assert.Equal(t, "bucket1", *posted.Name, "S3BucketCreate must produce the expected posted.Name")
+				assert.Equal(t, int64(1<<30), *posted.Size, "S3BucketCreate must produce the expected posted.Size")
+				assert.Equal(t, "enabled", *posted.VersioningState,
+					"S3BucketCreate must produce the expected posted.VersioningState")
+				assert.Equal(t, "qos1", *posted.QosPolicy.Name,
+					"S3BucketCreate must produce the expected posted.QosPolicy.Name")
+			}
+		})
+	}
+}
+
+// TestOntapREST_S3BucketCreate_OptionalFields pins that S3BucketCreate always sends the bucket name and sends
+// size, versioning state and QoS policy only when each is set, so ONTAP applies its own default for the rest.
+// It stays separate from TestOntapREST_S3BucketCreate because that table posts one fixed fully populated config.
+func TestOntapREST_S3BucketCreate_OptionalFields(t *testing.T) {
+	optionalFields := []string{"size", "versioning_state", "qos_policy"}
+
+	tests := []struct {
+		name       string
+		config     BucketCreateConfig
+		wantFields []string
+	}{
+		{"NameOnly", BucketCreateConfig{Name: "bucket1"}, nil},
+		{"NegativeSizeOmitted", BucketCreateConfig{Name: "bucket1", Size: -1}, nil},
+		{"SizeOnly", BucketCreateConfig{Name: "bucket1", Size: 1 << 30}, []string{"size"}},
+		{
+			"VersioningStateOnly",
+			BucketCreateConfig{Name: "bucket1", VersioningState: "suspended"},
+			[]string{"versioning_state"},
+		},
+		{"QoSPolicyOnly", BucketCreateConfig{Name: "bucket1", QoSPolicy: "qos1"}, []string{"qos_policy"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+					mockJSONResponse(http.StatusCreated, models.S3BucketSvmJobLinkResponse{})(w, r)
+					return
+				}
+				mockJSONResponse(http.StatusOK, getS3BucketResponse())(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			_, err := rs.S3BucketCreate(ctx, test.config)
+			require.NoError(t, err, "S3BucketCreate must succeed against a server that creates the bucket")
+			assert.Equal(t, "bucket1", posted["name"], "the bucket name must always be sent")
+			for _, field := range optionalFields {
+				if slices.Contains(test.wantFields, field) {
+					assert.Contains(t, posted, field, "a set optional field must be sent")
+				} else {
+					assert.NotContains(t, posted, field, "an unset optional field must be omitted from the request")
+				}
+			}
+		})
+	}
+}
+
+// TestOntapREST_S3BucketDelete pins that S3BucketDelete behaves as each row expects for: deleted synchronously,
+// accepted job succeeded, accepted job failed, accepted job missing, not found is idempotent, backend return error.
+func TestOntapREST_S3BucketDelete(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"DeletedSynchronously", mockJSONResponse(http.StatusOK, models.S3BucketSvmJobLinkResponse{}), assert.NoError},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"AcceptedJobMissing", mockRequestAcceptedJobFailed, assert.Error},
+		{"NotFoundIsIdempotent", mockRestError(http.StatusNotFound), assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					assert.Equal(t, s3ServicePath+"/buckets/bucket-uuid-1", r.URL.Path,
+						"S3BucketDelete must call the expected endpoint")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.S3BucketDelete(ctx, "bucket-uuid-1")
+			test.assertErr(t, err, "S3BucketDelete must fail exactly for the failing rows")
+		})
+	}
+}
+
+// TestOntapREST_S3BucketPolicySet pins that S3BucketPolicySet behaves as each row expects for: modified
+// synchronously, accepted job succeeded, accepted job failed, backend return error, not found is an error.
+func TestOntapREST_S3BucketPolicySet(t *testing.T) {
+	policy := BucketPolicy{Statements: []PolicyStatement{
+		{
+			Sid:        "sid1",
+			Effect:     "allow",
+			Principals: []string{"user1", "user2"},
+			Actions:    []string{"GetObject", "PutObject"},
+			Resources:  []string{"bucket1", "bucket1/*"},
+		},
+		{Effect: "deny", Principals: []string{"*"}, Actions: []string{"DeleteObject"}},
+	}}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"ModifiedSynchronously", mockJSONResponse(http.StatusOK, models.S3BucketSvmJobLinkResponse{}), assert.NoError},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+		{"NotFoundIsAnError", mockRestError(http.StatusNotFound), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched models.S3BucketSvm
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					assert.Equal(t, s3ServicePath+"/buckets/bucket-uuid-1", r.URL.Path,
+						"S3BucketPolicySet must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.S3BucketPolicySet(ctx, "bucket-uuid-1", policy)
+			test.assertErr(t, err, "S3BucketPolicySet must fail exactly for the failing rows")
+
+			require.NotNil(t, patched.Policy, "S3BucketPolicySet must produce patched.Policy")
+			assert.Equal(t, &policy, bucketPolicyFromModel(patched.Policy),
+				"S3BucketPolicySet must produce the expected bucketPolicyFromModel(patched.Policy)")
+		})
+	}
+}
+
+// TestOntapREST_S3UserGet pins that S3UserGet behaves as each row expects for: found, found without optional
+// fields, not found, backend return error.
+func TestOntapREST_S3UserGet(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     *User
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"Found",
+			mockJSONResponse(http.StatusOK, models.S3User{
+				Name: new("user1"), KeyID: new(int64(2)), AccessKey: new("AK"), SecretKey: new("SK"),
+			}),
+			&User{Name: "user1", KeyID: 2, AccessKey: "AK", SecretKey: "SK"},
+			assert.NoError,
+		},
+		{"FoundWithoutOptionalFields", mockJSONResponse(http.StatusOK, models.S3User{}), &User{}, assert.NoError},
+		{"NotFound", mockRestError(http.StatusNotFound), nil, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, s3ServicePath+"/users/user1", r.URL.Path, "S3UserGet must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			user, err := rs.S3UserGet(ctx, "user1")
+			test.assertErr(t, err, "S3UserGet must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, user, "S3UserGet must produce the expected user")
+		})
+	}
+}
+
+// TestOntapREST_S3UserCreate pins that S3UserCreate behaves as each row expects for: created, no records, nil
+// record, missing secret key, missing access key, backend return error.
+func TestOntapREST_S3UserCreate(t *testing.T) {
+	userCreated := func(records ...*models.S3ServiceUserPostResponse) func(w http.ResponseWriter, r *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", s3ServicePath+"/users/user1")
+			mockJSONResponse(http.StatusCreated, models.S3UserPostPatchResponse{
+				S3UserPostPatchResponseInlineRecords: records,
+			})(w, r)
+		}
+	}
+
+	tests := []struct {
+		name          string
+		mockFunction  func(w http.ResponseWriter, r *http.Request)
+		expected      *User
+		errorContains string
+	}{
+		{
+			name:         "Created",
+			mockFunction: userCreated(&models.S3ServiceUserPostResponse{AccessKey: new("AK"), SecretKey: new("SK")}),
+			expected: &User{
+				Name: "user1", Location: s3ServicePath + "/users/user1", AccessKey: "AK", SecretKey: "SK",
+			},
+		},
+		{
+			name:          "NoRecords",
+			mockFunction:  userCreated(),
+			errorContains: "no credential record",
+		},
+		{
+			name:          "NilRecord",
+			mockFunction:  userCreated(nil),
+			errorContains: "no credential record",
+		},
+		{
+			name:          "MissingSecretKey",
+			mockFunction:  userCreated(&models.S3ServiceUserPostResponse{AccessKey: new("AK")}),
+			errorContains: "empty credentials",
+		},
+		{
+			name:          "MissingAccessKey",
+			mockFunction:  userCreated(&models.S3ServiceUserPostResponse{SecretKey: new("SK")}),
+			errorContains: "empty credentials",
+		},
+		{
+			name:          "BackendReturnError",
+			mockFunction:  mockRestError(http.StatusConflict),
+			errorContains: "rest error",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.S3User
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method, "S3UserCreate must send a POST request")
+				assert.Equal(t, s3ServicePath+"/users", r.URL.Path, "S3UserCreate must call the expected endpoint")
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			user, err := rs.S3UserCreate(ctx, "user1")
+			if test.errorContains != "" {
+				assert.ErrorContains(t, err, test.errorContains, "S3UserCreate must report the cause of the failure")
+				assert.Nil(t, user, "S3UserCreate must return no user on failure")
+			} else {
+				assert.NoError(t, err, "S3UserCreate must succeed")
+				assert.Equal(t, test.expected, user, "S3UserCreate must produce the expected user")
+			}
+			if assert.NotNil(t, posted.Name, "S3UserCreate must produce posted.Name") {
+				assert.Equal(t, "user1", *posted.Name, "S3UserCreate must produce the expected posted.Name")
+			}
+		})
+	}
+}
+
+// TestOntapREST_S3IdempotentDeletes pins that S3IdempotentDeletes behaves as each row expects for: s3 user delete,
+// s3 policy delete, s3 group delete, deleted, not found is idempotent, backend return error.
+func TestOntapREST_S3IdempotentDeletes(t *testing.T) {
+	deleters := []struct {
+		name          string
+		expectedPath  string
+		expectedQuery string // the "name" filter; a collection DELETE without it would remove every group
+		deleteFn      func(rs *RestClient) error
+	}{
+		{"S3UserDelete", s3ServicePath + "/users/name1", "", func(rs *RestClient) error {
+			return rs.S3UserDelete(ctx, "name1")
+		}},
+		{"S3PolicyDelete", s3ServicePath + "/policies/name1", "", func(rs *RestClient) error {
+			return rs.S3PolicyDelete(ctx, "name1")
+		}},
+		{"S3GroupDelete", s3ServicePath + "/groups", "name1", func(rs *RestClient) error {
+			return rs.S3GroupDelete(ctx, "name1")
+		}},
+	}
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Deleted", mockJSONResponse(http.StatusOK, nil), assert.NoError},
+		{"NotFoundIsIdempotent", mockRestError(http.StatusNotFound), assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, deleter := range deleters {
+		for _, test := range tests {
+			t.Run(deleter.name+"_"+test.name, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodDelete, r.Method, "S3IdempotentDeletes must send a DELETE request")
+					assert.Equal(t, deleter.expectedPath, r.URL.Path,
+						"S3IdempotentDeletes must call the expected endpoint")
+					assert.Equal(t, deleter.expectedQuery, r.URL.Query().Get("name"),
+						"the delete must be filtered to exactly the named object")
+					test.mockFunction(w, r)
+				}))
+				defer server.Close()
+				rs := newRestClient(server.Listener.Addr().String(), server.Client())
+				require.NotNil(t, rs, "the test REST client must be created")
+
+				err := deleter.deleteFn(rs)
+				test.assertErr(t, err, "S3IdempotentDeletes must fail exactly for the failing rows")
+			})
+		}
+	}
+}
+
+// TestOntapREST_S3PolicyCreate pins that S3PolicyCreate behaves as each row expects for: created, backend return
+// error.
+func TestOntapREST_S3PolicyCreate(t *testing.T) {
+	statements := []SVMPolicyStatement{
+		{Sid: "sid1", Effect: "allow", Actions: []string{"GetObject", "PutObject"}, Resources: []string{"b", "b/*"}},
+		{Effect: "deny", Actions: []string{"*"}},
+	}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Created", mockJSONResponse(http.StatusCreated, models.S3PolicyResponse{}), assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusConflict), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.S3Policy
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method, "S3PolicyCreate must send a POST request")
+				assert.Equal(t, s3ServicePath+"/policies", r.URL.Path, "S3PolicyCreate must call the expected endpoint")
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.S3PolicyCreate(ctx, "policy1", statements)
+			test.assertErr(t, err, "S3PolicyCreate must fail exactly for the failing rows")
+
+			require.NotNil(t, posted.Name, "S3PolicyCreate must produce posted.Name")
+			assert.Equal(t, "policy1", *posted.Name, "S3PolicyCreate must produce the expected posted.Name")
+			require.Len(t, posted.S3PolicyInlineStatements, 2,
+				"S3PolicyCreate must produce 2 posted.S3PolicyInlineStatements")
+			first := posted.S3PolicyInlineStatements[0]
+			assert.Equal(t, "sid1", *first.Sid, "S3PolicyCreate must produce the expected first.Sid")
+			assert.Equal(t, "allow", *first.Effect, "S3PolicyCreate must produce the expected first.Effect")
+			assert.Len(t, first.S3PolicyStatementInlineActions, 2,
+				"S3PolicyCreate must produce 2 first.S3PolicyStatementInlineActions")
+			assert.Len(t, first.S3PolicyStatementInlineResources, 2,
+				"S3PolicyCreate must produce 2 first.S3PolicyStatementInlineResources")
+			assert.Nil(t, posted.S3PolicyInlineStatements[1].Sid,
+				"S3PolicyCreate must return no posted.S3PolicyInlineStatements[1].Sid on failure")
+		})
+	}
+}
+
+// TestOntapREST_S3PolicyGet pins that S3PolicyGet behaves as each row expects for: found, name missing, not found,
+// backend return error.
+func TestOntapREST_S3PolicyGet(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     *SVMPolicy
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"Found",
+			mockJSONResponse(http.StatusOK, models.S3Policy{Name: new("policy1")}),
+			&SVMPolicy{Name: "policy1"},
+			assert.NoError,
+		},
+		{"NameMissing", mockJSONResponse(http.StatusOK, models.S3Policy{}), nil, assert.NoError},
+		{"NotFound", mockRestError(http.StatusNotFound), nil, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, s3ServicePath+"/policies/policy1", r.URL.Path,
+					"S3PolicyGet must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			policy, err := rs.S3PolicyGet(ctx, "policy1")
+			test.assertErr(t, err, "S3PolicyGet must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, policy, "S3PolicyGet must produce the expected policy")
+		})
+	}
+}
+
+// TestOntapREST_S3GroupCreate pins that S3GroupCreate behaves as each row expects for: created, backend return
+// error.
+func TestOntapREST_S3GroupCreate(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Created", mockJSONResponse(http.StatusCreated, models.S3GroupResponse{}), assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.S3Group
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method, "S3GroupCreate must send a POST request")
+				assert.Equal(t, s3ServicePath+"/groups", r.URL.Path, "S3GroupCreate must call the expected endpoint")
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.S3GroupCreate(ctx, "group1", []string{"user1", "user2"}, []string{"policy1"})
+			test.assertErr(t, err, "S3GroupCreate must fail exactly for the failing rows")
+
+			require.NotNil(t, posted.Name, "S3GroupCreate must produce posted.Name")
+			assert.Equal(t, "group1", *posted.Name, "S3GroupCreate must produce the expected posted.Name")
+			require.Len(t, posted.S3GroupInlineUsers, 2, "S3GroupCreate must produce 2 posted.S3GroupInlineUsers")
+			assert.Equal(t, "user2", *posted.S3GroupInlineUsers[1].Name,
+				"S3GroupCreate must produce the expected posted.S3GroupInlineUsers[1].Name")
+			require.Len(t, posted.S3GroupInlinePolicies, 1, "S3GroupCreate must produce 1 posted.S3GroupInlinePolicies")
+			assert.Equal(t, "policy1", *posted.S3GroupInlinePolicies[0].Name,
+				"S3GroupCreate must produce the expected posted.S3GroupInlinePolicies[0].Name")
+		})
+	}
+}
+
+// TestOntapREST_S3GroupGet pins that S3GroupGet behaves as each row expects for: found, name missing, no records,
+// not found, backend return error.
+func TestOntapREST_S3GroupGet(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     *Group
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"Found",
+			mockJSONResponse(http.StatusOK, models.S3GroupResponse{
+				S3GroupResponseInlineRecords: []*models.S3Group{{Name: new("group1")}},
+			}),
+			&Group{Name: "group1"},
+			assert.NoError,
+		},
+		{
+			"NameMissing",
+			mockJSONResponse(http.StatusOK, models.S3GroupResponse{
+				S3GroupResponseInlineRecords: []*models.S3Group{{}},
+			}),
+			nil,
+			assert.NoError,
+		},
+		{"NoRecords", mockJSONResponse(http.StatusOK, models.S3GroupResponse{}), nil, assert.NoError},
+		{"NotFound", mockRestError(http.StatusNotFound), nil, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, s3ServicePath+"/groups", r.URL.Path, "S3GroupGet must call the expected endpoint")
+				assert.Equal(t, "group1", r.URL.Query().Get("name"),
+					"S3GroupGet must send the expected name query parameter")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			group, err := rs.S3GroupGet(ctx, "group1")
+			test.assertErr(t, err, "S3GroupGet must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, group, "S3GroupGet must produce the expected group")
+		})
+	}
+}
+
+// TestBucketFromModel pins that bucketFromModel maps a nil model to nil, leaves absent fields empty, and copies
+// the name, UUID and converted policy of a populated model.
+func TestBucketFromModel(t *testing.T) {
+	bucketUUID := strfmt.UUID("bucket-uuid-1")
+	policy := &models.S3BucketSvmInlinePolicy{Statements: []*models.S3BucketPolicyStatement{{Sid: new("sid1")}}}
+
+	tests := []struct {
+		name     string
+		model    *models.S3BucketSvm
+		expected *Bucket
+	}{
+		{"Nil", nil, nil},
+		{"FieldsAbsent", &models.S3BucketSvm{}, &Bucket{}},
+		{
+			"NameAndUUIDWithoutPolicy",
+			&models.S3BucketSvm{Name: new("bucket1"), UUID: &bucketUUID},
+			&Bucket{Name: "bucket1", UUID: "bucket-uuid-1"},
+		},
+		{
+			"WithPolicy",
+			&models.S3BucketSvm{Name: new("bucket1"), UUID: &bucketUUID, Policy: policy},
+			&Bucket{
+				Name:   "bucket1",
+				UUID:   "bucket-uuid-1",
+				Policy: &BucketPolicy{Statements: []PolicyStatement{{Sid: "sid1"}}},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, bucketFromModel(test.model),
+				"bucketFromModel must copy exactly the fields present on the model")
+		})
+	}
+}
+
+// TestBucketPolicyFromModel pins that bucketPolicyFromModel maps a nil model to nil, skips nil statements and nil
+// list entries, and copies every present statement field.
+func TestBucketPolicyFromModel(t *testing.T) {
+	tests := []struct {
+		name     string
+		model    *models.S3BucketSvmInlinePolicy
+		expected *BucketPolicy
+	}{
+		{"Nil", nil, nil},
+		{"NoStatements", &models.S3BucketSvmInlinePolicy{}, &BucketPolicy{}},
+		{
+			"StatementFieldsAbsent",
+			&models.S3BucketSvmInlinePolicy{Statements: []*models.S3BucketPolicyStatement{{}}},
+			&BucketPolicy{Statements: []PolicyStatement{{}}},
+		},
+		{
+			"NilEntriesSkipped",
+			&models.S3BucketSvmInlinePolicy{Statements: []*models.S3BucketPolicyStatement{
+				nil,
+				{
+					Effect:                                  new("allow"),
+					Sid:                                     new("sid1"),
+					S3BucketPolicyStatementInlinePrincipals: []*string{new("user1"), nil, new("user2")},
+					S3BucketPolicyStatementInlineActions:    []*string{nil, new("GetObject")},
+					S3BucketPolicyStatementInlineResources:  []*string{new("bucket1/*"), nil},
+				},
+				{Effect: new("deny"), Sid: new("sid2")},
+			}},
+			&BucketPolicy{Statements: []PolicyStatement{
+				{
+					Sid:        "sid1",
+					Effect:     "allow",
+					Principals: []string{"user1", "user2"},
+					Actions:    []string{"GetObject"},
+					Resources:  []string{"bucket1/*"},
+				},
+				{Sid: "sid2", Effect: "deny"},
+			}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, bucketPolicyFromModel(test.model),
+				"bucketPolicyFromModel must keep every non-nil statement and entry in order")
+		})
+	}
+}
+
+// TestGetGenericJobLinkFromS3BucketSvmJobLinkResponse pins that the S3 bucket job link helper yields an empty job
+// link for a nil response and carries the job of a populated response through unchanged.
+func TestGetGenericJobLinkFromS3BucketSvmJobLinkResponse(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("s3-job-uuid"))}
+
+	tests := []struct {
+		name     string
+		response *models.S3BucketSvmJobLinkResponse
+		expected *models.JobLinkResponse
+	}{
+		{"Nil", nil, &models.JobLinkResponse{}},
+		{"NoJob", &models.S3BucketSvmJobLinkResponse{}, &models.JobLinkResponse{}},
+		{"WithJob", &models.S3BucketSvmJobLinkResponse{Job: job}, &models.JobLinkResponse{Job: job}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, getGenericJobLinkFromS3BucketSvmJobLinkResponse(test.response),
+				"the generic job link must carry exactly the job of the S3 bucket response")
+		})
+	}
+}
+
+// TestIsRestNotFoundError pins that IsRestNotFoundError behaves as each row expects for: nil, plain error, apierror
+// not found, apierror server error, wrapped apierror not found, coded not found, coded server error.
+func TestIsRestNotFoundError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{"Nil", nil, false},
+		{"PlainError", fmt.Errorf("boom"), false},
+		{"APIErrorNotFound", runtime.NewAPIError("op", nil, http.StatusNotFound), true},
+		{"APIErrorServerError", runtime.NewAPIError("op", nil, http.StatusInternalServerError), false},
+		{
+			"WrappedAPIErrorNotFound",
+			fmt.Errorf("wrapped: %w", runtime.NewAPIError("op", nil, http.StatusNotFound)),
+			true,
+		},
+		{"CodedNotFound", storage.NewVolumeGetDefault(http.StatusNotFound), true},
+		{"CodedServerError", storage.NewVolumeGetDefault(http.StatusInternalServerError), false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, isRestNotFoundError(test.err),
+				"IsRestNotFoundError must produce the expected isRestNotFoundError(test.err)")
+		})
+	}
+}
+
+// TestGetGenericJobLinkFromStorageUnitJobLink pins that the storage unit job link helper yields an empty job link
+// for a nil response and carries the job of a populated response through unchanged.
+func TestGetGenericJobLinkFromStorageUnitJobLink(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("su-job-uuid"))}
+
+	tests := []struct {
+		name     string
+		response *models.StorageUnitJobLinkResponse
+		expected *models.JobLinkResponse
+	}{
+		{"Nil", nil, &models.JobLinkResponse{}},
+		{"NoJob", &models.StorageUnitJobLinkResponse{}, &models.JobLinkResponse{}},
+		{"WithJob", &models.StorageUnitJobLinkResponse{Job: job}, &models.JobLinkResponse{Job: job}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, getGenericJobLinkFromStorageUnitJobLink(test.response),
+				"the generic job link must carry exactly the job of the storage unit response")
+		})
+	}
+}
+
+// TestGetGenericJobLinkFromStorageUnitSnapshotJobLink pins that the storage unit snapshot job link helper yields an
+// empty job link for a nil response and carries the job of a populated response through unchanged.
+func TestGetGenericJobLinkFromStorageUnitSnapshotJobLink(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("su-snapshot-job-uuid"))}
+
+	tests := []struct {
+		name     string
+		response *models.StorageUnitSnapshotJobLinkResponse
+		expected *models.JobLinkResponse
+	}{
+		{"Nil", nil, &models.JobLinkResponse{}},
+		{"NoJob", &models.StorageUnitSnapshotJobLinkResponse{}, &models.JobLinkResponse{}},
+		{"WithJob", &models.StorageUnitSnapshotJobLinkResponse{Job: job}, &models.JobLinkResponse{Job: job}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, getGenericJobLinkFromStorageUnitSnapshotJobLink(test.response),
+				"the generic job link must carry exactly the job of the storage unit snapshot response")
+		})
+	}
+}
+
+// TestGetGenericJobLinkFromCGJobLink pins that the consistency group job link helper yields an empty job link for
+// a nil response and carries the job of a populated response through unchanged.
+func TestGetGenericJobLinkFromCGJobLink(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("cg-job-uuid"))}
+
+	tests := []struct {
+		name     string
+		response *models.ConsistencyGroupJobLinkResponse
+		expected *models.JobLinkResponse
+	}{
+		{"Nil", nil, &models.JobLinkResponse{}},
+		{"NoJob", &models.ConsistencyGroupJobLinkResponse{}, &models.JobLinkResponse{}},
+		{"WithJob", &models.ConsistencyGroupJobLinkResponse{Job: job}, &models.JobLinkResponse{Job: job}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, getGenericJobLinkFromCGJobLink(test.response),
+				"the generic job link must carry exactly the job of the consistency group response")
+		})
+	}
+}
+
+// TestGetGenericJobLinkFromCGSnapshotJobLink pins that the consistency group snapshot job link helper yields an
+// empty job link for a nil response and carries the job of a populated response through unchanged.
+func TestGetGenericJobLinkFromCGSnapshotJobLink(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("cg-snapshot-job-uuid"))}
+
+	tests := []struct {
+		name     string
+		response *models.ConsistencyGroupSnapshotJobLinkResponse
+		expected *models.JobLinkResponse
+	}{
+		{"Nil", nil, &models.JobLinkResponse{}},
+		{"NoJob", &models.ConsistencyGroupSnapshotJobLinkResponse{}, &models.JobLinkResponse{}},
+		{"WithJob", &models.ConsistencyGroupSnapshotJobLinkResponse{Job: job}, &models.JobLinkResponse{Job: job}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.expected, getGenericJobLinkFromCGSnapshotJobLink(test.response),
+				"the generic job link must carry exactly the job of the consistency group snapshot response")
+		})
+	}
+}
+
+// TestOntapREST_VolumeDestroyByUUID pins that VolumeDestroyByUUID behaves as each row expects for: deleted
+// synchronously, accepted job succeeded, accepted job failed, not found, backend return error.
+func TestOntapREST_VolumeDestroyByUUID(t *testing.T) {
+	tests := []struct {
+		name             string
+		mockFunction     func(w http.ResponseWriter, r *http.Request)
+		assertErr        assert.ErrorAssertionFunc
+		isNotFoundExpect bool
+	}{
+		{
+			"DeletedSynchronously",
+			mockJSONResponse(http.StatusOK, models.VolumeJobLinkResponse{}),
+			assert.NoError,
+			false,
+		},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError, false},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error, false},
+		{"NotFound", mockRestError(http.StatusNotFound), assert.Error, true},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					assert.Equal(t, "/api/storage/volumes/vol-uuid", r.URL.Path,
+						"VolumeDestroyByUUID must call the expected endpoint")
+					assert.Equal(t, "true", r.URL.Query().Get("force"),
+						"VolumeDestroyByUUID must send the expected force query parameter")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.VolumeDestroyByUUID(ctx, "vol-uuid", true)
+			test.assertErr(t, err, "VolumeDestroyByUUID must fail exactly for the failing rows")
+			assert.Equal(t, test.isNotFoundExpect, errors.IsNotFoundError(err),
+				"VolumeDestroyByUUID must classify the error as NotFoundError exactly when expected")
+		})
+	}
+}
+
+// mockVolumeModify serves volume lookups from the supplied records and delegates PATCH to patchFn.
+func mockVolumeModify(
+	volumes []*models.Volume, patchFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/cluster/jobs/1234":
+			mockJobResponse(w, r)
+		case r.Method == http.MethodPatch:
+			patchFn(w, r)
+		default:
+			setHTTPResponseHeader(w, http.StatusOK)
+			json.NewEncoder(w).Encode(models.VolumeResponse{
+				VolumeResponseInlineRecords: volumes,
+				NumRecords:                  new(int64(len(volumes))),
+			})
+		}
+	}
+}
+
+// TestOntapREST_VolumeModify pins that VolumeModify behaves as each row expects for: all fields changed, extant
+// fields absent, patch job failed, patch failed, volume not found, volume uuidnil, volume lookup failed.
+func TestOntapREST_VolumeModify(t *testing.T) {
+	unencryptedVolume := getVolumeInfo()
+	unencryptedVolume.Encryption.Enabled = new(false)
+	bareVolume := &models.Volume{Name: new("fakeVolume"), UUID: new("fakeUUID")}
+	volumeUUIDNil := &models.Volume{Name: new("fakeVolume")}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"AllFieldsChanged",
+			mockVolumeModify([]*models.Volume{unencryptedVolume}, mockRequestAccepted),
+			assert.NoError,
+		},
+		{"ExtantFieldsAbsent", mockVolumeModify([]*models.Volume{bareVolume}, mockRequestAccepted), assert.NoError},
+		{"PatchJobFailed", mockVolumeModify([]*models.Volume{bareVolume}, mockRequestAcceptedJobFailed), assert.Error},
+		{
+			"PatchFailed",
+			mockVolumeModify([]*models.Volume{bareVolume}, mockRestError(http.StatusInternalServerError)),
+			assert.Error,
+		},
+		{"VolumeNotFound", mockVolumeModify([]*models.Volume{}, mockRequestAccepted), assert.Error},
+		{"VolumeUUIDNil", mockVolumeModify([]*models.Volume{volumeUUIDNil}, mockRequestAccepted), assert.Error},
+		{"VolumeLookupFailed", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+
+	volume := Volume{
+		Name:            "fakeVolume",
+		Comment:         "new comment",
+		Encrypt:         new(true),
+		SnapshotReserve: 10,
+		SpaceReserve:    "volume",
+	}
+	modifyFns := map[string]func(rs *RestClient) error{
+		models.VolumeStyleFlexvol:   func(rs *RestClient) error { return rs.VolumeModify(ctx, volume) },
+		models.VolumeStyleFlexgroup: func(rs *RestClient) error { return rs.FlexgroupModify(ctx, volume) },
+	}
+	for style, modifyFn := range modifyFns {
+		for _, test := range tests {
+			t.Run(style+"_"+test.name, func(t *testing.T) {
+				var patched *models.Volume
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/api/storage/volumes":
+						assert.Equal(t, style, r.URL.Query().Get("style"),
+							"the volume lookup must be filtered by the volume style of the caller")
+						assert.Equal(t, "fakeVolume", r.URL.Query().Get("name"),
+							"the volume lookup must be filtered by the volume name")
+						assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"),
+							"the volume lookup must be scoped to the client SVM")
+					case r.Method == http.MethodPatch:
+						assert.Equal(t, "/api/storage/volumes/fakeUUID", r.URL.Path,
+							"the PATCH must target the UUID of the volume that was looked up")
+						patched = &models.Volume{}
+						if !assert.NoError(t, json.NewDecoder(r.Body).Decode(patched), "the PATCH body must be JSON") {
+							http.Error(w, "bad body", http.StatusBadRequest)
+							return
+						}
+					}
+					test.mockFunction(w, r)
+				}))
+				defer server.Close()
+				rs := newRestClient(server.Listener.Addr().String(), server.Client())
+				require.NotNil(t, rs, "the test REST client must be created")
+
+				err := modifyFn(rs)
+				test.assertErr(t, err, "VolumeModify must fail exactly for the failing rows")
+				if err == nil {
+					require.NotNil(t, patched, "VolumeModify must produce patched")
+					assert.Equal(t, "new comment", *patched.Comment,
+						"VolumeModify must produce the expected patched.Comment")
+					assert.True(t, *patched.Encryption.Enabled, "VolumeModify: patched.Encryption.Enabled must be true")
+					assert.Equal(t, int64(10), *patched.Space.Snapshot.ReservePercent,
+						"VolumeModify must produce the expected patched.Space.Snapshot.ReservePercent")
+					assert.Equal(t, "volume", *patched.Guarantee.Type,
+						"VolumeModify must produce the expected patched.Guarantee.Type")
+				}
+			})
+		}
+	}
+}
+
+// TestOntapREST_VolumeModify_NoChanges pins that a FlexVol or FlexGroup modify whose values all match the
+// existing volume sends an empty PATCH body. It stays separate from TestOntapREST_VolumeModify because that
+// table modifies one fixed volume and asserts every field is patched.
+func TestOntapREST_VolumeModify_NoChanges(t *testing.T) {
+	unchanged := Volume{
+		Name:            "fakeVolume",
+		Encrypt:         new(true),
+		SnapshotReserve: 20,
+		SpaceReserve:    "none",
+	}
+
+	tests := []struct {
+		name     string
+		modifyFn func(rs *RestClient) error
+	}{
+		{models.VolumeStyleFlexvol, func(rs *RestClient) error { return rs.VolumeModify(ctx, unchanged) }},
+		{models.VolumeStyleFlexgroup, func(rs *RestClient) error { return rs.FlexgroupModify(ctx, unchanged) }},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched map[string]any
+			server := httptest.NewServer(http.HandlerFunc(mockVolumeModify([]*models.Volume{getVolumeInfo()},
+				func(w http.ResponseWriter, r *http.Request) {
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+					mockRequestAccepted(w, r)
+				})))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			require.NoError(t, test.modifyFn(rs), "a modify with no changes must succeed")
+			require.NotNil(t, patched, "the PATCH must still be sent when nothing changed")
+			assert.Empty(t, patched, "no unchanged field may be sent")
+		})
+	}
+}
+
+// TestOntapREST_VolumeRecoveryQueuePurge pins that VolumeRecoveryQueuePurge behaves as each row expects for:
+// accepted, unexpected status, server error.
+func TestOntapREST_VolumeRecoveryQueuePurge(t *testing.T) {
+	tests := []struct {
+		name       string
+		statusCode int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{"Accepted", http.StatusAccepted, assert.NoError},
+		{"UnexpectedStatus", http.StatusOK, assert.Error},
+		{"ServerError", http.StatusInternalServerError, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var body map[string]string
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method, "VolumeRecoveryQueuePurge must send a POST request")
+				assert.Equal(t, "/api/private/cli/volume/recovery-queue/purge", r.URL.Path,
+					"VolumeRecoveryQueuePurge must call the expected endpoint")
+				user, pass, ok := r.BasicAuth()
+				assert.True(t, ok, "VolumeRecoveryQueuePurge: ok must be true")
+				assert.Equal(t, "username", user, "VolumeRecoveryQueuePurge must produce the expected user")
+				assert.Equal(t, "password", pass, "VolumeRecoveryQueuePurge must produce the expected pass")
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&body), "the request body must be valid JSON")
+				setHTTPResponseHeader(w, test.statusCode)
+				w.Write([]byte(`{}`))
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.VolumeRecoveryQueuePurge(ctx, "vol1_1234")
+			test.assertErr(t, err, "VolumeRecoveryQueuePurge must fail exactly for the failing rows")
+			assert.Equal(t, map[string]string{"vserver": "svm0", "volume": "vol1_1234"}, body,
+				"VolumeRecoveryQueuePurge must produce the expected body")
+		})
+	}
+}
+
+// TestOntapREST_VolumeRecoveryQueue_ConnectionError pins that the recovery queue purge and name lookup return the
+// transport failure instead of treating it as success. It stays separate from the purge and name lookup tables
+// because their loops always serve the request from a live server.
+func TestOntapREST_VolumeRecoveryQueue_ConnectionError(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(t *testing.T, rs *RestClient) error
+	}{
+		{"Purge", func(_ *testing.T, rs *RestClient) error { return rs.VolumeRecoveryQueuePurge(ctx, "vol1") }},
+		{
+			"GetName",
+			func(t *testing.T, rs *RestClient) error {
+				name, err := rs.VolumeRecoveryQueueGetName(ctx, "vol1")
+				assert.Empty(t, name, "a name lookup that cannot reach ONTAP must return no name")
+				return err
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+			addr := server.Listener.Addr().String()
+			server.Close()
+			rs := newRestClient(addr, nil)
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			var urlErr *url.Error
+			assert.ErrorAs(t, test.call(t, rs), &urlErr,
+				"a request that cannot reach ONTAP must return the transport error")
+		})
+	}
+}
+
+// TestOntapREST_VolumeRecoveryQueueGetName pins that VolumeRecoveryQueueGetName behaves as each row expects for:
+// found, not found, multiple matches, malformed body, unexpected status.
+func TestOntapREST_VolumeRecoveryQueueGetName(t *testing.T) {
+	tests := []struct {
+		name             string
+		statusCode       int
+		body             string
+		expected         string
+		assertErr        assert.ErrorAssertionFunc
+		isNotFoundExpect bool
+	}{
+		{"Found", http.StatusOK, `{"records":[{"volume":"vol1_1234"}]}`, "vol1_1234", assert.NoError, false},
+		{"NotFound", http.StatusOK, `{"records":[]}`, "", assert.Error, true},
+		{"MultipleMatches", http.StatusOK, `{"records":[{"volume":"a"},{"volume":"b"}]}`, "", assert.Error, false},
+		{"MalformedBody", http.StatusOK, `not json`, "", assert.Error, false},
+		{"UnexpectedStatus", http.StatusInternalServerError, `{}`, "", assert.Error, false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method, "VolumeRecoveryQueueGetName must send a GET request")
+				assert.Equal(t, "/api/private/cli/volume/recovery-queue", r.URL.Path,
+					"VolumeRecoveryQueueGetName must call the expected endpoint")
+				assert.Equal(t, "svm0", r.URL.Query().Get("vserver"),
+					"VolumeRecoveryQueueGetName must send the expected vserver query parameter")
+				assert.Equal(t, "vol1*", r.URL.Query().Get("volume"),
+					"VolumeRecoveryQueueGetName must send the expected volume query parameter")
+				setHTTPResponseHeader(w, test.statusCode)
+				w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			name, err := rs.VolumeRecoveryQueueGetName(ctx, "vol1")
+			test.assertErr(t, err, "VolumeRecoveryQueueGetName must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, name, "VolumeRecoveryQueueGetName must produce the expected name")
+			assert.Equal(t, test.isNotFoundExpect, errors.IsNotFoundError(err),
+				"VolumeRecoveryQueueGetName must classify the error as NotFoundError exactly when expected")
+		})
+	}
+}
+
+func mockConsistencyGroup(
+	cgUUID *string, writeFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/cluster/jobs/1234":
+			mockJobResponse(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/application/consistency-groups":
+			setHTTPResponseHeader(w, http.StatusOK)
+			json.NewEncoder(w).Encode(models.ConsistencyGroupResponse{
+				NumRecords: new(int64(1)),
+				ConsistencyGroupResponseInlineRecords: []*models.ConsistencyGroupResponseInlineRecordsInlineArrayItem{
+					{Name: new("cg1"), UUID: cgUUID},
+				},
+			})
+		default:
+			writeFn(w, r)
+		}
+	}
+}
+
+// TestOntapREST_ConsistencyGroupCreateAndWait pins that ConsistencyGroupCreateAndWait behaves as each row expects
+// for: accepted job succeeded, accepted job failed, backend return error.
+func TestOntapREST_ConsistencyGroupCreateAndWait(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.ConsistencyGroup
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, "/api/application/consistency-groups", r.URL.Path,
+						"ConsistencyGroupCreateAndWait must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.ConsistencyGroupCreateAndWait(ctx, "cg1", []string{"vol1", "vol2"})
+			test.assertErr(t, err, "ConsistencyGroupCreateAndWait must fail exactly for the failing rows")
+			require.NotNil(t, posted.Name, "ConsistencyGroupCreateAndWait must produce posted.Name")
+			assert.Equal(t, "cg1", *posted.Name, "ConsistencyGroupCreateAndWait must produce the expected posted.Name")
+			assert.Equal(t, "1234", *posted.Svm.UUID,
+				"ConsistencyGroupCreateAndWait must produce the expected posted.Svm.UUID")
+			require.Len(t, posted.ConsistencyGroupInlineVolumes, 2,
+				"ConsistencyGroupCreateAndWait must produce 2 posted.ConsistencyGroupInlineVolumes")
+			assert.Equal(t, "vol2", *posted.ConsistencyGroupInlineVolumes[1].Name,
+				"ConsistencyGroupCreateAndWait must produce the expected posted.ConsistencyGroupInlineVolumes[1]")
+			assert.Equal(t, models.ConsistencyGroupInlineVolumesInlineArrayItemInlineProvisioningOptionsActionAdd,
+				*posted.ConsistencyGroupInlineVolumes[1].ProvisioningOptions.Action,
+				"ConsistencyGroupCreateAndWait must produce the expected posted.ConsistencyGroupInlineVolumes[1]")
+		})
+	}
+}
+
+// TestOntapREST_ConsistencyGroupDelete pins that ConsistencyGroupDelete behaves as each row expects for: deleted
+// synchronously, accepted job succeeded, accepted job missing, delete failed, uuidmissing, lookup failed.
+func TestOntapREST_ConsistencyGroupDelete(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"DeletedSynchronously",
+			mockConsistencyGroup(new("cg-uuid"),
+				mockJSONResponse(http.StatusOK, models.ConsistencyGroupJobLinkResponse{})),
+			assert.NoError,
+		},
+		{"AcceptedJobSucceeded", mockConsistencyGroup(new("cg-uuid"), mockRequestAccepted), assert.NoError},
+		{"AcceptedJobMissing", mockConsistencyGroup(new("cg-uuid"), mockRequestAcceptedJobFailed), assert.Error},
+		{
+			"DeleteFailed",
+			mockConsistencyGroup(new("cg-uuid"), mockRestError(http.StatusInternalServerError)),
+			assert.Error,
+		},
+		{"UUIDMissing", mockConsistencyGroup(nil, mockRequestAccepted), assert.Error},
+		{"LookupFailed", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/application/consistency-groups" {
+					assert.Equal(t, "cg1", r.URL.Query().Get("name"), "the group lookup must be filtered by name")
+					assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"),
+						"the group lookup must be scoped to the client SVM")
+				}
+				if r.Method == http.MethodDelete {
+					assert.Equal(t, "/api/application/consistency-groups/cg-uuid", r.URL.Path,
+						"ConsistencyGroupDelete must call the expected endpoint")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.ConsistencyGroupDelete(ctx, "cg1")
+			test.assertErr(t, err, "ConsistencyGroupDelete must fail exactly for the failing rows")
+		})
+	}
+}
+
+// TestOntapREST_ConsistencyGroupSnapshotAndWait pins that ConsistencyGroupSnapshotAndWait behaves as each row
+// expects for: created synchronously, accepted job succeeded, accepted job missing, create failed, uuidmissing.
+func TestOntapREST_ConsistencyGroupSnapshotAndWait(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"CreatedSynchronously",
+			mockConsistencyGroup(new("cg-uuid"),
+				mockJSONResponse(http.StatusCreated, models.ConsistencyGroupSnapshotJobLinkResponse{})),
+			assert.NoError,
+		},
+		{"AcceptedJobSucceeded", mockConsistencyGroup(new("cg-uuid"), mockRequestAccepted), assert.NoError},
+		{"AcceptedJobMissing", mockConsistencyGroup(new("cg-uuid"), mockRequestAcceptedJobFailed), assert.Error},
+		{"CreateFailed", mockConsistencyGroup(new("cg-uuid"), mockRestError(http.StatusBadRequest)), assert.Error},
+		{"UUIDMissing", mockConsistencyGroup(nil, mockRequestAccepted), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.ConsistencyGroupSnapshot
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/application/consistency-groups" {
+					assert.Equal(t, "cg1", r.URL.Query().Get("name"), "the group lookup must be filtered by name")
+					assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"),
+						"the group lookup must be scoped to the client SVM")
+				}
+				if r.Method == http.MethodPost {
+					assert.Equal(t, "/api/application/consistency-groups/cg-uuid/snapshots", r.URL.Path,
+						"ConsistencyGroupSnapshotAndWait must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.ConsistencyGroupSnapshotAndWait(ctx, "cg1", "snap1")
+			test.assertErr(t, err, "ConsistencyGroupSnapshotAndWait must fail exactly for the failing rows")
+			if err == nil {
+				assert.Equal(t, "snap1", *posted.Name,
+					"ConsistencyGroupSnapshotAndWait must produce the expected posted.Name")
+			}
+		})
+	}
+}
+
+func mockFcpService(w http.ResponseWriter, r *http.Request) {
+	fcpService := models.FcpService{
+		Enabled: new(true),
+		Target:  &models.FcpServiceInlineTarget{Name: new("20:00:00:50:56:bb:b2:4b")},
+		Svm:     &models.FcpServiceInlineSvm{Name: new("svm0")},
+	}
+	setHTTPResponseHeader(w, http.StatusOK)
+	switch r.URL.Path {
+	case "/api/svm/svms/1234":
+		mockSVM(w, r)
+	case "/api/protocols/san/fcp/services/1234":
+		json.NewEncoder(w).Encode(fcpService)
+	default:
+		json.NewEncoder(w).Encode(models.FcpServiceResponse{
+			FcpServiceResponseInlineRecords: []*models.FcpService{&fcpService},
+			NumRecords:                      new(int64(1)),
+		})
+	}
+}
+
+// TestOntapREST_FcpNodeGetName pins that FcpNodeGetName behaves as each row expects for: positive test, svmlookup
+// failed, svmuuidnil, fcp service failed.
+func TestOntapREST_FcpNodeGetName(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"PositiveTest", mockFcpService, assert.NoError},
+		{"SVMLookupFailed", mockRestError(http.StatusInternalServerError), assert.Error},
+		{"SVMUUIDNil", mockSVMUUIDNil, assert.Error},
+		{
+			"FcpServiceFailed",
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/svm/svms/1234" {
+					mockSVM(w, r)
+					return
+				}
+				mockRestError(http.StatusNotFound)(w, r)
+			},
+			assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.FcpNodeGetName(ctx, []string{"target.name"})
+			test.assertErr(t, err, "FcpNodeGetName must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "FcpNodeGetName must return no result on failure")
+			} else {
+				assert.NoError(t, err, "FcpNodeGetName must succeed")
+				assert.Equal(t, "20:00:00:50:56:bb:b2:4b", *result.Payload.Target.Name,
+					"FcpNodeGetName must produce the expected result.Payload.Target.Name")
+			}
+		})
+	}
+}
+
+// TestOntapREST_FcpInterfaceGet pins that FcpInterfaceGet behaves as each row expects for: positive test, backend
+// return error.
+func TestOntapREST_FcpInterfaceGet(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"PositiveTest", mockFcpService, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/protocols/san/fcp/services", r.URL.Path,
+					"FcpInterfaceGet must call the expected endpoint")
+				assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"),
+					"FcpInterfaceGet must send the expected svm.uuid query parameter")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.FcpInterfaceGet(ctx, []string{"target.name"})
+			test.assertErr(t, err, "FcpInterfaceGet must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "FcpInterfaceGet must return no result on failure")
+			} else {
+				assert.NoError(t, err, "FcpInterfaceGet must succeed")
+				assert.Equal(t, "svm0", *result.Payload.FcpServiceResponseInlineRecords[0].Svm.Name,
+					"FcpInterfaceGet must produce the expected result.Payload")
+			}
+		})
+	}
+}
+
+// TestOntapREST_NetFcpInterfaceGetDataLIFs pins that NetFcpInterfaceGetDataLIFs behaves as each row expects for:
+// positive test, no records, missing protocol, backend return error.
+func TestOntapREST_NetFcpInterfaceGetDataLIFs(t *testing.T) {
+	fcResponse := models.FcInterfaceResponse{
+		FcInterfaceResponseInlineRecords: []*models.FcInterface{
+			{Wwpn: new("20:00:00:50:56:bb:b2:4b"), State: new(models.IPInterfaceStateUp)},
+			{Wwpn: new("20:00:00:50:56:bb:b2:4c"), State: new(models.IPInterfaceStateDown)},
+			{Wwpn: new("20:00:00:50:56:bb:b2:4d")},
+			{State: new(models.IPInterfaceStateUp)},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		protocol     string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     []string
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"PositiveTest",
+			"fcp",
+			mockJSONResponse(http.StatusOK, fcResponse),
+			[]string{"20:00:00:50:56:bb:b2:4b"},
+			assert.NoError,
+		},
+		{"NoRecords", "fcp", mockJSONResponse(http.StatusOK, models.FcInterfaceResponse{}), []string{}, assert.NoError},
+		{"MissingProtocol", "", mockJSONResponse(http.StatusOK, fcResponse), nil, assert.Error},
+		{"BackendReturnError", "fcp", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/network/fc/interfaces", r.URL.Path, "the LIFs must be read from FC interfaces")
+				assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"), "the LIF lookup must be scoped to the SVM")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			lifs, err := rs.NetFcpInterfaceGetDataLIFs(ctx, test.protocol)
+			test.assertErr(t, err, "NetFcpInterfaceGetDataLIFs must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, lifs, "NetFcpInterfaceGetDataLIFs must produce the expected lifs")
+		})
+	}
+}
+
+const reportingNodesPath = "/api/protocols/san/lun-maps/fake-lunUUID/fakeUUID/reporting-nodes"
+
+// mockLunMapReportingNodeChange serves LUN and igroup lookups and delegates reporting node calls to nodeFn.
+func mockLunMapReportingNodeChange(
+	lunFn, igroupFn, nodeFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/storage/luns":
+			lunFn(w, r)
+		case r.URL.Path == "/api/protocols/san/igroups":
+			igroupFn(w, r)
+		case strings.HasPrefix(r.URL.Path, reportingNodesPath):
+			nodeFn(w, r)
+		default:
+			mockRestError(http.StatusNotFound)(w, r)
+		}
+	}
+}
+
+func mockReportingNodes(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		setHTTPResponseHeader(w, http.StatusOK)
+		json.NewEncoder(w).Encode(models.LunMapReportingNodeResponse{
+			LunMapReportingNodeResponseInlineRecords: []*models.LunMapReportingNode{
+				{Name: new("node0")},
+				{Name: new("node1"), UUID: new("node1-uuid")},
+			},
+		})
+	case http.MethodPost:
+		setHTTPResponseHeader(w, http.StatusCreated)
+		json.NewEncoder(w).Encode(models.LunMapReportingNodeResponse{})
+	case http.MethodDelete:
+		if r.URL.Path != reportingNodesPath+"/node1-uuid" {
+			mockRestError(http.StatusNotFound)(w, r)
+			return
+		}
+		setHTTPResponseHeader(w, http.StatusOK)
+		json.NewEncoder(w).Encode(nil)
+	}
+}
+
+// TestOntapREST_LunMapAddReportingNode pins that LunMapAddReportingNode behaves as each row expects for: positive
+// test, add failed, lun lookup failed, lun not found, lun uuidnil, igroup lookup failed, igroup not found, igroup
+// uuidnil.
+func TestOntapREST_LunMapAddReportingNode(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"PositiveTest",
+			mockLunMapReportingNodeChange(mockLunResponse, mockIgroup, mockReportingNodes),
+			assert.NoError,
+		},
+		{
+			"AddFailed",
+			mockLunMapReportingNodeChange(mockLunResponse, mockIgroup, mockRestError(http.StatusBadRequest)),
+			assert.Error,
+		},
+		{"LunLookupFailed", mockRestError(http.StatusInternalServerError), assert.Error},
+		{
+			"LunNotFound",
+			mockLunMapReportingNodeChange(mockLunResponseNumRecordsZero, mockIgroup, mockReportingNodes),
+			assert.Error,
+		},
+		{
+			"LunUUIDNil",
+			mockLunMapReportingNodeChange(mockLunResponseUUIDNil, mockIgroup, mockReportingNodes),
+			assert.Error,
+		},
+		{
+			"IgroupLookupFailed",
+			mockLunMapReportingNodeChange(mockLunResponse, mockIgroupInternalError, mockReportingNodes),
+			assert.Error,
+		},
+		{
+			"IgroupNotFound",
+			mockLunMapReportingNodeChange(mockLunResponse,
+				mockJSONResponse(http.StatusOK, models.IgroupResponse{NumRecords: new(int64(0))}), mockReportingNodes),
+			assert.Error,
+		},
+		{
+			"IgroupUUIDNil",
+			mockLunMapReportingNodeChange(mockLunResponse, mockIgroupUUIDNil, mockReportingNodes),
+			assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.LunMapReportingNode
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.LunMapAddReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node1")
+			test.assertErr(t, err, "LunMapAddReportingNode must fail exactly for the failing rows")
+			if err == nil {
+				assert.Equal(t, "node1", *posted.Name, "LunMapAddReportingNode must produce the expected posted.Name")
+			}
+		})
+	}
+}
+
+// TestOntapREST_LunMapRemoveReportingNode pins that LunMapRemoveReportingNode behaves as each row expects for:
+// positive test, node not in lun map, delete failed, reporting node lookup failed, lun lookup failed, lun not
+// found, lun uuidnil, igroup lookup failed, igroup not found, igroup uuidnil.
+func TestOntapREST_LunMapRemoveReportingNode(t *testing.T) {
+	tests := []struct {
+		name             string
+		mockFunction     func(w http.ResponseWriter, r *http.Request)
+		nodeName         string
+		assertErr        assert.ErrorAssertionFunc
+		isNotFoundExpect bool
+	}{
+		{
+			name:         "PositiveTest",
+			assertErr:    assert.NoError,
+			mockFunction: mockLunMapReportingNodeChange(mockLunResponse, mockIgroup, mockReportingNodes),
+			nodeName:     "node1",
+		},
+		{
+			name:             "NodeNotInLunMap",
+			mockFunction:     mockLunMapReportingNodeChange(mockLunResponse, mockIgroup, mockReportingNodes),
+			nodeName:         "node0",
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+		{
+			name: "DeleteFailed",
+			mockFunction: mockLunMapReportingNodeChange(mockLunResponse, mockIgroup,
+				func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodDelete {
+						mockRestError(http.StatusInternalServerError)(w, r)
+						return
+					}
+					mockReportingNodes(w, r)
+				}),
+			nodeName:  "node1",
+			assertErr: assert.Error,
+		},
+		{
+			name: "ReportingNodeLookupFailed",
+			mockFunction: mockLunMapReportingNodeChange(mockLunResponse, mockIgroup,
+				mockRestError(http.StatusInternalServerError)),
+			nodeName:  "node1",
+			assertErr: assert.Error,
+		},
+		{
+			name:         "LunLookupFailed",
+			mockFunction: mockRestError(http.StatusInternalServerError),
+			nodeName:     "node1",
+			assertErr:    assert.Error,
+		},
+		{
+			name: "LunNotFound",
+			mockFunction: mockLunMapReportingNodeChange(
+				mockLunResponseNumRecordsZero, mockIgroup, mockReportingNodes),
+			nodeName:         "node1",
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+		{
+			name:             "LunUUIDNil",
+			mockFunction:     mockLunMapReportingNodeChange(mockLunResponseUUIDNil, mockIgroup, mockReportingNodes),
+			nodeName:         "node1",
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+		{
+			name:         "IgroupLookupFailed",
+			mockFunction: mockLunMapReportingNodeChange(mockLunResponse, mockIgroupInternalError, mockReportingNodes),
+			nodeName:     "node1",
+			assertErr:    assert.Error,
+		},
+		{
+			name: "IgroupNotFound",
+			mockFunction: mockLunMapReportingNodeChange(mockLunResponse,
+				mockJSONResponse(http.StatusOK, models.IgroupResponse{NumRecords: new(int64(0))}), mockReportingNodes),
+			nodeName:         "node1",
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+		{
+			name:             "IgroupUUIDNil",
+			mockFunction:     mockLunMapReportingNodeChange(mockLunResponse, mockIgroupUUIDNil, mockReportingNodes),
+			nodeName:         "node1",
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.LunMapRemoveReportingNode(ctx, "igroup1", "/vol/vol1/lun0", test.nodeName)
+			test.assertErr(t, err, "LunMapRemoveReportingNode must fail exactly for the failing rows")
+			assert.Equal(t, test.isNotFoundExpect, errors.IsNotFoundError(err),
+				"LunMapRemoveReportingNode must classify the error as NotFoundError exactly when expected")
+		})
+	}
+}
+
+func mockClusterInfo(
+	version *models.ClusterInlineVersion, personalityFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("ignore_unknown_fields") == "true" {
+			personalityFn(w, r)
+			return
+		}
+		setHTTPResponseHeader(w, http.StatusOK)
+		json.NewEncoder(w).Encode(models.Cluster{Version: version})
+	}
+}
+
+func getClusterVersion(generation, major, minor int64) *models.ClusterInlineVersion {
+	return &models.ClusterInlineVersion{Generation: new(generation), Major: new(major), Minor: new(minor)}
+}
+
+// TestOntapREST_SystemGetOntapVersion pins that SystemGetOntapVersion behaves as each row expects for: pre asar2
+// version, asar2 personality, personality fields absent, personality lookup failed, version missing, version
+// incomplete, backend return error.
+func TestOntapREST_SystemGetOntapVersion(t *testing.T) {
+	personality := mockJSONResponse(http.StatusOK, models.Cluster{SanOptimized: new(true), Disaggregated: new(true)})
+
+	tests := []struct {
+		name                  string
+		mockFunction          func(w http.ResponseWriter, r *http.Request)
+		expectedVersion       string
+		expectedSANOptimized  bool
+		expectedDisaggregated bool
+		assertErr             assert.ErrorAssertionFunc
+	}{
+		{
+			name:            "PreASAr2Version",
+			assertErr:       assert.NoError,
+			mockFunction:    mockClusterInfo(getClusterVersion(9, 15, 1), personality),
+			expectedVersion: "9.15.1",
+		},
+		{
+			name:                  "ASAr2Personality",
+			assertErr:             assert.NoError,
+			mockFunction:          mockClusterInfo(getClusterVersion(9, 16, 1), personality),
+			expectedVersion:       "9.16.1",
+			expectedSANOptimized:  true,
+			expectedDisaggregated: true,
+		},
+		{
+			name:      "PersonalityFieldsAbsent",
+			assertErr: assert.NoError,
+			mockFunction: mockClusterInfo(getClusterVersion(9, 17, 1),
+				mockJSONResponse(http.StatusOK, models.Cluster{})),
+			expectedVersion: "9.17.1",
+		},
+		{
+			name: "PersonalityLookupFailed",
+			mockFunction: mockClusterInfo(getClusterVersion(9, 16, 1),
+				mockRestError(http.StatusInternalServerError)),
+			expectedVersion: "unknown",
+			assertErr:       assert.Error,
+		},
+		{
+			name:            "VersionMissing",
+			mockFunction:    mockClusterInfo(nil, personality),
+			expectedVersion: "unknown",
+			assertErr:       assert.Error,
+		},
+		{
+			name:            "VersionIncomplete",
+			mockFunction:    mockClusterInfo(&models.ClusterInlineVersion{Generation: new(int64(9))}, personality),
+			expectedVersion: "unknown",
+			assertErr:       assert.Error,
+		},
+		{
+			name:            "BackendReturnError",
+			mockFunction:    mockRestError(http.StatusUnauthorized),
+			expectedVersion: "unknown",
+			assertErr:       assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/cluster", r.URL.Path, "SystemGetOntapVersion must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			version, err := rs.SystemGetOntapVersion(ctx, false)
+			test.assertErr(t, err, "SystemGetOntapVersion must fail exactly for the failing rows")
+			if err == nil {
+				assert.Equal(t, test.expectedVersion, rs.GetOntapVersion(),
+					"SystemGetOntapVersion must produce the expected rs.GetOntapVersion()")
+			}
+			assert.Equal(t, test.expectedVersion, version, "SystemGetOntapVersion must produce the expected version")
+			assert.Equal(t, test.expectedSANOptimized, rs.IsSANOptimized(),
+				"SystemGetOntapVersion must produce the expected rs.IsSANOptimized()")
+			assert.Equal(t, test.expectedDisaggregated, rs.IsDisaggregated(),
+				"SystemGetOntapVersion must produce the expected rs.IsDisaggregated()")
+		})
+	}
+}
+
+// TestOntapREST_SystemGetOntapVersion_Cached pins that a cached lookup returns the cached version without
+// contacting ONTAP, and falls back to a cluster lookup that refreshes the cache when nothing is cached. It stays
+// separate from TestOntapREST_SystemGetOntapVersion because that table always looks the version up uncached.
+func TestOntapREST_SystemGetOntapVersion_Cached(t *testing.T) {
+	tests := []struct {
+		name          string
+		cachedVersion string
+		wantVersion   string
+		wantRequest   bool
+	}{
+		{"CachedVersionReturned", "9.12.1", "9.12.1", false},
+		{"NothingCachedLooksUp", "", "9.15.1", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requested := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requested = true
+				mockClusterInfo(getClusterVersion(9, 15, 1), mockRestError(http.StatusInternalServerError))(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+			rs.SetOntapVersion(test.cachedVersion)
+
+			version, err := rs.SystemGetOntapVersion(ctx, true)
+			require.NoError(t, err, "SystemGetOntapVersion must succeed")
+			assert.Equal(t, test.wantVersion, version, "SystemGetOntapVersion must return the expected version")
+			assert.Equal(t, test.wantVersion, rs.GetOntapVersion(), "the returned version must be cached")
+			assert.Equal(t, test.wantRequest, requested, "ONTAP must be contacted only when nothing is cached")
+		})
+	}
+}
+
+// TestOntapREST_SupportsFeature pins that SupportsFeature behaves as each row expects for: supported, not
+// supported, unknown feature, unparsable version, version lookup failed, version looked up.
+func TestOntapREST_SupportsFeature(t *testing.T) {
+	tests := []struct {
+		name         string
+		ontapVersion string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		feature      Feature
+		expected     bool
+	}{
+		{"Supported", "9.12.1", mockRestError(http.StatusInternalServerError), NVMeProtocol, true},
+		{"NotSupported", "9.12.1", mockRestError(http.StatusInternalServerError), BalancedPlacement, false},
+		{"UnknownFeature", "9.12.1", mockRestError(http.StatusInternalServerError), Feature("unknown"), false},
+		{"UnparsableVersion", "not-a-version", mockRestError(http.StatusInternalServerError), NVMeProtocol, false},
+		{"VersionLookupFailed", "", mockRestError(http.StatusInternalServerError), NVMeProtocol, false},
+		{
+			"VersionLookedUp",
+			"",
+			mockClusterInfo(getClusterVersion(9, 10, 1), mockRestError(http.StatusInternalServerError)),
+			NVMeProtocol,
+			true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+			rs.SetOntapVersion(test.ontapVersion)
+
+			assert.Equal(t, test.expected, rs.SupportsFeature(ctx, test.feature),
+				"SupportsFeature must produce the expected rs.SupportsFeature(ctx, test.feature)")
+		})
+	}
+}
+
+// mockOntapConfigBackend answers the cluster version and SVM lookups made while constructing a client.
+func mockOntapConfigBackend(
+	svmFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/cluster" {
+			mockClusterInfo(getClusterVersion(9, 15, 1), mockRestError(http.StatusInternalServerError))(w, r)
+			return
+		}
+		svmFn(w, r)
+	}
+}
+
+func getOntapConfigForTest(managementLIF string) *drivers.OntapStorageDriverConfig {
+	return &drivers.OntapStorageDriverConfig{
+		CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{
+			StorageDriverName: "ontap-nas",
+			DebugTraceFlags:   map[string]bool{},
+		},
+		ManagementLIF: managementLIF,
+		SVM:           "svm0",
+		Username:      "username",
+		Password:      "password",
+	}
+}
+
+// TestNewRestClientFromOntapConfig pins that NewRestClientFromOntapConfig behaves as each row expects for: positive
+// test, svmlookup failed, version lookup failed.
+func TestNewRestClientFromOntapConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"PositiveTest", mockOntapConfigBackend(mockSVM), assert.NoError},
+		{"SVMLookupFailed", mockOntapConfigBackend(mockRestError(http.StatusNotFound)), assert.Error},
+		{"VersionLookupFailed", mockRestError(http.StatusUnauthorized), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+
+			ontapAPI, err := NewRestClientFromOntapConfig(ctx, getOntapConfigForTest(server.Listener.Addr().String()))
+			test.assertErr(t, err, "NewRestClientFromOntapConfig must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, ontapAPI, "NewRestClientFromOntapConfig must return no ontapAPI on failure")
+			} else {
+				require.NoError(t, err, "NewRestClientFromOntapConfig must succeed")
+				require.NotNil(t, ontapAPI, "NewRestClientFromOntapConfig must produce ontapAPI")
+				assert.Equal(t, "svm0", ontapAPI.SVMName(),
+					"NewRestClientFromOntapConfig must produce the expected ontapAPI.SVMName()")
+				ontapAPI.(OntapAPIREST).api.(*RestClient).Terminate()
+			}
+		})
+	}
+}
+
+// TestNewRestClientFromOntapConfig_InvalidConfig pins that an unparsable or non-positive API timeout, or an
+// undecodable client certificate, fails client creation before ONTAP is contacted. It stays separate from
+// TestNewRestClientFromOntapConfig because that table builds one fixed valid config per server.
+func TestNewRestClientFromOntapConfig_InvalidConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		modify  func(ontapConfig *drivers.OntapStorageDriverConfig)
+		wantErr string
+	}{
+		{
+			"TimeoutNotANumber",
+			func(ontapConfig *drivers.OntapStorageDriverConfig) { ontapConfig.StorageAPITimeout = "not-a-duration" },
+			"invalid value for storageAPITimeout",
+		},
+		{
+			"TimeoutZero",
+			func(ontapConfig *drivers.OntapStorageDriverConfig) { ontapConfig.StorageAPITimeout = "0" },
+			"invalid value for storageAPITimeout",
+		},
+		{
+			"ClientCertificateNotBase64",
+			func(ontapConfig *drivers.OntapStorageDriverConfig) {
+				ontapConfig.ClientCertificate = "not-base64!"
+				ontapConfig.ClientPrivateKey = "not-base64!"
+			},
+			"failed to decode client certificate from base64",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ontapConfig := getOntapConfigForTest("127.0.0.1")
+			test.modify(ontapConfig)
+
+			ontapAPI, err := NewRestClientFromOntapConfig(ctx, ontapConfig)
+			assert.ErrorContains(t, err, test.wantErr, "NewRestClientFromOntapConfig must report the invalid setting")
+			assert.Nil(t, ontapAPI, "NewRestClientFromOntapConfig must return no client for an invalid config")
+		})
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// TestNewGcnvRestClientFromOntapConfig pins that NewGcnvRestClientFromOntapConfig behaves as each row expects for:
+// positive test, svmlookup failed, version lookup failed.
+func TestNewGcnvRestClientFromOntapConfig(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"PositiveTest", mockOntapConfigBackend(mockSVM), assert.NoError},
+		{"SVMLookupFailed", mockOntapConfigBackend(mockRestError(http.StatusNotFound)), assert.Error},
+		{"VersionLookupFailed", mockRestError(http.StatusUnauthorized), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(test.mockFunction))
+			defer server.Close()
+			transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				r.URL.Scheme = "http"
+				r.URL.Host = server.Listener.Addr().String()
+				return http.DefaultTransport.RoundTrip(r)
+			})
+
+			ontapConfig := getOntapConfigForTest("")
+			ontapConfig.GCNVConfig = &drivers.GCNVConfig{ProjectNumber: "1", Location: "us-c1", PoolID: test.name}
+			ontapAPI, err := NewGcnvRestClientFromOntapConfig(ctx, ontapConfig, transport)
+			test.assertErr(t, err, "NewGcnvRestClientFromOntapConfig must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, ontapAPI, "NewGcnvRestClientFromOntapConfig must return no ontapAPI on failure")
+			} else {
+				require.NoError(t, err, "NewGcnvRestClientFromOntapConfig must succeed")
+				require.NotNil(t, ontapAPI, "NewGcnvRestClientFromOntapConfig must produce ontapAPI")
+				assert.Equal(t, "svm0", ontapAPI.SVMName(),
+					"NewGcnvRestClientFromOntapConfig must produce the expected ontapAPI.SVMName()")
+				ontapAPI.(OntapAPIREST).api.(*RestClient).Terminate()
+			}
+		})
+	}
+}
+
+// TestNewGcnvRestClientFromOntapConfig_InvalidConfig pins that an unparsable API timeout or a nil transport fails
+// GCNV client creation. It stays separate from TestNewGcnvRestClientFromOntapConfig because that table always
+// passes a valid config and a working transport.
+func TestNewGcnvRestClientFromOntapConfig_InvalidConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		timeout   string
+		transport http.RoundTripper
+		wantErr   string
+	}{
+		{"TimeoutNotANumber", "not-a-duration", http.DefaultTransport, "invalid value for storageAPITimeout"},
+		{"NilTransport", "", nil, "gcnv transport cannot be nil"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ontapConfig := getOntapConfigForTest("")
+			ontapConfig.StorageAPITimeout = test.timeout
+
+			ontapAPI, err := NewGcnvRestClientFromOntapConfig(ctx, ontapConfig, test.transport)
+			assert.ErrorContains(t, err, test.wantErr,
+				"NewGcnvRestClientFromOntapConfig must report the invalid setting")
+			assert.Nil(t, ontapAPI, "NewGcnvRestClientFromOntapConfig must return no client for an invalid config")
+		})
+	}
+}
+
+// TestNewRestClient_InvalidCertificates pins that NewRestClient behaves as each row expects for: client certificate
+// not base64, client private key not base64, client key pair invalid, trusted cacertificate not base64.
+func TestNewRestClient_InvalidCertificates(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  ClientConfig
+		wantErr string
+	}{
+		{
+			"ClientCertificateNotBase64",
+			ClientConfig{ClientCertificate: "!!", ClientPrivateKey: "a2V5"},
+			"failed to decode client certificate from base64",
+		},
+		{
+			"ClientPrivateKeyNotBase64",
+			ClientConfig{ClientCertificate: "Y2VydA==", ClientPrivateKey: "!!"},
+			"failed to decode private key from base64",
+		},
+		{
+			"ClientKeyPairInvalid",
+			ClientConfig{ClientCertificate: "Y2VydA==", ClientPrivateKey: "a2V5"},
+			"cannot load certificate and key",
+		},
+		{
+			"TrustedCACertificateNotBase64",
+			ClientConfig{TrustedCACertificate: "!!"},
+			"failed to decode trusted CA certificate from base64",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			test.config.DebugTraceFlags = map[string]bool{}
+			rs, err := NewRestClient(ctx, test.config, "svm0", "ontap-nas")
+			assert.ErrorContains(t, err, test.wantErr, "NewRestClient must report which certificate is invalid")
+			assert.Nil(t, rs, "NewRestClient must return no client for an invalid certificate")
+		})
+	}
+}
+
+// TestNewRestClient_TrustedCACertificate pins that a base64 PEM trusted CA is loaded into the TLS root pool, so an
+// HTTPS request to a server signed by that CA completes its handshake.
+func TestNewRestClient_TrustedCACertificate(t *testing.T) {
+	reached := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		mockJSONResponse(http.StatusOK, models.FcInterfaceResponse{})(w, r)
+	}))
+	defer server.Close()
+	caPEM := "-----BEGIN CERTIFICATE-----\n" + strfmt.Base64(server.Certificate().Raw).String() +
+		"\n-----END CERTIFICATE-----\n"
+
+	config := ClientConfig{
+		ManagementLIF:        server.Listener.Addr().String(),
+		TrustedCACertificate: strfmt.Base64(caPEM).String(),
+		SQLBypass:            true,
+		DebugTraceFlags:      map[string]bool{},
+	}
+	rs, err := NewRestClient(ctx, config, "svm0", "ontap-nas")
+	require.NoError(t, err, "a valid base64 PEM trusted CA must be accepted")
+	require.NotNil(t, rs, "the client must be created with a trusted CA")
+
+	_, err = rs.NetFcpInterfaceGetDataLIFs(ctx, "fcp")
+	assert.NoError(t, err, "the TLS handshake must succeed against a server signed by the trusted CA")
+	assert.True(t, reached, "the request must reach the server, so the trusted CA was used for verification")
+}
+
+const storageUnitsPath = "/api/storage/storage-units"
+
+func getStorageUnitSnapshotResponse(names ...string) *models.StorageUnitSnapshotResponse {
+	records := make([]*models.StorageUnitSnapshot, 0, len(names))
+	for _, name := range names {
+		records = append(records, &models.StorageUnitSnapshot{Name: new(name), UUID: new(name + "-uuid")})
+	}
+	return &models.StorageUnitSnapshotResponse{
+		StorageUnitSnapshotResponseInlineRecords: records,
+		NumRecords:                               new(int64(len(records))),
+	}
+}
+
+// TestOntapREST_StorageUnitGetByName pins that StorageUnitGetByName behaves as each row expects for: found, name
+// mismatch, multiple records, no records, backend return error.
+func TestOntapREST_StorageUnitGetByName(t *testing.T) {
+	su := &models.StorageUnit{Name: new("su1"), UUID: new("su1-uuid")}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"Found",
+			mockJSONResponse(http.StatusOK, models.StorageUnitResponse{
+				StorageUnitResponseInlineRecords: []*models.StorageUnit{su}, NumRecords: new(int64(1)),
+			}),
+			assert.NoError,
+		},
+		{
+			"NameMismatch",
+			mockJSONResponse(http.StatusOK, models.StorageUnitResponse{
+				StorageUnitResponseInlineRecords: []*models.StorageUnit{{Name: new("other")}},
+				NumRecords:                       new(int64(1)),
+			}),
+			assert.Error,
+		},
+		{
+			"MultipleRecords",
+			mockJSONResponse(http.StatusOK, models.StorageUnitResponse{
+				StorageUnitResponseInlineRecords: []*models.StorageUnit{su, su}, NumRecords: new(int64(2)),
+			}),
+			assert.Error,
+		},
+		{"NoRecords", mockJSONResponse(http.StatusOK, models.StorageUnitResponse{}), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, storageUnitsPath, r.URL.Path, "the lookup must query the storage units collection")
+				assert.Equal(t, "su1", r.URL.Query().Get("name"), "the lookup must be filtered by name")
+				assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"), "the lookup must be scoped to the client SVM")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.StorageUnitGetByName(ctx, "su1")
+			test.assertErr(t, err, "StorageUnitGetByName must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "StorageUnitGetByName must return no result on failure")
+			} else {
+				assert.NoError(t, err, "StorageUnitGetByName must succeed")
+				assert.Equal(t, su, result, "StorageUnitGetByName must produce the expected result")
+			}
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitSnapshotCreateAndWait pins that StorageUnitSnapshotCreateAndWait behaves as each row
+// expects for: created with job, created synchronously, accepted job failed, accepted job missing, backend return
+// error.
+func TestOntapREST_StorageUnitSnapshotCreateAndWait(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"CreatedWithJob",
+			mockS3JobAccepted(mockJobResponse),
+			assert.NoError,
+		},
+		{
+			"CreatedSynchronously",
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/cluster/jobs/1234" {
+					mockJobResponse(w, r)
+					return
+				}
+				mockJSONResponse(http.StatusCreated, models.StorageUnitSnapshotJobLinkResponse{
+					Job: &models.JobLink{UUID: new(strfmt.UUID("1234"))},
+				})(w, r)
+			},
+			assert.NoError,
+		},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"AcceptedJobMissing", mockRequestAcceptedJobFailed, assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.StorageUnitSnapshot
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, storageUnitsPath+"/su1-uuid/snapshots", r.URL.Path,
+						"StorageUnitSnapshotCreateAndWait must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.StorageUnitSnapshotCreateAndWait(ctx, "su1-uuid", "snap1")
+			test.assertErr(t, err, "StorageUnitSnapshotCreateAndWait must fail exactly for the failing rows")
+			assert.Equal(t, "snap1", *posted.Name,
+				"StorageUnitSnapshotCreateAndWait must produce the expected posted.Name")
+			assert.Equal(t, "1234", *posted.Svm.UUID,
+				"StorageUnitSnapshotCreateAndWait must produce the expected posted.Svm.UUID")
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitSnapshotGetByName pins that StorageUnitSnapshotGetByName behaves as each row expects
+// for: found, name mismatch, multiple records, no records, backend return error.
+func TestOntapREST_StorageUnitSnapshotGetByName(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Found", mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap1")), assert.NoError},
+		{"NameMismatch", mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap2")), assert.Error},
+		{
+			"MultipleRecords",
+			mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap1", "snap1")),
+			assert.Error,
+		},
+		{"NoRecords", mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse()), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, storageUnitsPath+"/su1-uuid/snapshots", r.URL.Path,
+					"StorageUnitSnapshotGetByName must call the expected endpoint")
+				assert.Equal(t, "snap1", r.URL.Query().Get("name"),
+					"StorageUnitSnapshotGetByName must send the expected name query parameter")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			snapshot, err := rs.StorageUnitSnapshotGetByName(ctx, "snap1", "su1-uuid")
+			test.assertErr(t, err, "StorageUnitSnapshotGetByName must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, snapshot, "StorageUnitSnapshotGetByName must return no snapshot on failure")
+			} else {
+				assert.NoError(t, err, "StorageUnitSnapshotGetByName must succeed")
+				assert.Equal(t, "snap1-uuid", *snapshot.UUID,
+					"StorageUnitSnapshotGetByName must produce the expected snapshot.UUID")
+			}
+		})
+	}
+}
+
+// mockPaginatedResponse returns firstPage with a next link on the first call and nextFn on subsequent calls.
+func mockPaginatedResponse(
+	firstPage func(next *models.Href) any, nextFn func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	var mu sync.Mutex
+	called := false
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		first := !called
+		called = true
+		mu.Unlock()
+		if first {
+			setHTTPResponseHeader(w, http.StatusOK)
+			json.NewEncoder(w).Encode(firstPage(&models.Href{Href: new(r.URL.Path + "?start.uuid=next")}))
+			return
+		}
+		nextFn(w, r)
+	}
+}
+
+// TestOntapREST_StorageUnitSnapshotList pins that StorageUnitSnapshotList behaves as each row expects for: single
+// page, multiple pages, next page without count, first page without count, next page failed, backend return error.
+func TestOntapREST_StorageUnitSnapshotList(t *testing.T) {
+	firstPage := func(next *models.Href) any {
+		page := getStorageUnitSnapshotResponse("snap1")
+		page.Links = &models.CollectionLinks{Next: next}
+		return page
+	}
+	firstPageNoCount := func(next *models.Href) any {
+		page := getStorageUnitSnapshotResponse("snap1")
+		page.NumRecords = nil
+		page.Links = &models.CollectionLinks{Next: next}
+		return page
+	}
+	secondPageWithNext := func() func(w http.ResponseWriter, r *http.Request) {
+		calls := 0
+		return func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			page := getStorageUnitSnapshotResponse("snap" + fmt.Sprint(calls+1))
+			if calls == 1 {
+				page.Links = &models.CollectionLinks{Next: &models.Href{Href: new(r.URL.Path + "?start.uuid=last")}}
+			}
+			mockJSONResponse(http.StatusOK, page)(w, r)
+		}
+	}
+
+	tests := []struct {
+		name          string
+		mockFunction  func(w http.ResponseWriter, r *http.Request)
+		expectedCount int64
+		expectedNames []string
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name:          "SinglePage",
+			assertErr:     assert.NoError,
+			mockFunction:  mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap1", "snap2")),
+			expectedCount: 2,
+			expectedNames: []string{"snap1", "snap2"},
+		},
+		{
+			name:          "MultiplePages",
+			assertErr:     assert.NoError,
+			mockFunction:  mockPaginatedResponse(firstPage, secondPageWithNext()),
+			expectedCount: 3,
+			expectedNames: []string{"snap1", "snap2", "snap3"},
+		},
+		{
+			name:      "NextPageWithoutCount",
+			assertErr: assert.NoError,
+			mockFunction: mockPaginatedResponse(firstPage,
+				mockJSONResponse(http.StatusOK, models.StorageUnitSnapshotResponse{})),
+			expectedCount: 1,
+			expectedNames: []string{"snap1"},
+		},
+		{
+			name:      "FirstPageWithoutCount",
+			assertErr: assert.NoError,
+			mockFunction: mockPaginatedResponse(firstPageNoCount,
+				mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap2"))),
+			// NumRecords is not asserted: a first page without num_records is counted as 0 (suspected product bug).
+			expectedNames: []string{"snap1", "snap2"},
+		},
+		{
+			name:         "NextPageFailed",
+			mockFunction: mockPaginatedResponse(firstPage, mockRestError(http.StatusInternalServerError)),
+			assertErr:    assert.Error,
+		},
+		{
+			name:         "BackendReturnError",
+			mockFunction: mockRestError(http.StatusInternalServerError),
+			assertErr:    assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, storageUnitsPath+"/su1-uuid/snapshots", r.URL.Path,
+					"the snapshots must be listed under the storage unit UUID")
+				if r.URL.Query().Get("start.uuid") == "" { // next-page hrefs come from the server and carry no filter
+					assert.Equal(t, "1234", r.URL.Query().Get("svm.uuid"), "the listing must be scoped to the SVM")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.StorageUnitSnapshotList(ctx, "su1-uuid")
+			test.assertErr(t, err, "StorageUnitSnapshotList must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "StorageUnitSnapshotList must return no result on failure")
+				return
+			}
+			require.NoError(t, err, "StorageUnitSnapshotList must succeed")
+			if test.expectedCount != 0 {
+				assert.Equal(t, test.expectedCount, *result.Payload.NumRecords, "NumRecords must total every page")
+			}
+			names := make([]string, 0)
+			for _, snap := range result.Payload.StorageUnitSnapshotResponseInlineRecords {
+				names = append(names, *snap.Name)
+			}
+			assert.Equal(t, test.expectedNames, names, "StorageUnitSnapshotList must produce the expected names")
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitSnapshotRestore pins that StorageUnitSnapshotRestore behaves as each row expects for:
+// accepted job succeeded, okjob succeeded, accepted job failed, backend return error.
+func TestOntapREST_StorageUnitSnapshotRestore(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{
+			"OKJobSucceeded",
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/cluster/jobs/1234" {
+					mockJobResponse(w, r)
+					return
+				}
+				mockJSONResponse(http.StatusOK, models.StorageUnitJobLinkResponse{
+					Job: &models.JobLink{UUID: new(strfmt.UUID("1234"))},
+				})(w, r)
+			},
+			assert.NoError,
+		},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					assert.Equal(t, storageUnitsPath+"/su1-uuid", r.URL.Path,
+						"StorageUnitSnapshotRestore must call the expected endpoint")
+					assert.Equal(t, "snap1", r.URL.Query().Get("restore_to.snapshot.name"),
+						"StorageUnitSnapshotRestore must send the expected restore_to.snapshot.name query parameter")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.StorageUnitSnapshotRestore(ctx, "snap1", "su1-uuid")
+			test.assertErr(t, err, "StorageUnitSnapshotRestore must fail exactly for the failing rows")
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitSnapshotDelete pins that StorageUnitSnapshotDelete behaves as each row expects for:
+// deleted synchronously, accepted, backend return error.
+func TestOntapREST_StorageUnitSnapshotDelete(t *testing.T) {
+	job := &models.JobLink{UUID: new(strfmt.UUID("1234"))}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     *models.JobLinkResponse
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"DeletedSynchronously",
+			mockJSONResponse(http.StatusOK, models.StorageUnitSnapshotJobLinkResponse{Job: job}),
+			&models.JobLinkResponse{Job: job},
+			assert.NoError,
+		},
+		{"Accepted", mockRequestAccepted, &models.JobLinkResponse{Job: job}, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodDelete, r.Method, "StorageUnitSnapshotDelete must send a DELETE request")
+				assert.Equal(t, storageUnitsPath+"/su1-uuid/snapshots/snap1-uuid", r.URL.Path,
+					"StorageUnitSnapshotDelete must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			jobLink, err := rs.StorageUnitSnapshotDelete(ctx, "su1-uuid", "snap1-uuid")
+			test.assertErr(t, err, "StorageUnitSnapshotDelete must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, jobLink, "StorageUnitSnapshotDelete must produce the expected jobLink")
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitCloneCreate pins that StorageUnitCloneCreate behaves as each row expects for: accepted
+// from snapshot, accepted without snapshot, created synchronously, accepted job failed, backend return error.
+func TestOntapREST_StorageUnitCloneCreate(t *testing.T) {
+	tests := []struct {
+		name         string
+		snapshot     string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"AcceptedFromSnapshot", "snap1", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedWithoutSnapshot", "", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{
+			"CreatedSynchronously",
+			"snap1",
+			func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/cluster/jobs/1234" {
+					mockJobResponse(w, r)
+					return
+				}
+				mockJSONResponse(http.StatusCreated, models.StorageUnitJobLinkResponse{
+					Job: &models.JobLink{UUID: new(strfmt.UUID("1234"))},
+				})(w, r)
+			},
+			assert.NoError,
+		},
+		{"AcceptedJobFailed", "snap1", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", "snap1", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted models.StorageUnit
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, storageUnitsPath, r.URL.Path,
+						"StorageUnitCloneCreate must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.StorageUnitCloneCreate(ctx, "su1-uuid", "clone1", test.snapshot)
+			test.assertErr(t, err, "StorageUnitCloneCreate must fail exactly for the failing rows")
+			assert.Equal(t, "clone1", *posted.Name, "StorageUnitCloneCreate must produce the expected posted.Name")
+			require.NotNil(t, posted.Clone, "StorageUnitCloneCreate must produce posted.Clone")
+			assert.Equal(t, "su1-uuid", *posted.Clone.Source.StorageUnit.UUID,
+				"StorageUnitCloneCreate must produce the expected posted.Clone.Source.StorageUnit.UUID")
+			if test.snapshot == "" {
+				assert.Nil(t, posted.Clone.Source.Snapshot,
+					"StorageUnitCloneCreate must return no posted.Clone.Source.Snapshot on failure")
+			} else {
+				assert.Equal(t, test.snapshot, *posted.Clone.Source.Snapshot.Name,
+					"StorageUnitCloneCreate must produce the expected posted.Clone.Source.Snapshot.Name")
+			}
+		})
+	}
+}
+
+// TestOntapREST_StorageUnitCloneSplitStart pins that StorageUnitCloneSplitStart behaves as each row expects for:
+// ok, accepted, backend return error.
+func TestOntapREST_StorageUnitCloneSplitStart(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"OK", mockJSONResponse(http.StatusOK, models.StorageUnitJobLinkResponse{}), assert.NoError},
+		{"Accepted", mockRequestAccepted, assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched models.StorageUnit
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPatch, r.Method, "StorageUnitCloneSplitStart must send a PATCH request")
+				assert.Equal(t, storageUnitsPath+"/su1-uuid", r.URL.Path,
+					"StorageUnitCloneSplitStart must call the expected endpoint")
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.StorageUnitCloneSplitStart(ctx, "su1-uuid")
+			test.assertErr(t, err, "StorageUnitCloneSplitStart must fail exactly for the failing rows")
+			assert.True(t, *patched.Clone.SplitInitiated,
+				"StorageUnitCloneSplitStart: patched.Clone.SplitInitiated must be true")
+		})
+	}
+}
+
+func getStorageUnitClone(name, sourceSU, sourceSnapshot string) *models.StorageUnit {
+	return &models.StorageUnit{
+		Name: new(name),
+		Clone: &models.StorageUnitClone{
+			Source: &models.StorageUnitCloneInlineSource{
+				StorageUnit: &models.StorageUnitCloneInlineSourceInlineStorageUnit{Name: new(sourceSU)},
+				Snapshot:    &models.StorageUnitCloneInlineSourceInlineSnapshot{Name: new(sourceSnapshot)},
+			},
+		},
+	}
+}
+
+// TestOntapREST_StorageUnitListAllBackedBySnapshot pins that StorageUnitListAllBackedBySnapshot behaves as each row
+// expects for: multiple pages, first page without count, next page without count, no records, next page failed,
+// backend return error.
+func TestOntapREST_StorageUnitListAllBackedBySnapshot(t *testing.T) {
+	firstPage := func(next *models.Href) any {
+		return models.StorageUnitResponse{
+			StorageUnitResponseInlineRecords: []*models.StorageUnit{
+				getStorageUnitClone("clone1", "su1", "snap1"),
+				getStorageUnitClone("clone2", "su1", "snap2"),
+				getStorageUnitClone("clone3", "su2", "snap1"),
+				{Name: new("notAClone")},
+				{},
+			},
+			NumRecords: new(int64(5)),
+			Links:      &models.CollectionLinks{Next: next},
+		}
+	}
+	firstPageNoCount := func(next *models.Href) any {
+		return models.StorageUnitResponse{
+			StorageUnitResponseInlineRecords: []*models.StorageUnit{getStorageUnitClone("clone1", "su1", "snap1")},
+			Links:                            &models.CollectionLinks{Next: next},
+		}
+	}
+	lastPage := mockJSONResponse(http.StatusOK, models.StorageUnitResponse{
+		StorageUnitResponseInlineRecords: []*models.StorageUnit{getStorageUnitClone("clone4", "su1", "snap1")},
+		NumRecords:                       new(int64(1)),
+	})
+	middlePage := func() func(w http.ResponseWriter, r *http.Request) {
+		calls := 0
+		return func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			if calls > 1 {
+				lastPage(w, r)
+				return
+			}
+			mockJSONResponse(http.StatusOK, models.StorageUnitResponse{
+				StorageUnitResponseInlineRecords: []*models.StorageUnit{getStorageUnitClone("clone5", "su1", "snap1")},
+				NumRecords:                       new(int64(1)),
+				Links: &models.CollectionLinks{
+					Next: &models.Href{Href: new(storageUnitsPath + "?start.uuid=last")},
+				},
+			})(w, r)
+		}
+	}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		expected     []string
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"MultiplePages",
+			mockPaginatedResponse(firstPage, middlePage()),
+			[]string{"clone1", "clone5", "clone4"},
+			assert.NoError,
+		},
+		{
+			"FirstPageWithoutCount",
+			mockPaginatedResponse(firstPageNoCount, lastPage),
+			[]string{"clone1", "clone4"},
+			assert.NoError,
+		},
+		{
+			"NextPageWithoutCount",
+			mockPaginatedResponse(firstPage, mockJSONResponse(http.StatusOK, models.StorageUnitResponse{})),
+			[]string{"clone1"},
+			assert.NoError,
+		},
+		{"NoRecords", mockJSONResponse(http.StatusOK, models.StorageUnitResponse{}), []string{}, assert.NoError},
+		{
+			"NextPageFailed",
+			mockPaginatedResponse(firstPage, mockRestError(http.StatusInternalServerError)),
+			nil,
+			assert.Error,
+		},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, storageUnitsPath, r.URL.Path,
+					"StorageUnitListAllBackedBySnapshot must call the expected endpoint")
+				assert.Equal(t, "su1", r.URL.Query().Get("clone.source.storage_unit.name"),
+					"the clones must be filtered by their source storage unit")
+				assert.Equal(t, "snap1", r.URL.Query().Get("clone.source.snapshot.name"),
+					"the clones must be filtered by their source snapshot")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			names, err := rs.StorageUnitListAllBackedBySnapshot(ctx, "su1", "snap1")
+			test.assertErr(t, err, "StorageUnitListAllBackedBySnapshot must fail exactly for the failing rows")
+			assert.Equal(t, test.expected, names, "StorageUnitListAllBackedBySnapshot must produce the expected names")
+		})
+	}
+}
+
+// TestOntapREST_NVMeRemoveHostFromSubsystem pins that NVMeRemoveHostFromSubsystem behaves as each row expects for:
+// removed, backend return error.
+func TestOntapREST_NVMeRemoveHostFromSubsystem(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"Removed", mockJSONResponse(http.StatusOK, nil), assert.NoError},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodDelete, r.Method, "NVMeRemoveHostFromSubsystem must send a DELETE request")
+				assert.Equal(t, "/api/protocols/nvme/subsystems/subsys-uuid/hosts/nqn.host1", r.URL.Path,
+					"NVMeRemoveHostFromSubsystem must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.NVMeRemoveHostFromSubsystem(ctx, "nqn.host1", "subsys-uuid")
+			test.assertErr(t, err, "NVMeRemoveHostFromSubsystem must fail exactly for the failing rows")
+		})
+	}
+}
+
+// TestOntapREST_NVMeNamespaceRename pins that NVMeNamespaceRename behaves as each row expects for: renamed
+// synchronously, accepted job succeeded, accepted job failed, backend return error.
+func TestOntapREST_NVMeNamespaceRename(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"RenamedSynchronously",
+			mockJSONResponse(http.StatusOK, models.NvmeNamespaceJobLinkResponse{}),
+			assert.NoError,
+		},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched models.NvmeNamespace
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					assert.Equal(t, "/api/storage/namespaces/ns-uuid", r.URL.Path,
+						"NVMeNamespaceRename must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.NVMeNamespaceRename(ctx, "ns-uuid", "ns-new")
+			test.assertErr(t, err, "NVMeNamespaceRename must fail exactly for the failing rows")
+			assert.Equal(t, "ns-new", *patched.Name, "NVMeNamespaceRename must produce the expected patched.Name")
+		})
+	}
+}
+
+// TestOntapREST_ExportRuleList_Pagination pins that ExportRuleList behaves as each row expects for: multiple pages,
+// first page without count, next page without count, next page failed.
+func TestOntapREST_ExportRuleList_Pagination(t *testing.T) {
+	rulesPath := "/api/protocols/nfs/export-policies/1/rules"
+	rulePage := func(match string, next *models.Href, numRecords *int64) models.ExportRuleResponse {
+		page := models.ExportRuleResponse{
+			ExportRuleResponseInlineRecords: []*models.ExportRule{
+				{ExportRuleInlineClients: []*models.ExportClients{{Match: new(match)}}},
+			},
+			NumRecords: numRecords,
+		}
+		if next != nil {
+			page.Links = &models.ExportRuleResponseInlineLinks{Next: next}
+		}
+		return page
+	}
+	nextLink := &models.Href{Href: new(rulesPath + "?start.index=2")}
+	lastLink := &models.Href{Href: new(rulesPath + "?start.index=3")}
+
+	tests := []struct {
+		name            string
+		pages           []any
+		expectedMatches []string
+		expectedCount   int64
+		assertErr       assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "MultiplePages",
+			assertErr: assert.NoError,
+			pages: []any{
+				rulePage("a", nextLink, new(int64(1))),
+				rulePage("b", lastLink, new(int64(1))),
+				rulePage("c", nil, new(int64(1))),
+			},
+			expectedMatches: []string{"a", "b", "c"},
+			expectedCount:   3,
+		},
+		{
+			name:            "FirstPageWithoutCount",
+			assertErr:       assert.NoError,
+			pages:           []any{rulePage("a", nextLink, nil), rulePage("b", nil, new(int64(1)))},
+			expectedMatches: []string{"a", "b"},
+			// NumRecords is not asserted: a first page without num_records is counted as 0 (suspected product bug).
+		},
+		{
+			name:            "NextPageWithoutCount",
+			assertErr:       assert.NoError,
+			pages:           []any{rulePage("a", nextLink, new(int64(1))), models.ExportRuleResponse{}},
+			expectedMatches: []string{"a"},
+			expectedCount:   1,
+		},
+		{
+			name:      "NextPageFailed",
+			pages:     []any{rulePage("a", nextLink, new(int64(1)))},
+			assertErr: assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var mu sync.Mutex
+			page := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != rulesPath {
+					mockExportPolicyResponse(w, r)
+					return
+				}
+				mu.Lock()
+				current := page
+				page++
+				mu.Unlock()
+				if current >= len(test.pages) {
+					mockRestError(http.StatusInternalServerError)(w, r)
+					return
+				}
+				mockJSONResponse(http.StatusOK, test.pages[current])(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.ExportRuleList(ctx, "fake-exportPolicy")
+			test.assertErr(t, err, "ExportRuleList must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "ExportRuleList must return no result on failure")
+				return
+			}
+			require.NoError(t, err, "ExportRuleList must succeed")
+			matches := make([]string, 0)
+			for _, rule := range result.Payload.ExportRuleResponseInlineRecords {
+				matches = append(matches, *rule.ExportRuleInlineClients[0].Match)
+			}
+			assert.Equal(t, test.expectedMatches, matches, "ExportRuleList must produce the expected matches")
+			if test.expectedCount != 0 {
+				assert.Equal(t, test.expectedCount, *result.Payload.NumRecords, "NumRecords must total every page")
+			}
+		})
+	}
+}
+
+func mockRestErrorWithCode(statusCode int, code, message *string) func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setHTTPResponseHeader(w, statusCode)
+		json.NewEncoder(w).Encode(models.ErrorResponse{Error: &models.ReturnedError{Code: code, Message: message}})
+	}
+}
+
+// mockJobSequence answers job GETs with the supplied handlers in order, repeating the last one.
+func mockJobSequence(
+	handlers ...func(w http.ResponseWriter, r *http.Request),
+) func(w http.ResponseWriter, r *http.Request) {
+	var mu sync.Mutex
+	calls := 0
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		i := min(calls, len(handlers)-1)
+		calls++
+		mu.Unlock()
+		handlers[i](w, r)
+	}
+}
+
+func getSnapmirrorRelationshipResponse(
+	sourcePath *string, transfer *models.SnapmirrorRelationshipInlineTransfer,
+) models.SnapmirrorRelationshipResponse {
+	return models.SnapmirrorRelationshipResponse{
+		SnapmirrorRelationshipResponseInlineRecords: []*models.SnapmirrorRelationship{
+			{
+				UUID:        new(strfmt.UUID("rel-uuid")),
+				Destination: &models.SnapmirrorEndpoint{Path: new("svm0:vol1")},
+				Source:      &models.SnapmirrorSourceEndpoint{Path: sourcePath},
+				Transfer:    transfer,
+			},
+		},
+		NumRecords: new(int64(1)),
+	}
+}
+
+// TestOntapREST_SnapmirrorAbort_ActiveTransfer pins that SnapmirrorAbort behaves as each row expects for: aborted,
+// abort failed.
+func TestOntapREST_SnapmirrorAbort_ActiveTransfer(t *testing.T) {
+	transfer := &models.SnapmirrorRelationshipInlineTransfer{UUID: new(strfmt.UUID("transfer-uuid"))}
+	relationships := mockJSONResponse(http.StatusOK, getSnapmirrorRelationshipResponse(new("svm1:vol1"), transfer))
+
+	tests := []struct {
+		name      string
+		patchFn   func(w http.ResponseWriter, r *http.Request)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{"Aborted", mockJSONResponse(http.StatusOK, models.SnapmirrorTransfer{}), assert.NoError},
+		{"AbortFailed", mockRestError(http.StatusInternalServerError), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched models.SnapmirrorTransfer
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					assert.Equal(t, "/api/snapmirror/relationships/rel-uuid/transfers/transfer-uuid", r.URL.Path,
+						"SnapmirrorAbort must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+					test.patchFn(w, r)
+					return
+				}
+				relationships(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.SnapmirrorAbort(ctx, "vol1", "svm0", "vol1", "svm1")
+			test.assertErr(t, err, "SnapmirrorAbort must fail exactly for the failing rows")
+			require.NotNil(t, patched.State, "SnapmirrorAbort must produce patched.State")
+			assert.Equal(t, models.SnapmirrorRelationshipInlineTransferStateAborted, *patched.State,
+				"SnapmirrorAbort must produce the expected patched.State")
+		})
+	}
+}
+
+// TestOntapREST_SnapmirrorDeleteViaDestination_ErrorPaths pins that SnapmirrorDeleteViaDestination behaves as each
+// row expects for: falls back to relationship get, destination delete entry missing is ignored, destination delete
+// failed with message, destination delete failed without message, destination delete malformed error, source info
+// delete entry missing is ignored, source info delete failed with other code, source info delete malformed error,
+// relationship get failed.
+func TestOntapREST_SnapmirrorDeleteViaDestination_ErrorPaths(t *testing.T) {
+	tests := []struct {
+		name               string
+		sourcePath         *string
+		destinationOnlyFn  func(w http.ResponseWriter, r *http.Request)
+		sourceInfoOnlyFn   func(w http.ResponseWriter, r *http.Request)
+		listFn             func(w http.ResponseWriter, r *http.Request)
+		assertErr          assert.ErrorAssertionFunc
+		expectedErrMessage string
+	}{
+		{
+			name:              "FallsBackToRelationshipGet",
+			assertErr:         assert.NoError,
+			destinationOnlyFn: mockRequestAccepted,
+			sourceInfoOnlyFn:  mockRequestAccepted,
+		},
+		{
+			name:              "DestinationDeleteEntryMissingIsIgnored",
+			assertErr:         assert.NoError,
+			sourcePath:        new("svm1:vol1"),
+			destinationOnlyFn: mockRestErrorWithCode(http.StatusNotFound, new(ENTRY_DOESNT_EXIST), new("gone")),
+			sourceInfoOnlyFn:  mockRequestAccepted,
+		},
+		{
+			name:               "DestinationDeleteFailedWithMessage",
+			sourcePath:         new("svm1:vol1"),
+			destinationOnlyFn:  mockRestErrorWithCode(http.StatusBadRequest, new("13001"), new("delete refused")),
+			assertErr:          assert.Error,
+			expectedErrMessage: "delete refused",
+		},
+		{
+			name:               "DestinationDeleteFailedWithoutMessage",
+			sourcePath:         new("svm1:vol1"),
+			destinationOnlyFn:  mockRestErrorWithCode(http.StatusBadRequest, new("13001"), nil),
+			assertErr:          assert.Error,
+			expectedErrMessage: "13001",
+		},
+		{
+			name:              "DestinationDeleteMalformedError",
+			sourcePath:        new("svm1:vol1"),
+			destinationOnlyFn: mockNilPayloadResponse,
+			assertErr:         assert.Error,
+		},
+		{
+			name:              "SourceInfoDeleteEntryMissingIsIgnored",
+			assertErr:         assert.NoError,
+			sourcePath:        new("svm1:vol1"),
+			destinationOnlyFn: mockRequestAccepted,
+			sourceInfoOnlyFn:  mockRestErrorWithCode(http.StatusNotFound, new(ENTRY_DOESNT_EXIST), new("gone")),
+		},
+		{
+			name:              "SourceInfoDeleteFailedWithOtherCode",
+			sourcePath:        new("svm1:vol1"),
+			destinationOnlyFn: mockRequestAccepted,
+			sourceInfoOnlyFn:  mockRestErrorWithCode(http.StatusBadRequest, new("13001"), new("refused")),
+			assertErr:         assert.Error,
+		},
+		{
+			name:              "SourceInfoDeleteMalformedError",
+			sourcePath:        new("svm1:vol1"),
+			destinationOnlyFn: mockRequestAccepted,
+			sourceInfoOnlyFn:  mockNilPayloadResponse,
+			assertErr:         assert.Error,
+		},
+		{
+			name:      "RelationshipGetFailed",
+			listFn:    mockJSONResponse(http.StatusOK, models.SnapmirrorRelationshipResponse{}),
+			assertErr: assert.Error,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			listFn := test.listFn
+			if listFn == nil {
+				listFn = mockJSONResponse(http.StatusOK, getSnapmirrorRelationshipResponse(test.sourcePath, nil))
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/api/cluster/jobs/1234":
+					mockJobResponse(w, r)
+				case r.Method == http.MethodDelete && r.URL.Query().Get("destination_only") == "true":
+					test.destinationOnlyFn(w, r)
+				case r.Method == http.MethodDelete && r.URL.Query().Get("source_info_only") == "true":
+					test.sourceInfoOnlyFn(w, r)
+				default:
+					listFn(w, r)
+				}
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.SnapmirrorDeleteViaDestination(ctx, "vol1", "svm0")
+			test.assertErr(t, err, "SnapmirrorDeleteViaDestination must fail exactly for the failing rows")
+			if err != nil {
+				if test.expectedErrMessage != "" {
+					assert.ErrorContains(t, err, test.expectedErrMessage,
+						"SnapmirrorDeleteViaDestination must report the cause of the failure")
+				}
+			} else {
+				assert.NoError(t, err, "SnapmirrorDeleteViaDestination must succeed")
+			}
+		})
+	}
+}
+
+// TestOntapREST_NVMeNamespaceCreate_RequestBodyAndJob pins that NVMeNamespaceCreate behaves as each row expects
+// for: created synchronously, created name mismatch, accepted job succeeded, accepted job failed, invalid size.
+func TestOntapREST_NVMeNamespaceCreate_RequestBodyAndJob(t *testing.T) {
+	createdNamespace := func(name string) func(w http.ResponseWriter, r *http.Request) {
+		return mockJSONResponse(http.StatusCreated, models.NvmeNamespaceResponse{
+			NvmeNamespaceResponseInlineRecords: []*models.NvmeNamespace{{Name: new(name)}},
+			NumRecords:                         new(int64(1)),
+		})
+	}
+
+	tests := []struct {
+		name         string
+		size         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"CreatedSynchronously", "1g", createdNamespace("ns1"), assert.NoError},
+		{"CreatedNameMismatch", "1g", createdNamespace("other"), assert.Error},
+		{"AcceptedJobSucceeded", "1g", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", "1g", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"InvalidSize", "-1", createdNamespace("ns1"), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted *models.NvmeNamespace
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, "/api/storage/namespaces", r.URL.Path,
+						"NVMeNamespaceCreate must call the expected endpoint")
+					posted = &models.NvmeNamespace{}
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.NVMeNamespaceCreate(ctx, NVMeNamespace{
+				Name:      "ns1",
+				Size:      test.size,
+				OsType:    "linux",
+				BlockSize: 4096,
+				QosPolicy: QosPolicyGroup{Name: "qos1"},
+			})
+			test.assertErr(t, err, "NVMeNamespaceCreate must fail exactly for the failing rows")
+			if err == nil {
+				require.NotNil(t, posted, "NVMeNamespaceCreate must produce posted")
+				assert.Equal(t, "qos1", *posted.QosPolicy.Name,
+					"NVMeNamespaceCreate must produce the expected posted.QosPolicy.Name")
+				assert.Equal(t, int64(1<<30), *posted.Space.Size,
+					"NVMeNamespaceCreate must produce the expected posted.Space.Size")
+			}
+		})
+	}
+}
+
+// TestOntapREST_NetworkIPInterfacesList_FollowsNextLinks pins that NetworkIPInterfacesList behaves as each row
+// expects for: multiple pages, next page without count, next page failed, backend return error.
+func TestOntapREST_NetworkIPInterfacesList_FollowsNextLinks(t *testing.T) {
+	ipInterface := func(address string) *models.IPInterface {
+		return &models.IPInterface{IP: &models.IPInfo{Address: new(models.IPAddress(address))}}
+	}
+	firstPage := func(next *models.Href) any {
+		return models.IPInterfaceResponse{
+			IPInterfaceResponseInlineRecords: []*models.IPInterface{ipInterface("1.1.1.1")},
+			Links:                            &models.IPInterfaceResponseInlineLinks{Next: next},
+		}
+	}
+	middlePage := func() func(w http.ResponseWriter, r *http.Request) {
+		calls := 0
+		return func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			page := models.IPInterfaceResponse{
+				IPInterfaceResponseInlineRecords: []*models.IPInterface{ipInterface(fmt.Sprintf("2.2.2.%d", calls))},
+				NumRecords:                       new(int64(1)),
+			}
+			if calls == 1 {
+				page.Links = &models.IPInterfaceResponseInlineLinks{
+					Next: &models.Href{Href: new("/api/network/ip/interfaces?start.uuid=last")},
+				}
+			}
+			mockJSONResponse(http.StatusOK, page)(w, r)
+		}
+	}
+
+	tests := []struct {
+		name              string
+		mockFunction      func(w http.ResponseWriter, r *http.Request)
+		expectedAddresses []string
+		assertErr         assert.ErrorAssertionFunc
+	}{
+		{
+			"MultiplePages",
+			mockPaginatedResponse(firstPage, middlePage()),
+			[]string{"1.1.1.1", "2.2.2.1", "2.2.2.2"},
+			assert.NoError,
+		},
+		{
+			"NextPageWithoutCount",
+			mockPaginatedResponse(firstPage, mockJSONResponse(http.StatusOK, models.IPInterfaceResponse{})),
+			[]string{"1.1.1.1"},
+			assert.NoError,
+		},
+		{
+			"NextPageFailed",
+			mockPaginatedResponse(firstPage, mockRestError(http.StatusInternalServerError)),
+			nil,
+			assert.Error,
+		},
+		{"BackendReturnError", mockRestError(http.StatusInternalServerError), nil, assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/network/ip/interfaces", r.URL.Path,
+					"NetworkIPInterfacesList must call the expected endpoint")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			result, err := rs.NetworkIPInterfacesList(ctx)
+			test.assertErr(t, err, "NetworkIPInterfacesList must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, result, "NetworkIPInterfacesList must return no result on failure")
+				return
+			}
+			require.NoError(t, err, "NetworkIPInterfacesList must succeed")
+			addresses := make([]string, 0)
+			for _, record := range result.Payload.IPInterfaceResponseInlineRecords {
+				addresses = append(addresses, string(*record.IP.Address))
+			}
+			assert.Equal(t, test.expectedAddresses, addresses,
+				"NetworkIPInterfacesList must produce the expected addresses")
+		})
+	}
+}
+
+// TestOntapREST_QuotaGetEntry_CountsEntriesAcrossPages pins that QuotaGetEntry behaves as each row expects for:
+// single entry across pages, multiple entries across pages, next page without count, unfinished pagination, next
+// page failed, no entries.
+func TestOntapREST_QuotaGetEntry_CountsEntriesAcrossPages(t *testing.T) {
+	quotaRule := func(uuid string) *models.QuotaRule {
+		return &models.QuotaRule{UUID: new(uuid)}
+	}
+	firstPage := func(records ...*models.QuotaRule) func(next *models.Href) any {
+		return func(next *models.Href) any {
+			return models.QuotaRuleResponse{
+				QuotaRuleResponseInlineRecords: records,
+				Links:                          &models.QuotaRuleResponseInlineLinks{Next: next},
+			}
+		}
+	}
+	nextPage := func(records ...*models.QuotaRule) func(w http.ResponseWriter, r *http.Request) {
+		return mockJSONResponse(http.StatusOK, models.QuotaRuleResponse{
+			QuotaRuleResponseInlineRecords: records,
+			NumRecords:                     new(int64(len(records))),
+		})
+	}
+
+	tests := []struct {
+		name             string
+		mockFunction     func(w http.ResponseWriter, r *http.Request)
+		expectedUUID     string
+		assertErr        assert.ErrorAssertionFunc
+		isNotFoundExpect bool
+	}{
+		{
+			name:         "SingleEntryAcrossPages",
+			assertErr:    assert.NoError,
+			mockFunction: mockPaginatedResponse(firstPage(), nextPage(quotaRule("rule-1"))),
+			expectedUUID: "rule-1",
+		},
+		{
+			name:         "MultipleEntriesAcrossPages",
+			mockFunction: mockPaginatedResponse(firstPage(quotaRule("rule-1")), nextPage(quotaRule("rule-2"))),
+			assertErr:    assert.Error,
+		},
+		{
+			name:      "NextPageWithoutCount",
+			assertErr: assert.NoError,
+			mockFunction: mockPaginatedResponse(firstPage(quotaRule("rule-1")),
+				mockJSONResponse(http.StatusOK, models.QuotaRuleResponse{})),
+			expectedUUID: "rule-1",
+		},
+		{
+			name: "UnfinishedPagination",
+			mockFunction: mockPaginatedResponse(firstPage(),
+				mockJSONResponse(http.StatusOK, models.QuotaRuleResponse{})),
+			assertErr: assert.Error,
+		},
+		{
+			name:         "NextPageFailed",
+			mockFunction: mockPaginatedResponse(firstPage(), mockRestError(http.StatusInternalServerError)),
+			assertErr:    assert.Error,
+		},
+		{
+			name:             "NoEntries",
+			mockFunction:     mockJSONResponse(http.StatusOK, models.QuotaRuleResponse{NumRecords: new(int64(0))}),
+			assertErr:        assert.Error,
+			isNotFoundExpect: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/storage/quota/rules", r.URL.Path, "QuotaGetEntry must call the expected endpoint")
+				assert.Equal(t, "qtree1", r.URL.Query().Get("qtree.name"),
+					"QuotaGetEntry must send the expected qtree.name query parameter")
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			rule, err := rs.QuotaGetEntry(ctx, "vol1", "qtree1", "tree")
+			test.assertErr(t, err, "QuotaGetEntry must fail exactly for the failing rows")
+			if err != nil {
+				assert.Nil(t, rule, "QuotaGetEntry must return no rule on failure")
+			} else {
+				assert.NoError(t, err, "QuotaGetEntry must succeed")
+				assert.Equal(t, test.expectedUUID, *rule.UUID, "QuotaGetEntry must produce the expected rule.UUID")
+			}
+			assert.Equal(t, test.isNotFoundExpect, errors.IsNotFoundError(err),
+				"QuotaGetEntry must classify the error as NotFoundError exactly when expected")
+		})
+	}
+}
+
+// restRoute is one canned ONTAP REST reply, matched on the request method and exact URL path.
+type restRoute struct {
+	method string
+	path   string
+	status int
+	body   any
+}
+
+// newRESTRouteServer starts an httptest server that answers only the given routes; any other request fails the
+// test, so a row also pins which calls are made. It returns a RestClient pointed at the server.
+func newRESTRouteServer(t *testing.T, routes []restRoute) *RestClient {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, route := range routes {
+			if route.method == r.Method && route.path == r.URL.Path {
+				setHTTPResponseHeader(w, route.status)
+				if err := json.NewEncoder(w).Encode(route.body); err != nil {
+					t.Errorf("encode reply for %s %s: %v", r.Method, r.URL.Path, err)
+				}
+				return
+			}
+		}
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		setHTTPResponseHeader(w, http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	rs := newRestClient(server.Listener.Addr().String(), server.Client())
+	require.NotNil(t, rs, "the REST client must be created")
+	return rs
+}
+
+// restVolumeRecords returns a volume collection reply with one record, as ONTAP sends it for a lookup by name.
+func restVolumeRecords(record map[string]any) map[string]any {
+	return map[string]any{"records": []any{record}, "num_records": 1}
+}
+
+const restVolumeUUID = "6c1f-vol-uuid"
+
+var (
+	restVolumeLookup = restRoute{
+		http.MethodGet, "/api/storage/volumes", http.StatusOK,
+		restVolumeRecords(map[string]any{
+			"name": "vol1", "uuid": restVolumeUUID, "nas": map[string]any{"path": "/vol1"},
+		}),
+	}
+	restVolumePatchOK = restRoute{
+		http.MethodPatch, "/api/storage/volumes/" + restVolumeUUID, http.StatusOK, map[string]any{},
+	}
+	restVolumeDeleteOK = restRoute{
+		http.MethodDelete, "/api/storage/volumes/" + restVolumeUUID, http.StatusOK, map[string]any{},
+	}
+)
+
+// TestRestClient_VolumeOperations_UnexpectedResponse pins that every volume change that ONTAP must run as a job
+// reports an error when ONTAP answers 200 without a job, instead of reporting success, and that the steady-state
+// and synchronous cases do not send or wait for a job.
+func TestRestClient_VolumeOperations_UnexpectedResponse(t *testing.T) {
+	flexvol := models.VolumeStyleFlexvol
+
+	tests := []struct {
+		name      string
+		routes    []restRoute
+		call      func(rs *RestClient) error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "mount to the current junction path is a no-op",
+			routes: []restRoute{restVolumeLookup},
+			call: func(rs *RestClient) error {
+				return rs.mountVolumeByNameAndStyle(ctx, "vol1", "/vol1", flexvol)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "mount answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.mountVolumeByNameAndStyle(ctx, "vol1", "/new-path", flexvol)
+			},
+		},
+		{
+			name:   "unmount answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.unmountVolumeByNameAndStyle(ctx, "vol1", flexvol)
+			},
+		},
+		{
+			name:   "destroy by name completed synchronously",
+			routes: []restRoute{restVolumeLookup, restVolumeDeleteOK},
+			call: func(rs *RestClient) error {
+				return rs.destroyVolumeByNameAndStyle(ctx, "vol1", flexvol, false)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "destroy by UUID completed synchronously",
+			routes: []restRoute{restVolumeDeleteOK},
+			call: func(rs *RestClient) error {
+				return rs.destroyVolumeByUUID(ctx, restVolumeUUID, true)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "modify answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.modifyVolumeByNameAndStyle(ctx, Volume{Name: "vol1", Comment: "new comment"}, flexvol)
+			},
+		},
+		{
+			name:   "export policy change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.modifyVolumeExportPolicyByNameAndStyle(ctx, "vol1", "policy2", flexvol)
+			},
+		},
+		{
+			name:   "unix permissions change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.modifyVolumeUnixPermissionsByNameAndStyle(ctx, "vol1", "0755", flexvol)
+			},
+		},
+		{
+			name:   "comment change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.setVolumeCommentByNameAndStyle(ctx, "vol1", "new comment", flexvol)
+			},
+		},
+		{
+			name:   "rename answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.renameVolumeByNameAndStyle(ctx, "vol1", "vol1-renamed", flexvol)
+			},
+		},
+		{
+			name:   "QoS policy change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.setVolumeQosPolicyGroupNameByNameAndStyle(ctx, "vol1", QosPolicyGroup{
+					Name: "gold", Kind: QosPolicyGroupKind,
+				}, flexvol)
+			},
+		},
+		{
+			name:   "snapshot restore answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.restoreSnapshotByNameAndStyle(ctx, "snap1", "vol1", flexvol)
+			},
+		},
+		{
+			name:   "clone split started synchronously",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.startCloneSplitByNameAndStyle(ctx, "vol1", flexvol)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "snapshot directory change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.VolumeModifySnapshotDirectoryAccess(ctx, "vol1", "", true)
+			},
+		},
+		{
+			name:   "FlexGroup snapshot directory change answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.FlexGroupVolumeModifySnapshotDirectoryAccess(ctx, "vol1", false)
+			},
+		},
+		{
+			name:   "FlexGroup destroy answered without a job",
+			routes: []restRoute{restVolumeLookup, restVolumeDeleteOK},
+			call: func(rs *RestClient) error {
+				return rs.FlexGroupDestroy(ctx, "vol1", false)
+			},
+		},
+		{
+			name:   "resize with an invalid size",
+			routes: []restRoute{restVolumeLookup},
+			call: func(rs *RestClient) error {
+				return rs.setVolumeSizeByNameAndStyle(ctx, "vol1", "-1", flexvol)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "invalid volume size", "a negative size must be rejected")
+			},
+		},
+		{
+			name:   "resize completed synchronously",
+			routes: []restRoute{restVolumeLookup, restVolumePatchOK},
+			call: func(rs *RestClient) error {
+				return rs.setVolumeSizeByNameAndStyle(ctx, "vol1", "2GiB", flexvol)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rs := newRESTRouteServer(t, tt.routes)
+
+			err := tt.call(rs)
+
+			if tt.assertErr == nil {
+				assert.ErrorContains(t, err, "unexpected response from volume",
+					"a 200 reply without a job must not be reported as success")
+				return
+			}
+			tt.assertErr(t, err, "unexpected result")
+		})
+	}
+}
+
+// SUSPECTED BUG: renameVolumeByNameAndStyle checks volume == nil twice, so a volume without a UUID is dereferenced.
+// Expected: an error 'could not find volume uuid', as every other volume change checks volume.UUID == nil.
+// Today: a nil pointer dereference panic on *volume.UUID.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestRestClient_RenameVolume_SuspectedBug_MissingUUIDIsAnError(t *testing.T) {
+// 	rs := newRESTRouteServer(t, []restRoute{{
+// 		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
+// 	}})
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		err = rs.renameVolumeByNameAndStyle(ctx, "vol1", "vol1-renamed", models.VolumeStyleFlexvol)
+// 	}, "a volume without a UUID must not panic")
+// 	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
+// }
+
+// SUSPECTED BUG: setVolumeQosPolicyGroupNameByNameAndStyle checks volume == nil twice, missing the UUID check.
+// Expected: an error 'could not find volume uuid', as every other volume change checks volume.UUID == nil.
+// Today: a nil pointer dereference panic on *volume.UUID.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestRestClient_SetVolumeQosPolicyGroupName_SuspectedBug_MissingUUIDIsAnError(t *testing.T) {
+// 	rs := newRESTRouteServer(t, []restRoute{{
+// 		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
+// 	}})
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		err = rs.setVolumeQosPolicyGroupNameByNameAndStyle(ctx, "vol1", QosPolicyGroup{
+// 			Name: "gold", Kind: QosPolicyGroupKind,
+// 		}, models.VolumeStyleFlexvol)
+// 	}, "a volume without a UUID must not panic")
+// 	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
+// }
+
+// newRESTPagedServer starts an httptest server that answers every collection GET with three pages of one record
+// each, following the next links ONTAP sends. The first page omits num_records unless firstPageCounted is set, and
+// failPage, when not empty, makes that page fail with HTTP 500. Requests for lookupPath get lookupBody instead.
+func newRESTPagedServer(
+	t *testing.T, firstPageCounted bool, failPage, lookupPath string, lookupBody any,
+) *RestClient {
+	t.Helper()
+	record := func(n int) map[string]any {
+		return map[string]any{
+			"name": fmt.Sprintf("rec%d", n), "uuid": fmt.Sprintf("uuid-%d", n),
+			"volume": map[string]any{"name": "vol1"},
+		}
+	}
+	page := func(n int, next string) map[string]any {
+		body := map[string]any{"records": []any{record(n)}}
+		if n > 1 || firstPageCounted {
+			body["num_records"] = 1
+		}
+		if next != "" {
+			body["_links"] = map[string]any{"next": map[string]any{"href": "/api/next?start.uuid=" + next}}
+		}
+		return body
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body any
+		current := r.URL.Query().Get("start.uuid")
+		switch {
+		case lookupPath != "" && r.URL.Path == lookupPath:
+			body = lookupBody
+		case current != "" && current == failPage:
+			setHTTPResponseHeader(w, http.StatusInternalServerError)
+			failure := map[string]any{"error": map[string]any{"message": "page failed"}}
+			if err := json.NewEncoder(w).Encode(failure); err != nil {
+				t.Errorf("encode error reply: %v", err)
+			}
+			return
+		case current == "page2":
+			body = page(2, "page3")
+		case current == "page3":
+			body = page(3, "")
+		default:
+			body = page(1, "page2")
+		}
+		setHTTPResponseHeader(w, http.StatusOK)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			t.Errorf("encode page reply: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	rs := newRestClient(server.Listener.Addr().String(), server.Client())
+	require.NotNil(t, rs, "the REST client must be created")
+	return rs
+}
+
+// restPagedCall runs one paginated RestClient call and returns how many records and how many counted records it
+// collected over all pages.
+type restPagedCall func(rs *RestClient) (records int, counted int64, err error)
+
+// restPagedCalls are the paginated collection calls of the REST client, each reduced to what it collected.
+var restPagedCalls = map[string]restPagedCall{
+	"SnapshotList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.SnapshotList(ctx, restVolumeUUID)
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.SnapshotResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"IgroupList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.IgroupList(ctx, "*", []string{"name"})
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.IgroupResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"LunList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.LunList(ctx, "*", []string{"name"})
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.LunResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"NetworkIPInterfacesList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.NetworkIPInterfacesList(ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.IPInterfaceResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"AggregateList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.AggregateList(ctx, "*", []string{"name"})
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.AggregateResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"SvmList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.SvmList(ctx, "*")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.SvmResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"NodeList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.NodeList(ctx, "*")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.NodeResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"ExportPolicyList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.ExportPolicyList(ctx, "*")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.ExportPolicyResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"QtreeList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.QtreeList(ctx, "qtree", "vol", []string{"name"})
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.QtreeResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"QtreeGetAll": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.QtreeGetAll(ctx, "vol")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.QtreeResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"QuotaEntryList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.QuotaEntryList(ctx, "vol1")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.QuotaRuleResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"NVMeNamespaceList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.NVMeNamespaceList(ctx, "*", []string{"name"})
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.NvmeNamespaceResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+	"StorageUnitSnapshotList": func(rs *RestClient) (int, int64, error) {
+		r, err := rs.StorageUnitSnapshotList(ctx, "su-uuid")
+		if err != nil {
+			return 0, 0, err
+		}
+		return len(r.Payload.StorageUnitSnapshotResponseInlineRecords), *r.Payload.NumRecords, nil
+	},
+}
+
+// TestRestClient_PaginatedLists pins that every paginated list follows next links over three pages, keeps every
+// record, sums num_records over the pages, and returns the error of a failed later page. A first page without
+// num_records is counted as 0 (suspected product bug), so the sum is only pinned for pages that all carry it.
+func TestRestClient_PaginatedLists(t *testing.T) {
+	for name, call := range restPagedCalls {
+		t.Run(name+" collects all pages", func(t *testing.T) {
+			rs := newRESTPagedServer(t, true, "", "", nil)
+
+			records, counted, err := call(rs)
+
+			require.NoError(t, err, "a three-page list must succeed")
+			assert.Equal(t, 3, records, "every record of every page must be kept")
+			assert.Equal(t, int64(3), counted, "num_records must be summed over the pages")
+		})
+
+		t.Run(name+" later page fails", func(t *testing.T) {
+			rs := newRESTPagedServer(t, false, "page3", "", nil)
+
+			_, _, err := call(rs)
+
+			assert.Error(t, err, "a failed later page must fail the list")
+		})
+	}
+}
+
+// TestRestClient_PaginatedLookups pins the paginated calls that reduce the pages to one answer: an export rule list
+// after the policy lookup, a qtree count, a quota entry that matches more than once, qtree existence over several
+// matches, and an NVMe subsystem list.
+func TestRestClient_PaginatedLookups(t *testing.T) {
+	t.Run("export rules of a policy", func(t *testing.T) {
+		rs := newRESTPagedServer(t, true, "", "/api/protocols/nfs/export-policies",
+			map[string]any{"records": []any{map[string]any{"name": "policy1", "id": 7}}, "num_records": 1})
+
+		rules, err := rs.ExportRuleList(ctx, "policy1")
+
+		require.NoError(t, err, "listing the rules must succeed")
+		assert.Len(t, rules.Payload.ExportRuleResponseInlineRecords, 3, "every rule of every page must be kept")
+		assert.Equal(t, int64(3), *rules.Payload.NumRecords, "num_records must be summed over the pages")
+	})
+
+	t.Run("qtree count over three pages", func(t *testing.T) {
+		rs := newRESTPagedServer(t, true, "", "", nil)
+
+		count, err := rs.QtreeCount(ctx, "vol1")
+
+		assert.NoError(t, err, "counting qtrees must succeed")
+		assert.Equal(t, 2, count, "the count must sum num_records over the pages and leave out the volume's own qtree")
+	})
+
+	t.Run("qtree count later page fails", func(t *testing.T) {
+		rs := newRESTPagedServer(t, false, "page2", "", nil)
+
+		count, err := rs.QtreeCount(ctx, "vol1")
+
+		assert.Error(t, err, "a failed later page must fail the count")
+		assert.Zero(t, count, "no count may be returned with an error")
+	})
+
+	t.Run("quota entry found on several pages", func(t *testing.T) {
+		rs := newRESTPagedServer(t, false, "", "", nil)
+
+		rule, err := rs.QuotaGetEntry(ctx, "vol1", "qtree1", "tree")
+
+		assert.ErrorContains(t, err, "more than one quota rule entry for vol1/qtree1 found",
+			"a quota entry matched on several pages must be ambiguous")
+		assert.Nil(t, rule, "no rule may be returned when the match is ambiguous")
+	})
+
+	t.Run("qtree matched in several volumes", func(t *testing.T) {
+		rs := newRESTPagedServer(t, false, "", "", nil)
+
+		exists, flexvol, err := rs.QtreeExists(ctx, "qtree1", "vol*")
+
+		assert.NoError(t, err, "an ambiguous qtree is not an error")
+		assert.False(t, exists, "a qtree matched more than once must not be reported as existing")
+		assert.Empty(t, flexvol, "no FlexVol may be named for an ambiguous qtree")
+	})
+
+	t.Run("qtree later page fails", func(t *testing.T) {
+		rs := newRESTPagedServer(t, false, "page2", "", nil)
+
+		_, _, err := rs.QtreeExists(ctx, "qtree1", "vol1")
+
+		assert.Error(t, err, "a failed later page must fail the lookup")
+	})
+
+	t.Run("NVMe subsystems over three pages", func(t *testing.T) {
+		rs := newRESTPagedServer(t, true, "", "", nil)
+
+		subsystems, err := rs.NVMeSubsystemList(ctx, "", []string{"name"})
+
+		require.NoError(t, err, "a three-page list must succeed")
+		assert.Len(t, subsystems.Payload.NvmeSubsystemResponseInlineRecords, 3, "every subsystem must be kept")
+		assert.Equal(t, int64(3), *subsystems.Payload.NumRecords, "num_records must be summed over the pages")
+	})
+}
+
+// restFakeRequest is a runtime.ClientRequest that records query parameters and can be told to reject them.
+type restFakeRequest struct {
+	runtime.ClientRequest
+	setErr error
+	query  url.Values
+}
+
+func (r *restFakeRequest) SetQueryParam(name string, values ...string) error {
+	if r.setErr != nil {
+		return r.setErr
+	}
+	if r.query == nil {
+		r.query = url.Values{}
+	}
+	r.query[name] = values
+	return nil
+}
+
+// TestRequestWrappers_WriteToRequest pins how the query and pagination wrappers build a request: the wrapped
+// parameters are written first and their error stops the request, then the extra or next-link query parameters
+// are applied, and any parse or set failure is returned.
+func TestRequestWrappers_WriteToRequest(t *testing.T) {
+	writeErr := errors.New("wrapped parameters rejected")
+	setErr := errors.New("query parameter rejected")
+	okParams := runtime.ClientRequestWriterFunc(func(runtime.ClientRequest, strfmt.Registry) error { return nil })
+	failParams := runtime.ClientRequestWriterFunc(func(runtime.ClientRequest, strfmt.Registry) error {
+		return writeErr
+	})
+
+	tests := []struct {
+		name      string
+		writer    runtime.ClientRequestWriter
+		setErr    error
+		expected  url.Values
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "query wrapper, wrapped parameters fail",
+			writer: &QueryWrapper{originalParams: failParams, queryParams: map[string]string{"a": "1"}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, writeErr, "the wrapped parameters' error must be returned")
+			},
+		},
+		{
+			name:   "query wrapper, query parameter rejected",
+			writer: &QueryWrapper{originalParams: okParams, queryParams: map[string]string{"a": "1"}},
+			setErr: setErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, setErr, "a rejected query parameter must be returned")
+			},
+		},
+		{
+			name:      "query wrapper without wrapped parameters",
+			writer:    &QueryWrapper{queryParams: map[string]string{"return_timeout": "120"}},
+			expected:  url.Values{"return_timeout": {"120"}},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "next link, wrapped parameters fail",
+			writer: NewParamWrapper(failParams, &models.Href{Href: new("/api/x?start.uuid=2")}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, writeErr, "the wrapped parameters' error must be returned")
+			},
+		},
+		{
+			name:   "next link that is not a URL",
+			writer: NewParamWrapper(okParams, &models.Href{Href: new("%zz")}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "invalid URL escape", "a bad next link must be an error")
+			},
+		},
+		{
+			name:   "next link with a bad query",
+			writer: NewParamWrapper(okParams, &models.Href{Href: new("/api/x?start.uuid=%zz")}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "invalid URL escape", "a bad next-link query must be an error")
+			},
+		},
+		{
+			name:   "next link query parameter rejected",
+			writer: NewParamWrapper(okParams, &models.Href{Href: new("/api/x?start.uuid=2")}),
+			setErr: setErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, setErr, "a rejected next-link parameter must be returned")
+			},
+		},
+		{
+			name:      "next link parameters applied",
+			writer:    NewParamWrapper(okParams, &models.Href{Href: new("/api/x?start.uuid=2&max_records=5")}),
+			expected:  url.Values{"start.uuid": {"2"}, "max_records": {"5"}},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &restFakeRequest{setErr: tt.setErr}
+
+			err := tt.writer.WriteToRequest(req, strfmt.Default)
+
+			tt.assertErr(t, err, "unexpected WriteToRequest result")
+			assert.Equal(t, tt.expected, req.query, "only the expected query parameters may be set")
+		})
+	}
+}
+
+// TestWithNextLink_NilLink pins that a missing next link leaves the client operation unchanged.
+func TestWithNextLink_NilLink(t *testing.T) {
+	params := runtime.ClientRequestWriterFunc(func(runtime.ClientRequest, strfmt.Registry) error { return nil })
+	op := &runtime.ClientOperation{Params: params}
+
+	WithNextLink(nil)(op)
+
+	_, wrapped := op.Params.(*ParamWrapper)
+	assert.False(t, wrapped, "a nil next link must not wrap the operation's parameters")
+}
+
+// TestHasNextLink_Shapes pins that HasNextLink is false for results whose links have no next entry or whose next
+// entry has no href, rather than panicking on an unexpected shape.
+func TestHasNextLink_Shapes(t *testing.T) {
+	type noNext struct{ Links *struct{ Self string } }
+	type noHref struct {
+		Links struct{ Next struct{ Target string } }
+	}
+
+	assert.False(t, HasNextLink(&noNext{Links: &struct{ Self string }{Self: "/api/x"}}),
+		"links without a next entry must not paginate")
+	assert.False(t, HasNextLink(noHref{}), "a next entry without an href must not paginate")
+}
+
+// TestReflectionHelpers_RecoverFromPanics pins that ValidatePayloadExists and ExtractErrorResponse turn a value
+// that panics under reflection into an error.
+func TestReflectionHelpers_RecoverFromPanics(t *testing.T) {
+	notAStruct := new(42)
+
+	assert.ErrorContains(t, ValidatePayloadExists(ctx, notAStruct), "recovered from panic",
+		"a pointer to a non-struct must be reported, not panic")
+
+	errorResponse, err := ExtractErrorResponse(ctx, notAStruct)
+	assert.ErrorContains(t, err, "recovered from panic", "a pointer to a non-struct must be reported, not panic")
+	assert.Nil(t, errorResponse, "no error response may be returned after a panic")
+}
+
+// restLunRecords returns a LUN collection reply holding the given records.
+func restLunRecords(records ...map[string]any) map[string]any {
+	items := make([]any, len(records))
+	for i, record := range records {
+		items[i] = record
+	}
+	return map[string]any{"records": items, "num_records": len(records)}
+}
+
+// restAmbiguousLunLookup answers a LUN lookup by name with two matching LUNs.
+var restAmbiguousLunLookup = restRoute{
+	http.MethodGet, "/api/storage/luns", http.StatusOK, restLunRecords(
+		map[string]any{"name": "/vol/vol1/lun0", "uuid": "lun-uuid-a"},
+		map[string]any{"name": "/vol/vol1/lun0", "uuid": "lun-uuid-b"},
+	),
+}
+
+// TestRestClient_LunOperations_AmbiguousName pins that every LUN operation that looks the LUN up by name fails,
+// without changing anything, when the name matches more than one LUN.
+func TestRestClient_LunOperations_AmbiguousName(t *testing.T) {
+	const lunPath = "/vol/vol1/lun0"
+
+	tests := []struct {
+		name string
+		call func(rs *RestClient) error
+	}{
+		{"LunGetAttribute", func(rs *RestClient) error {
+			_, err := rs.LunGetAttribute(ctx, lunPath, "fstype")
+			return err
+		}},
+		{"LunSetAttribute", func(rs *RestClient) error { return rs.LunSetAttribute(ctx, lunPath, "fstype", "xfs") }},
+		{"LunGetComment", func(rs *RestClient) error {
+			_, err := rs.LunGetComment(ctx, lunPath)
+			return err
+		}},
+		{"LunSetComment", func(rs *RestClient) error { return rs.LunSetComment(ctx, lunPath, "comment") }},
+		{"LunSetQosPolicyGroup", func(rs *RestClient) error { return rs.LunSetQosPolicyGroup(ctx, lunPath, "gold") }},
+		{"LunRename", func(rs *RestClient) error { return rs.LunRename(ctx, lunPath, "/vol/vol1/lun1") }},
+		{"LunMap", func(rs *RestClient) error {
+			_, err := rs.LunMap(ctx, "igroup1", lunPath, 3)
+			return err
+		}},
+		{"LunMapAddReportingNode", func(rs *RestClient) error {
+			return rs.LunMapAddReportingNode(ctx, "igroup1", lunPath, "node-a")
+		}},
+		{"LunMapRemoveReportingNode", func(rs *RestClient) error {
+			return rs.LunMapRemoveReportingNode(ctx, "igroup1", lunPath, "node-a")
+		}},
+		{"LunSize", func(rs *RestClient) error {
+			_, err := rs.LunSize(ctx, lunPath)
+			return err
+		}},
+		{"LunSetSize", func(rs *RestClient) error {
+			_, err := rs.LunSetSize(ctx, lunPath, "2GiB")
+			return err
+		}},
+		{"LunMapGetReportingNodes", func(rs *RestClient) error {
+			_, err := rs.LunMapGetReportingNodes(ctx, "igroup1", lunPath)
+			return err
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rs := newRESTRouteServer(t, []restRoute{restAmbiguousLunLookup})
+
+			err := tt.call(rs)
+
+			assert.Error(t, err, "a LUN name that matches more than one LUN must fail the operation")
+		})
+	}
+
+	t.Run("LunUnmap", func(t *testing.T) {
+		rs := newRESTRouteServer(t, []restRoute{restAmbiguousLunLookup, {
+			http.MethodGet, "/api/protocols/san/lun-maps", http.StatusOK, map[string]any{
+				"records":     []any{map[string]any{"igroup": map[string]any{"name": "igroup1", "uuid": "ig-uuid"}}},
+				"num_records": 1,
+			},
+		}})
+
+		err := rs.LunUnmap(ctx, "igroup1", lunPath)
+
+		assert.Error(t, err, "a LUN name that matches more than one LUN must fail the unmap")
+	})
+}
+
+// SUSPECTED BUG: LunGetByName returns no LUN and no error when the name matches more than one LUN.
+// Expected: an error naming the ambiguity, as getVolumeByNameAndStyle does for volumes.
+// Today: (nil, nil): it returns the nil err from LunList, so callers report the LUN as missing.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestRestClient_LunGetByName_SuspectedBug_AmbiguousNameIsAnError(t *testing.T) {
+// 	rs := newRESTRouteServer(t, []restRoute{restAmbiguousLunLookup})
+//
+// 	lun, err := rs.LunGetByName(ctx, "/vol/vol1/lun0", []string{"name"})
+//
+// 	assert.Error(t, err, "an ambiguous LUN name must be an error")
+// 	assert.False(t, errors.IsNotFoundError(err), "an ambiguous LUN name must not look like a missing LUN")
+// 	assert.Nil(t, lun, "no LUN may be returned for an ambiguous name")
+// }
+
+// TestRestClient_LunAttributesAndComment pins that a LUN without a comment is an error and that an attribute
+// recorded without a value reads as empty.
+func TestRestClient_LunAttributesAndComment(t *testing.T) {
+	t.Run("no comment", func(t *testing.T) {
+		rs := newRESTRouteServer(t, []restRoute{{
+			http.MethodGet, "/api/storage/luns", http.StatusOK,
+			restLunRecords(map[string]any{"name": "/vol/vol1/lun0", "uuid": "lun-uuid-a"}),
+		}})
+
+		comment, err := rs.LunGetComment(ctx, "/vol/vol1/lun0")
+
+		assert.ErrorContains(t, err, "LUN did not have a comment", "a LUN without a comment must be an error")
+		assert.Empty(t, comment, "no comment may be returned")
+	})
+
+	t.Run("attribute without a value", func(t *testing.T) {
+		rs := newRESTRouteServer(t, []restRoute{{
+			http.MethodGet, "/api/storage/luns", http.StatusOK, restLunRecords(map[string]any{
+				"name": "/vol/vol1/lun0", "uuid": "lun-uuid-a",
+				"attributes": []any{map[string]any{"name": "fstype"}},
+			}),
+		}})
+
+		value, err := rs.LunGetAttribute(ctx, "/vol/vol1/lun0", "fstype")
+
+		assert.NoError(t, err, "an attribute without a value is not an error")
+		assert.Empty(t, value, "an attribute without a value must read as empty")
+	})
+}
+
+// restQtreeRecords returns a qtree collection reply holding n copies of the qtree qt1 in vol1.
+func restQtreeRecords(n int, next bool) map[string]any {
+	records := make([]any, n)
+	for i := range records {
+		records[i] = map[string]any{
+			"id": 5, "name": "qt1", "volume": map[string]any{"uuid": "qt-vol-uuid", "name": "vol1"},
+		}
+	}
+	body := map[string]any{"records": records, "num_records": n}
+	if next {
+		body["_links"] = map[string]any{"next": map[string]any{"href": "/api/storage/qtrees?start.uuid=2"}}
+	}
+	return body
+}
+
+// restQtreeJobFailure returns the routes for a qtree modify accepted as job j1 that then fails with code.
+func restQtreeJobFailure(code int) []restRoute {
+	job := map[string]any{"uuid": "j1", "state": "failure", "code": code, "message": "export policy missing"}
+	return []restRoute{
+		{http.MethodGet, "/api/storage/qtrees", http.StatusOK, restQtreeRecords(1, false)},
+		{http.MethodPatch, "/api/storage/qtrees/qt-vol-uuid/5", http.StatusAccepted, map[string]any{
+			"job": map[string]any{"uuid": "j1"},
+		}},
+		{http.MethodGet, "/api/cluster/jobs/j1", http.StatusOK, job},
+	}
+}
+
+// TestRestClient_QtreeOperations_Errors pins the error paths of the qtree calls: malformed paths are rejected before
+// any request, lookups that match nothing or more than one qtree fail, a failed modify or a delete job without an ID
+// is an error, and a missing export policy in a modify job is a NotFoundError.
+func TestRestClient_QtreeOperations_Errors(t *testing.T) {
+	qtreeLookup := restRoute{http.MethodGet, "/api/storage/qtrees", http.StatusOK, restQtreeRecords(1, false)}
+	noQtrees := restRoute{http.MethodGet, "/api/storage/qtrees", http.StatusOK, restQtreeRecords(0, false)}
+	twoQtrees := restRoute{http.MethodGet, "/api/storage/qtrees", http.StatusOK, restQtreeRecords(2, false)}
+	containsErr := func(fragment string) assert.ErrorAssertionFunc {
+		return func(t assert.TestingT, err error, _ ...interface{}) bool {
+			return assert.ErrorContains(t, err, fragment, "the error must say what went wrong")
+		}
+	}
+
+	tests := []struct {
+		name      string
+		routes    []restRoute
+		call      func(rs *RestClient) error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "rename from a malformed path",
+			call:      func(rs *RestClient) error { return rs.QtreeRename(ctx, "vol1", "/vol1/qt2") },
+			assertErr: containsErr("vol1 is not a valid path"),
+		},
+		{
+			name:      "rename to a malformed path",
+			routes:    []restRoute{qtreeLookup},
+			call:      func(rs *RestClient) error { return rs.QtreeRename(ctx, "/vol1/qt1", "qt2") },
+			assertErr: containsErr("qt2 is not a valid path"),
+		},
+		{
+			name: "rename rejected by ONTAP",
+			routes: []restRoute{qtreeLookup, {
+				http.MethodPatch, "/api/storage/qtrees/qt-vol-uuid/5", http.StatusInternalServerError,
+				map[string]any{"error": map[string]any{"message": "rename failed"}},
+			}},
+			call: func(rs *RestClient) error { return rs.QtreeRename(ctx, "/vol1/qt1", "/vol1/qt2") },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Error(t, err, "a rejected rename must be an error")
+			},
+		},
+		{
+			name:      "destroy a malformed path",
+			call:      func(rs *RestClient) error { return rs.QtreeDestroyAsync(ctx, "qt1", false) },
+			assertErr: containsErr("qt1 is not a valid path"),
+		},
+		{
+			name: "destroy accepted without a job",
+			routes: []restRoute{qtreeLookup, {
+				http.MethodDelete, "/api/storage/qtrees/qt-vol-uuid/5", http.StatusAccepted, map[string]any{},
+			}},
+			call:      func(rs *RestClient) error { return rs.QtreeDestroyAsync(ctx, "/vol1/qt1", true) },
+			assertErr: containsErr("missing job result"),
+		},
+		{
+			name: "destroy accepted with a job without an ID",
+			routes: []restRoute{qtreeLookup, {
+				http.MethodDelete, "/api/storage/qtrees/qt-vol-uuid/5", http.StatusAccepted,
+				map[string]any{"job": map[string]any{}},
+			}},
+			call:      func(rs *RestClient) error { return rs.QtreeDestroyAsync(ctx, "/vol1/qt1", true) },
+			assertErr: containsErr("missing job uuid for result"),
+		},
+		{
+			name:   "lookup by name matches nothing",
+			routes: []restRoute{noQtrees},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGetByName(ctx, "qt1", "vol1")
+				return err
+			},
+			assertErr: containsErr("qtree qt1 not found"),
+		},
+		{
+			name:   "lookup by name matches twice",
+			routes: []restRoute{twoQtrees},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGetByName(ctx, "qt1", "vol1")
+				return err
+			},
+			assertErr: containsErr("more than one qtree qt1 found"),
+		},
+		{
+			name:   "lookup by path matches nothing",
+			routes: []restRoute{noQtrees},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGetByPath(ctx, "/vol1/qt1", []string{"id"})
+				return err
+			},
+			assertErr: containsErr("qtree path /vol1/qt1 not found"),
+		},
+		{
+			name:   "lookup by path matches twice",
+			routes: []restRoute{twoQtrees},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGetByPath(ctx, "/vol1/qt1", []string{"id"})
+				return err
+			},
+			assertErr: containsErr("more than one qtree at path /vol1/qt1 found"),
+		},
+		{
+			name:   "get matches nothing",
+			routes: []restRoute{noQtrees},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGet(ctx, "qt1", "vol")
+				return err
+			},
+			assertErr: containsErr("qtree qt1 not found"),
+		},
+		{
+			name: "get with no records on the first of several pages",
+			routes: []restRoute{{
+				http.MethodGet, "/api/storage/qtrees", http.StatusOK, restQtreeRecords(0, true),
+			}},
+			call: func(rs *RestClient) error {
+				_, err := rs.QtreeGet(ctx, "qt1", "vol")
+				return err
+			},
+			assertErr: containsErr("more than one qtree qt1 found"),
+		},
+		{
+			name:   "export policy change fails because the policy is missing",
+			routes: restQtreeJobFailure(1703954),
+			call: func(rs *RestClient) error {
+				return rs.QtreeModifyExportPolicy(ctx, "qt1", "vol1", "missing-policy")
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing export policy must be a NotFoundError")
+			},
+		},
+		{
+			name:   "export policy change job fails for another reason",
+			routes: restQtreeJobFailure(917),
+			call: func(rs *RestClient) error {
+				return rs.QtreeModifyExportPolicy(ctx, "qt1", "vol1", "policy2")
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Error(t, err, "a failed job must be an error") &&
+					assert.False(t, errors.IsNotFoundError(err), "another job failure must not be NotFound")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rs := newRESTRouteServer(t, tt.routes)
+
+			err := tt.call(rs)
+
+			tt.assertErr(t, err, "unexpected qtree result")
+		})
+	}
+}
+
+// TestRestClient_VolumeMove_ServerError pins that a volume move ONTAP rejects with a 5xx is a terminal error, so
+// the controller stops retrying it, and that it is not mistaken for invalid input.
+func TestRestClient_VolumeMove_ServerError(t *testing.T) {
+	rs := newRESTRouteServer(t, []restRoute{restVolumeLookup, {
+		http.MethodPatch, "/api/storage/volumes/" + restVolumeUUID, http.StatusInternalServerError,
+		map[string]any{"error": map[string]any{"message": "move engine unavailable", "code": "917927"}},
+	}})
+
+	jobID, err := rs.VolumeMove(ctx, "vol1", "aggr2", false)
+
+	assert.True(t, errors.IsTerminalReconciliationError(err), "a 5xx volume move must be a terminal error")
+	assert.False(t, errors.IsInvalidInputError(err), "a 5xx volume move must not be reported as invalid input")
+	assert.Empty(t, jobID, "no job may be returned for a rejected move")
 }

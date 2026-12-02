@@ -20,6 +20,7 @@ import (
 	. "github.com/netapp/trident/logging"
 	"github.com/netapp/trident/storage"
 	fake_storage "github.com/netapp/trident/storage/fake"
+	drivers "github.com/netapp/trident/storage_drivers"
 	"github.com/netapp/trident/storage_drivers/fake"
 	tu "github.com/netapp/trident/storage_drivers/fake/test_utils"
 )
@@ -96,6 +97,64 @@ func TestNewBackend(t *testing.T) {
 	if expected.Config.String() != backend.Config.String() {
 		t.Fatalf("%v differs:  '%v' != '%v'", "Config", expected.Config.String(), backend.Config.String())
 	}
+}
+
+// TestNewTridentBackend_UUIDAndConfigErrors pins that a backend without a UUID gets a new one, and that a driver
+// config that cannot be marshalled fails both NewTridentBackend and Apply without changing the CR.
+func TestNewTridentBackend_UUIDAndConfigErrors(t *testing.T) {
+	validConfig := storage.PersistentStorageBackendConfig{
+		FakeStorageDriverConfig: &drivers.FakeStorageDriverConfig{
+			CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{StorageDriverName: "fake"},
+		},
+	}
+	invalidConfig := storage.PersistentStorageBackendConfig{
+		FakeStorageDriverConfig: &drivers.FakeStorageDriverConfig{
+			CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{
+				StorageDriverName: "fake", StoragePrefixRaw: json.RawMessage("{"),
+			},
+		},
+	}
+
+	t.Run("missing UUID is generated", func(t *testing.T) {
+		backend, err := NewTridentBackend(context.Background(), &storage.BackendPersistent{
+			Name: "backend-a", Config: validConfig,
+		})
+
+		require.NoError(t, err, "a backend without a UUID must still convert")
+		_, parseErr := uuid.Parse(backend.BackendUUID)
+		assert.NoError(t, parseErr, "the generated backend UUID must be a valid UUID")
+	})
+
+	t.Run("config that cannot be marshalled", func(t *testing.T) {
+		backend, err := NewTridentBackend(context.Background(), &storage.BackendPersistent{
+			Name: "backend-a", BackendUUID: "uuid-a", Config: invalidConfig,
+		})
+
+		assert.ErrorContains(t, err, "error calling MarshalJSON", "the marshal error must be returned")
+		assert.Nil(t, backend, "no backend CR may be returned when the config cannot be marshalled")
+	})
+
+	t.Run("apply with config that cannot be marshalled", func(t *testing.T) {
+		crd := &TridentBackend{BackendName: "backend-a", Online: true}
+
+		err := crd.Apply(context.Background(), &storage.BackendPersistent{Name: "backend-b", Config: invalidConfig})
+
+		assert.ErrorContains(t, err, "error calling MarshalJSON", "the marshal error must be returned")
+		assert.Equal(t, "backend-a", crd.BackendName, "a failed Apply must not change the CR")
+		assert.True(t, crd.Online, "a failed Apply must not change the CR")
+	})
+
+	t.Run("apply fills a missing UUID but never replaces one", func(t *testing.T) {
+		missing := &TridentBackend{}
+		existing := &TridentBackend{BackendUUID: "uuid-kept"}
+		persistent := &storage.BackendPersistent{Name: "backend-a", BackendUUID: "uuid-new", Config: validConfig}
+
+		require.NoError(t, missing.Apply(context.Background(), persistent), "Apply must accept a valid config")
+		require.NoError(t, existing.Apply(context.Background(), persistent), "Apply must accept a valid config")
+
+		assert.Equal(t, "uuid-new", missing.BackendUUID, "a CR without a UUID must take the backend's UUID")
+		assert.Equal(t, "uuid-kept", existing.BackendUUID, "a CR's UUID must never be replaced")
+	})
 }
 
 func backendWithDataLIFs(dataLIFs *[]string) *TridentBackend {

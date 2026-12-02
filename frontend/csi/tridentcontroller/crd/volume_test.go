@@ -165,3 +165,56 @@ func TestClient_UpdateVolume_PatchErrorPropagated(t *testing.T) {
 
 	assert.Error(t, err)
 }
+
+// TestClient_UpdateVolume_Failures pins that UpdateVolume returns the error and sends no patch when the Kubernetes
+// clients cannot be built or the stored volume config cannot be read, so a corrupt CR is never overwritten.
+func TestClient_UpdateVolume_Failures(t *testing.T) {
+	const ns = "trident"
+	update := &models.NodeVolumeUpdate{LUKSPassphraseNames: namesPtr([]string{"luks-a"})}
+
+	tests := []struct {
+		name      string
+		configRaw []byte
+		noClient  bool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "Kubernetes clients cannot be built",
+			noClient:  true,
+			assertErr: assert.Error,
+		},
+		{
+			name:      "stored config is not JSON",
+			configRaw: []byte(`{not json`),
+			assertErr: errContains("could not parse existing volume config"),
+		},
+		{
+			name:      "stored passphrase names are not a string list",
+			configRaw: []byte(`{"luksPassphraseNames": "luks-a"}`),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noClient {
+				c := newUnbuildableClient(t)
+				tc.assertErr(t, c.UpdateVolume(context.Background(), "vol1", update),
+					"a client that cannot be built must fail the update")
+				assert.Nil(t, c.tridentClient, "a failed build must not leave a Trident clientset behind")
+				return
+			}
+
+			tridentClient := tridentfake.NewSimpleClientset(testVolumeCR("vol1", ns, tc.configRaw))
+			c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+			err := c.UpdateVolume(context.Background(), "vol1", update)
+			tc.assertErr(t, err, "an unreadable stored config must fail the update")
+			assert.Empty(t, onlyPatchActions(tridentClient.Actions()), "no patch may be sent for an unreadable config")
+			stored, getErr := tridentClient.TridentV1().TridentVolumes(ns).Get(context.Background(), "vol1",
+				metav1.GetOptions{})
+			require.NoError(t, getErr, "the volume must still exist")
+			assert.Equal(t, tc.configRaw, stored.Config.Raw, "the stored config must be left as it was")
+		})
+	}
+}

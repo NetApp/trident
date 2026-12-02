@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	tridentconfig "github.com/netapp/trident/config"
 	"github.com/netapp/trident/mocks/mock_utils/mock_devices"
 	mockexec "github.com/netapp/trident/mocks/mock_utils/mock_exec"
 	"github.com/netapp/trident/mocks/mock_utils/mock_filesystem"
@@ -6224,6 +6225,31 @@ func TestClient_GraftAttachment(t *testing.T) {
 		assert.Error(t, err)
 		assert.Nil(t, result)
 	})
+
+	t.Run("error when sessions cannot be ensured", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockCommand := mockexec.NewMockCommand(ctrl)
+		mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node").
+			Return(nil, errors.New("iscsiadm failed")).Times(1)
+		mockDevices := mock_devices.NewMockDevices(ctrl)
+		mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(1)
+
+		client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, nil,
+			afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+		publishInfo := &models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{
+				IscsiAccessInfo: models.IscsiAccessInfo{
+					IscsiTargetIQN:    "iqn.2010-01.com.netapp:target-1",
+					IscsiTargetPortal: "10.0.0.1",
+				},
+			},
+		}
+		result, err := client.GraftAttachment(context.Background(), publishInfo)
+
+		assert.ErrorContains(t, err, "iSCSI login failed", "a failure to ensure any session must stop the graft")
+		assert.Nil(t, result, "a failed graft must not return attachment info")
+	})
 }
 
 func TestClient_PruneAttachment(t *testing.T) {
@@ -6676,4 +6702,1842 @@ func TestClient_determinePortalsSafeForLogout(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Nil(t, result)
 	})
+}
+
+// TestClient_IsSessionStale pins that only a FAILED sysfs session state is stale and that a missing state
+// file is not.
+func TestClient_IsSessionStale(t *testing.T) {
+	tests := []struct {
+		name      string
+		state     string
+		writeFile bool
+		expected  bool
+	}{
+		{name: "logged in", state: "LOGGED_IN\n", writeFile: true, expected: false},
+		{name: "failed", state: "FAILED", writeFile: true, expected: true},
+		{name: "missing state file", writeFile: false, expected: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			memFs := afero.NewMemMapFs()
+			if tc.writeFile {
+				require.NoError(t, afero.WriteFile(memFs, "/sys/class/iscsi_session/session7/state",
+					[]byte(tc.state), 0o644), "the session state file must be written")
+			}
+			client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: memFs}, nil)
+
+			assert.Equal(t, tc.expected, client.IsSessionStale(context.Background(), "7"),
+				"only a FAILED session state must be stale")
+		})
+	}
+}
+
+// TestClient_InspectAllISCSISessions pins the stale and non-stale portal lists and the per-portal remediation
+// that InspectAllISCSISessions derives from published vs. current sessions.
+func TestClient_InspectAllISCSISessions(t *testing.T) {
+	const (
+		targetIQN   = "iqn.2010-01.com.netapp:target-1"
+		portal      = "10.0.0.1"
+		otherPortal = "10.0.0.9"
+		sessionID   = "3"
+	)
+	waitTime := 10 * time.Second
+
+	publishedData := func() *models.ISCSISessionData {
+		return &models.ISCSISessionData{
+			PortalInfo: models.PortalInfo{ISCSITargetIQN: targetIQN, Source: SessionSourceNodeStage},
+			LUNs:       models.LUNs{Info: map[int32]string{0: "vol0"}},
+		}
+	}
+	currentData := func() *models.ISCSISessionData {
+		return &models.ISCSISessionData{
+			PortalInfo: models.PortalInfo{
+				ISCSITargetIQN: targetIQN,
+				SessionNumber:  sessionID,
+				ReasonInvalid:  models.NotInvalid,
+				Source:         SessionSourceCurrentStatus,
+			},
+			LUNs: models.LUNs{Info: map[int32]string{0: ""}},
+		}
+	}
+	otherCurrent := map[string]*models.ISCSISessionData{otherPortal: currentData()}
+
+	tests := []struct {
+		name              string
+		published         map[string]*models.ISCSISessionData
+		current           map[string]*models.ISCSISessionData
+		sessionState      string
+		expectedStale     []string
+		expectedNonStale  []string
+		expectRemediation models.ISCSIAction
+		verify            func(t *testing.T, published *models.ISCSISessions)
+	}{
+		{
+			name: "no published sessions",
+		},
+		{
+			name:              "no current sessions",
+			published:         map[string]*models.ISCSISessionData{portal: publishedData()},
+			expectedNonStale:  []string{portal},
+			expectRemediation: models.LoginScan,
+		},
+		{
+			name:      "published session data is nil",
+			published: map[string]*models.ISCSISessionData{portal: nil},
+			current:   otherCurrent,
+		},
+		{
+			name: "published session missing target IQN",
+			published: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := publishedData()
+				d.PortalInfo.ISCSITargetIQN = ""
+				return d
+			}()},
+			current:           otherCurrent,
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:              "portal missing from current sessions",
+			published:         map[string]*models.ISCSISessionData{portal: publishedData()},
+			current:           otherCurrent,
+			expectedNonStale:  []string{portal},
+			expectRemediation: models.LoginScan,
+		},
+		{
+			name:              "current session lookup fails for blank portal",
+			published:         map[string]*models.ISCSISessionData{" ": publishedData()},
+			current:           otherCurrent,
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:              "current session data is nil",
+			published:         map[string]*models.ISCSISessionData{portal: publishedData()},
+			current:           map[string]*models.ISCSISessionData{portal: nil},
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:      "current session missing target IQN",
+			published: map[string]*models.ISCSISessionData{portal: publishedData()},
+			current: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := currentData()
+				d.PortalInfo.ISCSITargetIQN = ""
+				return d
+			}()},
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:      "current session invalid",
+			published: map[string]*models.ISCSISessionData{portal: publishedData()},
+			current: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := currentData()
+				d.PortalInfo.ReasonInvalid = models.MissingMpathDevice
+				return d
+			}()},
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:      "target IQN mismatch",
+			published: map[string]*models.ISCSISessionData{portal: publishedData()},
+			current: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := currentData()
+				d.PortalInfo.ISCSITargetIQN = "iqn.2010-01.com.netapp:other"
+				return d
+			}()},
+			expectRemediation: models.NoAction,
+		},
+		{
+			name:              "stale session first identified",
+			published:         map[string]*models.ISCSISessionData{portal: publishedData()},
+			current:           map[string]*models.ISCSISessionData{portal: currentData()},
+			sessionState:      "FAILED",
+			expectRemediation: models.NoAction,
+			verify: func(t *testing.T, published *models.ISCSISessions) {
+				assert.True(t, published.Info[portal].PortalInfo.IsFirstIdentifiedStaleAtSet(),
+					"a newly stale session must record when it was first seen stale")
+			},
+		},
+		{
+			name: "stale session exceeds wait time",
+			published: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := publishedData()
+				d.PortalInfo.FirstIdentifiedStaleAt = time.Now().Add(-time.Hour)
+				return d
+			}()},
+			current:           map[string]*models.ISCSISessionData{portal: currentData()},
+			sessionState:      "FAILED",
+			expectedStale:     []string{portal},
+			expectRemediation: models.LoginScan,
+		},
+		{
+			name: "recovered session missing LUNs",
+			published: map[string]*models.ISCSISessionData{portal: func() *models.ISCSISessionData {
+				d := publishedData()
+				d.PortalInfo.FirstIdentifiedStaleAt = time.Now().Add(-time.Minute)
+				d.LUNs = models.LUNs{Info: map[int32]string{0: "vol0", 1: "vol1"}}
+				return d
+			}()},
+			current:           map[string]*models.ISCSISessionData{portal: currentData()},
+			sessionState:      "LOGGED_IN",
+			expectedNonStale:  []string{portal},
+			expectRemediation: models.Scan,
+			verify: func(t *testing.T, published *models.ISCSISessions) {
+				assert.False(t, published.Info[portal].PortalInfo.IsFirstIdentifiedStaleAtSet(),
+					"a recovered session must clear its first-stale time")
+			},
+		},
+		{
+			name:              "healthy session",
+			published:         map[string]*models.ISCSISessionData{portal: publishedData()},
+			current:           map[string]*models.ISCSISessionData{portal: currentData()},
+			sessionState:      "LOGGED_IN",
+			expectRemediation: models.NoAction,
+			verify: func(t *testing.T, published *models.ISCSISessions) {
+				assert.False(t, published.Info[portal].PortalInfo.LastAccessTime.IsZero(),
+					"a healthy session must record its last access time")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			memFs := afero.NewMemMapFs()
+			if tc.sessionState != "" {
+				require.NoError(t, afero.WriteFile(memFs,
+					fmt.Sprintf("/sys/class/iscsi_session/session%s/state", sessionID), []byte(tc.sessionState), 0o644),
+					"the session state file must be written")
+			}
+			client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: memFs}, nil)
+
+			published := &models.ISCSISessions{Info: tc.published}
+			current := &models.ISCSISessions{Info: tc.current}
+
+			stale, nonStale := client.InspectAllISCSISessions(context.Background(), published, current, waitTime)
+
+			assert.Equal(t, tc.expectedStale, stale, "the stale portals must be reported")
+			assert.Equal(t, tc.expectedNonStale, nonStale, "the non-stale portals needing action must be reported")
+			for portal, data := range tc.published {
+				if data != nil {
+					assert.Equal(t, tc.expectRemediation, data.Remediation, "portal %q remediation", portal)
+				}
+			}
+			if tc.verify != nil {
+				tc.verify(t, published)
+			}
+		})
+	}
+}
+
+// TestClient_PopulateCurrentSessions pins that PopulateCurrentSessions records one entry per usable portal
+// with the right invalid reason (duplicate portal, missing multipath device) and CHAP state, and surfaces failures.
+func TestClient_PopulateCurrentSessions(t *testing.T) {
+	const (
+		targetIQN    = "iqn.2010-01.com.netapp:target-1"
+		sessionsList = "tcp: [1] 10.0.0.1:3260,1028 " + targetIQN + " (non-flash)\n" +
+			"tcp: [2] 10.0.0.2:3260,1029 " + targetIQN + " (non-flash)\n" +
+			"tcp: [4] 10.0.0.2:3260,1030 " + targetIQN + " (non-flash)\n" +
+			"tcp: [6] 10.0.0.6:3260,1031 " + targetIQN + " (non-flash)\n"
+	)
+
+	writeSession := func(t *testing.T, fs afero.Fs, session, host, lun, block string, chap bool) {
+		t.Helper()
+		sessionPath := "/sys/class/iscsi_session/session" + session
+		require.NoError(t, fs.MkdirAll(fmt.Sprintf("%s/device/target%s:0:0/%s:0:0:%s/block/%s",
+			sessionPath, host, host, lun, block), 0o755), "the session device tree must be created")
+		files := map[string]string{
+			"targetname":  targetIQN,
+			"username":    "(null)",
+			"username_in": "(null)",
+			"password":    "(null)",
+			"password_in": "(null)",
+		}
+		if chap {
+			files["username"] = "user"
+			files["password"] = "secret"
+		}
+		for name, content := range files {
+			require.NoError(t, afero.WriteFile(fs, sessionPath+"/"+name, []byte(content), 0o644),
+				"session file %s must be written", name)
+		}
+	}
+
+	tests := []struct {
+		name            string
+		getCommand      func(ctrl *gomock.Controller) tridentexec.Command
+		setupFs         func(t *testing.T, fs afero.Fs)
+		getDevices      func(ctrl *gomock.Controller) devices.Devices
+		hostMapLookups  int
+		assertError     assert.ErrorAssertionFunc
+		expectPortals   map[string]models.PortalInvalid
+		expectCHAPOnSID string
+	}{
+		{
+			name: "session info error",
+			getCommand: func(ctrl *gomock.Controller) tridentexec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+					Return(nil, errors.New("iscsiadm failed")).Times(1)
+				return mockCommand
+			},
+			setupFs:    func(t *testing.T, fs afero.Fs) {},
+			getDevices: func(ctrl *gomock.Controller) devices.Devices { return mock_devices.NewMockDevices(ctrl) },
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "failed to get iSCSI session information",
+					"a session listing failure must be reported")
+			},
+		},
+		{
+			name: "iSCSI devices error",
+			getCommand: func(ctrl *gomock.Controller) tridentexec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+					Return([]byte(sessionsList), nil).Times(1)
+				return mockCommand
+			},
+			setupFs:    func(t *testing.T, fs afero.Fs) {},
+			getDevices: func(ctrl *gomock.Controller) devices.Devices { return mock_devices.NewMockDevices(ctrl) },
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, os.ErrNotExist, "a missing iscsi_session sysfs dir must be reported")
+			},
+		},
+		{
+			name: "no iSCSI devices",
+			getCommand: func(ctrl *gomock.Controller) tridentexec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+					Return([]byte(sessionsList), nil).Times(1)
+				return mockCommand
+			},
+			setupFs: func(t *testing.T, fs afero.Fs) {
+				require.NoError(t, fs.MkdirAll("/sys/class/iscsi_session", 0o755), "sysfs dir must be created")
+			},
+			getDevices:    func(ctrl *gomock.Controller) devices.Devices { return mock_devices.NewMockDevices(ctrl) },
+			assertError:   assert.NoError,
+			expectPortals: map[string]models.PortalInvalid{},
+		},
+		{
+			name: "classifies current sessions",
+			getCommand: func(ctrl *gomock.Controller) tridentexec.Command {
+				mockCommand := mockexec.NewMockCommand(ctrl)
+				mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+					Return([]byte(sessionsList), nil).Times(1)
+				return mockCommand
+			},
+			setupFs: func(t *testing.T, fs afero.Fs) {
+				writeSession(t, fs, "1", "3", "1", "sdb", true)
+				writeSession(t, fs, "2", "4", "2", "sdc", false)
+				writeSession(t, fs, "3", "5", "3", "sdd", false)
+				writeSession(t, fs, "5", "7", "bad", "sde", false)
+				writeSession(t, fs, "6", "8", "4", "sdf", false)
+			},
+			getDevices: func(ctrl *gomock.Controller) devices.Devices {
+				mockDevices := mock_devices.NewMockDevices(ctrl)
+				mockDevices.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdb").Return("dm-0").Times(1)
+				mockDevices.EXPECT().FindDevicesForMultipathDevice(gomock.Any(), "dm-0").
+					Return([]string{"sdb"}).Times(1)
+				for _, dev := range []string{"sdc", "sdd", "sde", "sdf"} {
+					mockDevices.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), dev).Return("").Times(1)
+				}
+				return mockDevices
+			},
+			hostMapLookups:  1,
+			expectCHAPOnSID: "1",
+			assertError:     assert.NoError,
+			expectPortals: map[string]models.PortalInvalid{
+				"10.0.0.1": models.NotInvalid,
+				"10.0.0.2": models.DuplicatePortals,
+				"10.0.0.6": models.MissingMpathDevice,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			memFs := afero.NewMemMapFs()
+			tc.setupFs(t, memFs)
+
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockReconcileUtils.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).
+				Return(map[int]int{3: 1}).Times(tc.hostMapLookups)
+
+			client := NewDetailed("", tc.getCommand(ctrl), nil, nil, tc.getDevices(ctrl), nil, nil,
+				mockReconcileUtils, afero.Afero{Fs: memFs}, nil)
+
+			currentSessions := models.NewISCSISessions()
+			err := client.PopulateCurrentSessions(context.Background(), currentSessions)
+
+			tc.assertError(t, err, "PopulateCurrentSessions must return the expected error")
+			if tc.expectPortals == nil {
+				return
+			}
+			require.Len(t, currentSessions.Info, len(tc.expectPortals), "one entry must exist per usable portal")
+			for portal, reason := range tc.expectPortals {
+				data, err := currentSessions.ISCSISessionData(portal)
+				require.NoError(t, err, "portal %s must be recorded", portal)
+				assert.Equal(t, reason, data.PortalInfo.ReasonInvalid, "portal %s must get the expected reason", portal)
+				assert.Equal(t, targetIQN, data.PortalInfo.ISCSITargetIQN, "portal %s must carry the target", portal)
+				assert.Equal(t, SessionSourceCurrentStatus, data.PortalInfo.Source,
+					"portal %s must be sourced from current status", portal)
+			}
+			if tc.expectCHAPOnSID != "" {
+				data, err := currentSessions.ISCSISessionData("10.0.0.1")
+				require.NoError(t, err, "the CHAP portal must be recorded")
+				assert.True(t, data.PortalInfo.CHAPInUse(), "the session with CHAP credentials must report CHAP in use")
+				assert.Equal(t, tc.expectCHAPOnSID, data.PortalInfo.SessionNumber, "CHAP portal keeps its session")
+			}
+		})
+	}
+}
+
+// TestClient_EnsureSessionWithPortalDiscovery pins the iscsiadm discovery/configure/login sequence for a portal
+// without a session and the product error for each failing step.
+func TestClient_EnsureSessionWithPortalDiscovery(t *testing.T) {
+	const (
+		targetIQN  = "iqn.2010-01.com.netapp:target-1"
+		otherIQN   = "iqn.2010-01.com.netapp:target-2"
+		hostDataIP = "10.0.0.1"
+		peerIP     = "10.0.0.2"
+	)
+	sessionOut := []byte("tcp: [1] " + hostDataIP + ":3260,1028 " + targetIQN + " (non-flash)\n")
+	discoveryOut := []byte(hostDataIP + ":3260,1 " + targetIQN + "\n" +
+		peerIP + ":3260,2 " + targetIQN + "\n" +
+		"10.0.0.3:3260,3 " + otherIQN + "\n")
+
+	expectVersion := func(m *mockexec.MockCommand, err error) {
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-V").Return(nil, err).Times(1)
+	}
+	expectSessions := func(m *mockexec.MockCommand, out []byte, err error) {
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").Return(out, err).Times(1)
+	}
+	expectDiscovery := func(m *mockexec.MockCommand, out []byte, err error) {
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", hostDataIP).
+			Return(out, err).Times(1)
+	}
+	expectConfigure := func(m *mockexec.MockCommand, ip, name, value string, err error) {
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "-p", ip+":3260",
+			"-o", "update", "-n", name, "-v", value).Return(nil, err).Times(1)
+	}
+	expectLogin := func(m *mockexec.MockCommand, ip string, loginErr error) {
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "-p", ip+":3260",
+			"--op=update", "--name", "node.conn[0].timeo.login_timeout", "--value=10").Return(nil, nil).Times(1)
+		m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "-p", ip+":3260",
+			"--op=update", "--name", "node.session.initial_login_retry_max", "--value=1").Return(nil, nil).Times(1)
+		m.EXPECT().ExecuteWithTimeout(gomock.Any(), "iscsiadm", iscsiadmLoginTimeout, true, "-m", "node",
+			"-T", targetIQN, "-p", ip+":3260", "--login").Return(nil, loginErr).Times(1)
+	}
+
+	// Each LoginTarget lists devices once up front and once more after a successful login.
+	tests := []struct {
+		name           string
+		setup          func(m *mockexec.MockCommand)
+		deviceListings int
+		errContains    string
+	}{
+		{
+			name:        "iSCSI not supported",
+			setup:       func(m *mockexec.MockCommand) { expectVersion(m, errors.New("not found")) },
+			errContains: "iSCSI support not detected",
+		},
+		{
+			name: "session check fails",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, errors.New("iscsiadm failed"))
+			},
+			errContains: "could not check for iSCSI session",
+		},
+		{
+			name: "session already exists",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, sessionOut, nil)
+			},
+		},
+		{
+			name: "discovery fails",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, nil, errors.New("discovery failed"))
+			},
+			errContains: "could not run iSCSI discovery",
+		},
+		{
+			name: "discovery finds no targets",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, []byte(""), nil)
+			},
+			errContains: "iSCSI discovery found no targets",
+		},
+		{
+			name: "discovery finds no matching portal",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, []byte("10.0.0.3:3260,3 "+otherIQN+"\n"), nil)
+			},
+			errContains: "found no targets with portal",
+		},
+		{
+			name: "replacement timeout update fails",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, discoveryOut, nil)
+				expectConfigure(m, hostDataIP, "node.session.scan", "manual", errors.New("old iscsiadm"))
+				expectConfigure(m, hostDataIP, "node.session.timeo.replacement_timeout", "5",
+					errors.New("update failed"))
+			},
+			errContains: "set replacement timeout failed",
+		},
+		{
+			name: "login fails",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, discoveryOut, nil)
+				expectConfigure(m, hostDataIP, "node.session.scan", "manual", nil)
+				expectConfigure(m, hostDataIP, "node.session.timeo.replacement_timeout", "5", nil)
+				expectLogin(m, hostDataIP, errors.New("login failed"))
+			},
+			deviceListings: 1,
+			errContains:    "login to iSCSI target failed",
+		},
+		{
+			name: "recheck fails",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, discoveryOut, nil)
+				for _, ip := range []string{hostDataIP, peerIP} {
+					expectConfigure(m, ip, "node.session.scan", "manual", nil)
+					expectConfigure(m, ip, "node.session.timeo.replacement_timeout", "5", nil)
+					expectLogin(m, ip, nil)
+				}
+				expectSessions(m, nil, errors.New("iscsiadm failed"))
+			},
+			deviceListings: 4,
+			errContains:    "could not recheck for iSCSI session",
+		},
+		{
+			name: "session still missing after login",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, discoveryOut, nil)
+				for _, ip := range []string{hostDataIP, peerIP} {
+					expectConfigure(m, ip, "node.session.scan", "manual", nil)
+					expectConfigure(m, ip, "node.session.timeo.replacement_timeout", "5", nil)
+					expectLogin(m, ip, nil)
+				}
+				expectSessions(m, nil, nil)
+			},
+			deviceListings: 4,
+			errContains:    "NOT found",
+		},
+		{
+			name: "logs in to all portals of the matching target",
+			setup: func(m *mockexec.MockCommand) {
+				expectVersion(m, nil)
+				expectSessions(m, nil, nil)
+				expectDiscovery(m, discoveryOut, nil)
+				for _, ip := range []string{hostDataIP, peerIP} {
+					expectConfigure(m, ip, "node.session.scan", "manual", nil)
+					expectConfigure(m, ip, "node.session.timeo.replacement_timeout", "5", nil)
+					expectLogin(m, ip, nil)
+				}
+				expectSessions(m, sessionOut, nil)
+			},
+			deviceListings: 4,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			tc.setup(mockCommand)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(tc.deviceListings)
+
+			client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, nil,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			err := client.EnsureSessionWithPortalDiscovery(context.Background(), hostDataIP)
+
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains, "the failing step must be reported")
+			} else {
+				assert.NoError(t, err, "an existing or newly logged-in session must succeed")
+			}
+		})
+	}
+}
+
+// TestClient_EnsureSessionsWithPortalDiscovery pins that every portal is ensured in order and that the first
+// failing portal's error is returned.
+func TestClient_EnsureSessionsWithPortalDiscovery(t *testing.T) {
+	const targetIQN = "iqn.2010-01.com.netapp:target-1"
+	sessionOut := []byte("tcp: [1] 10.0.0.1:3260,1028 " + targetIQN + " (non-flash)\n" +
+		"tcp: [2] 10.0.0.2:3260,1029 " + targetIQN + " (non-flash)\n")
+
+	tests := []struct {
+		name        string
+		setup       func(m *mockexec.MockCommand)
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "all sessions exist",
+			setup: func(m *mockexec.MockCommand) {
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-V").Return(nil, nil).Times(2)
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").Return(sessionOut, nil).Times(2)
+			},
+			assertError: assert.NoError,
+		},
+		{
+			name: "first portal fails",
+			setup: func(m *mockexec.MockCommand) {
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-V").Return(nil, errors.New("not found")).Times(1)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "iSCSI support not detected", "first portal must stop it")
+			},
+		},
+		{
+			name: "second portal fails",
+			setup: func(m *mockexec.MockCommand) {
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-V").Return(nil, nil).Times(2)
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").Return(sessionOut, nil).Times(1)
+				m.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+					Return(nil, errors.New("iscsiadm failed")).Times(1)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "could not check for iSCSI session",
+					"a failure on a later portal must be returned")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			tc.setup(mockCommand)
+
+			client := NewDetailed("", mockCommand, nil, nil, nil, nil, nil, nil,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			err := client.EnsureSessionsWithPortalDiscovery(context.Background(), []string{"10.0.0.1", "10.0.0.2"})
+
+			tc.assertError(t, err, "EnsureSessionsWithPortalDiscovery must return the expected error")
+		})
+	}
+}
+
+// TestGetAllVolumeIDs_TrackingDirectory pins that GetAllVolumeIDs reads a real tracking directory and returns
+// only pvc-*.json regular files. The older TestGetAllVolumeIDs never calls the product function and uses a different
+// row shape, so these rows cannot be appended to it.
+func TestGetAllVolumeIDs_TrackingDirectory(t *testing.T) {
+	tests := []struct {
+		name     string
+		files    []string
+		dirs     []string
+		missing  bool
+		expected []string
+	}{
+		{name: "missing directory", missing: true, expected: nil},
+		{name: "empty directory", expected: nil},
+		{name: "no volume tracking files", files: []string{"other.json", "pvc-1.txt"}, expected: []string{}},
+		{
+			name:     "volume tracking files",
+			files:    []string{"pvc-123.json", "pvc-456.json", "notes.txt"},
+			dirs:     []string{"pvc-dir.json"},
+			expected: []string{"pvc-123", "pvc-456"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.missing {
+				dir = filepath.Join(dir, "missing")
+			}
+			for _, f := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, f), []byte("{}"), 0o600), "file must be written")
+			}
+			for _, d := range tc.dirs {
+				require.NoError(t, os.Mkdir(filepath.Join(dir, d), 0o700), "test dir must be created")
+			}
+
+			assert.Equal(t, tc.expected, GetAllVolumeIDs(context.Background(), dir),
+				"only pvc-*.json regular files must be reported as volume IDs")
+		})
+	}
+}
+
+// TestInitiateScanForLuns_AddressDiscovery pins that InitiateScanForLuns fails when SCSI address discovery
+// fails or finds no addresses.
+func TestInitiateScanForLuns_AddressDiscovery(t *testing.T) {
+	const target = "iqn.2010-01.com.netapp:target-1"
+
+	tests := []struct {
+		name        string
+		addresses   map[string]models.ScsiDeviceAddress
+		discoverErr error
+		errContains string
+	}{
+		{
+			name:        "discovery error",
+			discoverErr: errors.New("sysfs unreadable"),
+			errContains: "failed to discover SCSI address map",
+		},
+		{
+			name:        "no addresses",
+			addresses:   map[string]models.ScsiDeviceAddress{},
+			errContains: "no SCSI addresses found",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			origIscsiUtils := IscsiUtils
+			t.Cleanup(func() { IscsiUtils = origIscsiUtils })
+
+			ctrl := gomock.NewController(t)
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockReconcileUtils.EXPECT().DiscoverSCSIAddressMapForTarget(gomock.Any(), target).
+				Return(tc.addresses, tc.discoverErr).Times(1)
+			IscsiUtils = mockReconcileUtils
+
+			err := InitiateScanForLuns(context.Background(), []int32{0, 1}, target)
+
+			assert.ErrorContains(t, err, tc.errContains, "the address discovery failure must be reported")
+		})
+	}
+}
+
+// TestClient_getDeviceInfoForLUNAndTarget pins the device info returned for a LUN on a target and the error
+// for each failed lookup.
+func TestClient_getDeviceInfoForLUNAndTarget(t *testing.T) {
+	const (
+		targetIQN = "iqn.2010-01.com.netapp:target-1"
+		lunID     = 2
+	)
+	hostSessionMap := map[int]int{3: 1}
+
+	tests := []struct {
+		name        string
+		setup       func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices)
+		errContains string
+	}{
+		{
+			name: "no host sessions",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(map[int]int{}).Times(1)
+			},
+			errContains: "no host session found",
+		},
+		{
+			name: "device lookup error",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(hostSessionMap).Times(1)
+				r.EXPECT().GetSysfsBlockDirsForLUN(lunID, hostSessionMap).Return([]string{"/sys/block/sdb"}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return(nil, errors.New("read failed")).Times(1)
+			},
+			errContains: "read failed",
+		},
+		{
+			name: "no devices",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(hostSessionMap).Times(1)
+				r.EXPECT().GetSysfsBlockDirsForLUN(lunID, hostSessionMap).Return([]string{}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1)
+			},
+			errContains: "failed to get device information from host",
+		},
+		{
+			name: "device found",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(hostSessionMap).Times(1)
+				r.EXPECT().GetSysfsBlockDirsForLUN(lunID, hostSessionMap).Return([]string{"/sys/block/sdb"}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return([]string{"sdb"}, nil).Times(1)
+				d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdb").Return("dm-1").Times(1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			tc.setup(mockReconcileUtils, mockDevices)
+
+			client := NewDetailed("", nil, nil, nil, mockDevices, nil, nil, mockReconcileUtils,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			info, err := client.getDeviceInfoForLUNAndTarget(context.Background(), lunID, targetIQN)
+
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains, "the lookup failure must be reported")
+				assert.Nil(t, info, "a failed lookup must not return device info")
+				return
+			}
+			require.NoError(t, err, "a LUN with a device must be found")
+			assert.Equal(t, "dm-1", info.MultipathDevice, "the multipath device of the LUN's device must be reported")
+			assert.Equal(t, []string{"sdb"}, info.Devices, "the LUN's devices must be reported")
+			assert.Equal(t, targetIQN, info.IQN, "the device info must carry the target IQN")
+		})
+	}
+}
+
+// TestClient_filterDevicesBySize pins that only devices smaller than minSize are returned and that a size
+// lookup error is returned.
+func TestClient_filterDevicesBySize(t *testing.T) {
+	deviceInfo := &models.ScsiDeviceInfo{Devices: []string{"sda", "sdb"}}
+	errIoctl := errors.New("ioctl failed")
+
+	tests := []struct {
+		name        string
+		setup       func(d *mock_devices.MockDevices)
+		minSize     int64
+		expected    map[string]int64
+		assertError assert.ErrorAssertionFunc
+	}{
+		{
+			name: "all devices large enough",
+			setup: func(d *mock_devices.MockDevices) {
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(int64(200), nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sdb").Return(int64(100), nil).Times(1)
+			},
+			minSize:     100,
+			expected:    map[string]int64{},
+			assertError: assert.NoError,
+		},
+		{
+			name: "undersized device",
+			setup: func(d *mock_devices.MockDevices) {
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(int64(50), nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sdb").Return(int64(100), nil).Times(1)
+			},
+			minSize:     100,
+			expected:    map[string]int64{"sda": 50},
+			assertError: assert.NoError,
+		},
+		{
+			name: "size lookup error",
+			setup: func(d *mock_devices.MockDevices) {
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(int64(0), errIoctl).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sdb").Return(int64(50), nil).Times(1)
+			},
+			minSize: 100,
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, errIoctl, "the size lookup error must be returned")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			tc.setup(mockDevices)
+
+			client := NewDetailed("", nil, nil, nil, mockDevices, nil, nil, nil,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			result, err := client.filterDevicesBySize(context.Background(), deviceInfo, tc.minSize)
+
+			tc.assertError(t, err, "filterDevicesBySize must return the expected error")
+			assert.Equal(t, tc.expected, result, "only devices smaller than minSize must be returned")
+		})
+	}
+}
+
+// TestClient_rescanDisk pins that rescanDisk writes "1" to the device rescan file, lists devices before and
+// after, and reports open, write and zero-byte failures.
+func TestClient_rescanDisk(t *testing.T) {
+	const rescanPath = "/sys/block/sdb/device/rescan"
+	errWrite := errors.New("write failed")
+
+	tests := []struct {
+		name        string
+		getFs       func(t *testing.T) afero.Fs
+		listCalls   int
+		assertError assert.ErrorAssertionFunc
+		wantWritten string
+	}{
+		{
+			name: "rescan file written",
+			getFs: func(t *testing.T) afero.Fs {
+				memFs := afero.NewMemMapFs()
+				require.NoError(t, afero.WriteFile(memFs, rescanPath, []byte{}, 0o644), "rescan file must exist")
+				return memFs
+			},
+			listCalls:   2,
+			assertError: assert.NoError,
+			wantWritten: "1",
+		},
+		{
+			name:      "rescan file missing",
+			getFs:     func(t *testing.T) afero.Fs { return afero.NewMemMapFs() },
+			listCalls: 1,
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, os.ErrNotExist, "a missing rescan file must be reported")
+			},
+		},
+		{
+			name: "write error",
+			getFs: func(t *testing.T) afero.Fs {
+				return &aferoWrapper{
+					openFileResponse: &aferoFileWrapper{
+						WriteStringError: errWrite,
+						File:             mem.NewFileHandle(&mem.FileData{}),
+					},
+					Fs: afero.NewMemMapFs(),
+				}
+			},
+			listCalls: 1,
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, errWrite, "the write error must be returned")
+			},
+		},
+		{
+			name: "zero bytes written",
+			getFs: func(t *testing.T) afero.Fs {
+				return &aferoWrapper{
+					openFileResponse: &aferoFileWrapper{
+						WriteStringCount: 0,
+						File:             mem.NewFileHandle(&mem.FileData{}),
+					},
+					Fs: afero.NewMemMapFs(),
+				}
+			},
+			listCalls: 1,
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "no data written to", "a zero-byte write must be reported")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(tc.listCalls)
+
+			fs := tc.getFs(t)
+			client := NewDetailed("", nil, nil, nil, mockDevices, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+			err := client.rescanDisk(context.Background(), "sdb")
+
+			tc.assertError(t, err, "rescanDisk must return the expected error")
+			if tc.wantWritten != "" {
+				written, err := afero.ReadFile(fs, rescanPath)
+				require.NoError(t, err, "the rescan file must still be readable")
+				assert.Equal(t, tc.wantWritten, string(written), "rescanDisk must write \"1\" to the rescan file")
+			}
+		})
+	}
+}
+
+// TestClient_rescanDevices pins that rescanDevices rescans every device and reports only the device
+// that failed.
+func TestClient_rescanDevices(t *testing.T) {
+	memFs := afero.NewMemMapFs()
+	require.NoError(t, afero.WriteFile(memFs, "/sys/block/sda/device/rescan", []byte{}, 0o644),
+		"the rescan file must be created")
+
+	ctrl := gomock.NewController(t)
+	mockDevices := mock_devices.NewMockDevices(ctrl)
+	// A successful rescanDisk lists devices twice and a failed one once: 0 + 2 + (2 + 1).
+	mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(5)
+
+	client := NewDetailed("", nil, nil, nil, mockDevices, nil, nil, nil, afero.Afero{Fs: memFs}, nil)
+
+	assert.NoError(t, client.rescanDevices(context.Background(), map[string]int64{}),
+		"an empty device map must be a no-op")
+	assert.NoError(t, client.rescanDevices(context.Background(), map[string]int64{"sda": 1}),
+		"a rescannable device must succeed")
+
+	err := client.rescanDevices(context.Background(), map[string]int64{"sda": 1, "sdz": 1})
+	require.ErrorContains(t, err, "failed to rescan disk sdz", "only the device that failed must be reported")
+	assert.NotContains(t, err.Error(), "disk sda", "the device that rescanned must not be reported")
+}
+
+// TestClient_reloadMultipathDevice pins that an empty device is rejected and that a multipath reload failure
+// names the device.
+func TestClient_reloadMultipathDevice(t *testing.T) {
+	tests := []struct {
+		name            string
+		multipathDevice string
+		setup           func(m *mockexec.MockCommand)
+		assertError     assert.ErrorAssertionFunc
+	}{
+		{
+			name:            "empty device",
+			multipathDevice: "",
+			setup:           func(m *mockexec.MockCommand) {},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "cannot reload an empty multipathDevice",
+					"an empty device must be rejected before running multipath")
+			},
+		},
+		{
+			name:            "reload succeeds",
+			multipathDevice: "dm-0",
+			setup: func(m *mockexec.MockCommand) {
+				m.EXPECT().ExecuteWithTimeout(gomock.Any(), "multipath", 10*time.Second, true, "-r", "/dev/dm-0").
+					Return(nil, nil).Times(1)
+			},
+			assertError: assert.NoError,
+		},
+		{
+			name:            "reload fails",
+			multipathDevice: "dm-0",
+			setup: func(m *mockexec.MockCommand) {
+				m.EXPECT().ExecuteWithTimeout(gomock.Any(), "multipath", 10*time.Second, true, "-r", "/dev/dm-0").
+					Return(nil, errors.New("multipath failed")).Times(1)
+			},
+			assertError: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "failed to reload multipathDevice dm-0",
+					"the multipath failure must name the device")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			tc.setup(mockCommand)
+
+			client := NewDetailed("", mockCommand, nil, nil, nil, nil, nil, nil,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			tc.assertError(t, client.reloadMultipathDevice(context.Background(), tc.multipathDevice),
+				"reloadMultipathDevice must return the expected error")
+		})
+	}
+}
+
+// TestClient_RescanDevices pins that RescanDevices rescans undersized disks, reloads an undersized
+// multipath device, and fails when the devices stay too small or a step fails.
+func TestClient_RescanDevices(t *testing.T) {
+	const (
+		targetIQN = "iqn.2010-01.com.netapp:target-1"
+		lunID     = int32(1)
+		minSize   = int64(100)
+	)
+	hostSessionMap := map[int]int{3: 1}
+
+	expectDeviceInfo := func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, mpath string) {
+		r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(hostSessionMap).Times(1)
+		r.EXPECT().GetSysfsBlockDirsForLUN(int(lunID), hostSessionMap).Return([]string{"/sys/block/sda"}).Times(1)
+		r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sda"}).Return([]string{"sda"}, nil).Times(1)
+		d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sda").Return(mpath).Times(1)
+	}
+
+	tests := []struct {
+		name        string
+		setup       func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand)
+		rescanFile  bool
+		errContains string
+	}{
+		{
+			name: "no host sessions",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(nil).Times(1)
+			},
+			errContains: "no host session found",
+		},
+		{
+			name: "device info error",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).Return(hostSessionMap).Times(1)
+				r.EXPECT().GetSysfsBlockDirsForLUN(int(lunID), hostSessionMap).Return(nil).Times(1)
+				r.EXPECT().GetDevicesForLUN(nil).Return(nil, errors.New("read failed")).Times(1)
+			},
+			errContains: "error getting iSCSI device information",
+		},
+		{
+			name: "disk size error",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(int64(0), errors.New("ioctl failed")).Times(1)
+			},
+			errContains: "ioctl failed",
+		},
+		{
+			name: "devices large enough without multipath",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1)
+			},
+		},
+		{
+			name: "rescan of undersized device fails",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize-1, nil).Times(1)
+				d.EXPECT().ListAllDevices(gomock.Any()).Times(1)
+			},
+			errContains: "failed to rescan disk sda",
+		},
+		{
+			name: "multipath size error",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(int64(0), errors.New("ioctl failed")).Times(1)
+			},
+			errContains: "ioctl failed",
+		},
+		{
+			name: "multipath large enough",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(minSize, nil).Times(1)
+			},
+		},
+		{
+			name: "multipath reload fails",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(minSize-1, nil).Times(1)
+				c.EXPECT().ExecuteWithTimeout(gomock.Any(), "multipath", 10*time.Second, true, "-r", "/dev/dm-0").
+					Return(nil, errors.New("multipath failed")).Times(1)
+			},
+			errContains: "failed to reload multipathDevice",
+		},
+		{
+			name: "rescan and reload grow devices",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				gomock.InOrder(
+					d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize-1, nil).Times(1),
+					d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1),
+				)
+				d.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				gomock.InOrder(
+					d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(minSize-1, nil).Times(1),
+					d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(minSize, nil).Times(1),
+				)
+				c.EXPECT().ExecuteWithTimeout(gomock.Any(), "multipath", 10*time.Second, true, "-r", "/dev/dm-0").
+					Return(nil, nil).Times(1)
+			},
+			rescanFile: true,
+		},
+		{
+			name: "device still undersized after rescan",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize-1, nil).Times(2)
+				d.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+			},
+			rescanFile:  true,
+			errContains: "devices are still undersized after rescan",
+		},
+		{
+			name: "multipath device still too small after reload",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				expectDeviceInfo(r, d, "dm-0")
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/sda").Return(minSize, nil).Times(1)
+				d.EXPECT().GetDiskSize(gomock.Any(), "/dev/dm-0").Return(minSize-1, nil).Times(2)
+				c.EXPECT().ExecuteWithTimeout(gomock.Any(), "multipath", 10*time.Second, true, "-r", "/dev/dm-0").
+					Return(nil, nil).Times(1)
+			},
+			errContains: "multipath device not large enough after resize",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			tc.setup(mockReconcileUtils, mockDevices, mockCommand)
+
+			memFs := afero.NewMemMapFs()
+			if tc.rescanFile {
+				require.NoError(t, afero.WriteFile(memFs, "/sys/block/sda/device/rescan", []byte{}, 0o644),
+					"the rescan file must be created")
+			}
+			client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, mockReconcileUtils,
+				afero.Afero{Fs: memFs}, nil)
+
+			err := client.RescanDevices(context.Background(), targetIQN, lunID, minSize)
+
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains, "the failing step must be reported")
+			} else {
+				assert.NoError(t, err, "devices that are or become large enough must succeed")
+			}
+		})
+	}
+}
+
+// TestClient_GraftAttachmentRetry pins that GraftAttachmentRetry returns the graft error, and that a failing graft
+// is attempted again while the timeout allows another backoff interval.
+func TestClient_GraftAttachmentRetry(t *testing.T) {
+	const targetIQN = "iqn.2010-01.com.netapp:target-1"
+
+	t.Run("nil publish info", func(t *testing.T) {
+		client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+		result, err := client.GraftAttachmentRetry(context.Background(), nil, time.Millisecond)
+
+		assert.ErrorContains(t, err, "nil publish info supplied to attachment graft",
+			"the graft's own error must be returned once the retries are exhausted")
+		assert.Nil(t, result, "a failed graft must not return attachment info")
+	})
+
+	t.Run("failing graft is retried until the timeout", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockCommand := mockexec.NewMockCommand(ctrl)
+		mockDevices := mock_devices.NewMockDevices(ctrl)
+		// The backoff is fixed in GraftAttachmentRetry with a jittered first interval of at most 1.1s, so a 2s
+		// timeout always leaves room for at least one retry; the exact count is left to the jitter.
+		mockDevices.EXPECT().ListAllDevices(gomock.Any()).MinTimes(2)
+		mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node").
+			Return(nil, errors.New("iscsiadm failed")).MinTimes(2)
+		client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, nil,
+			afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+		publishInfo := &models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{
+				IscsiAccessInfo: models.IscsiAccessInfo{
+					IscsiTargetIQN:    targetIQN,
+					IscsiTargetPortal: "10.0.0.1",
+				},
+			},
+		}
+
+		result, err := client.GraftAttachmentRetry(context.Background(), publishInfo, 2*time.Second)
+
+		assert.ErrorContains(t, err, "iSCSI login failed", "the last graft error must be returned")
+		assert.Nil(t, result, "a failed graft must not return attachment info")
+	})
+}
+
+// TestClient_PruneAttachmentRetry pins that PruneAttachmentRetry returns the prune error for nil input, returns the
+// first successful prune, and that a retry after a failed device removal finishes the work attempt one found: the
+// stale session is logged out, its device is not removed twice, and the logged-out portal is reported.
+func TestClient_PruneAttachmentRetry(t *testing.T) {
+	const (
+		targetIQN       = "iqn.2010-01.com.netapp:target-1"
+		newPortalFull   = "10.0.0.2:3260"
+		oldPortalFull   = "10.0.0.1:3260"
+		lunSerial       = "SERIAL123"
+		multipathDevice = "dm-0"
+	)
+	newHostSessionMap := map[int]int{5: 2}
+	oldHostSessionMap := map[int]int{3: 1}
+	publishInfo := func() *models.VolumePublishInfo {
+		return &models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{
+				IscsiAccessInfo: models.IscsiAccessInfo{
+					IscsiTargetIQN:    targetIQN,
+					IscsiTargetPortal: newPortalFull,
+					IscsiLunSerial:    lunSerial,
+				},
+			},
+		}
+	}
+
+	t.Run("nil publish info", func(t *testing.T) {
+		client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+		result, err := client.PruneAttachmentRetry(context.Background(), nil, time.Millisecond)
+
+		assert.ErrorContains(t, err, "nil publish info supplied to attachment prune",
+			"the prune's own error must be returned once the retries are exhausted")
+		assert.Nil(t, result, "a failed prune must not return attachment info")
+	})
+
+	t.Run("prune succeeds on first attempt", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		mockDevicesClient := mock_devices.NewMockDevices(ctrl)
+		mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+
+		memFs := afero.NewMemMapFs()
+		setupSysfsSession(memFs, "host5", "session2", targetIQN, newPortalFull)
+
+		mockReconcileUtils.EXPECT().GetSysfsBlockDirsForLUN(0, newHostSessionMap).
+			Return([]string{"/sys/block/sdc"}).Times(1)
+		mockReconcileUtils.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).Return([]string{"sdc"}, nil).Times(1)
+		mockDevicesClient.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdc").Return(multipathDevice).Times(1)
+		mockDevicesClient.EXPECT().FindDevicesForMultipathDevice(gomock.Any(), multipathDevice).
+			Return([]string{"sdc"}).Times(1)
+
+		client := NewDetailed("", nil, nil, nil, mockDevicesClient, nil, nil,
+			mockReconcileUtils, afero.Afero{Fs: memFs}, nil)
+
+		result, err := client.PruneAttachmentRetry(context.Background(), publishInfo(), time.Second)
+
+		require.NoError(t, err, "a prune without stale sessions must succeed")
+		require.NotNil(t, result, "a successful prune must return attachment info")
+		assert.Empty(t, result.VolumePublishInfo.IscsiTargetPortal, "no portal must be reported as logged out")
+	})
+
+	t.Run("retry finishes the logout of the stale session found by the failed attempt", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		r := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+		d := mock_devices.NewMockDevices(ctrl)
+		c := mockexec.NewMockCommand(ctrl)
+
+		memFs := afero.NewMemMapFs()
+		setupSysfsSession(memFs, "host5", "session2", targetIQN, newPortalFull)
+		setupSysfsSession(memFs, "host3", "session1", targetIQN, oldPortalFull)
+
+		gomock.InOrder(
+			// Attempt 1: the stale session's device sdb is failed and removed, but never disappears.
+			r.EXPECT().GetSysfsBlockDirsForLUN(0, newHostSessionMap).Return([]string{"/sys/block/sdc"}).Times(1),
+			r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).Return([]string{"sdc"}, nil).Times(1),
+			d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdc").Return(multipathDevice).Times(1),
+			d.EXPECT().FindDevicesForMultipathDevice(gomock.Any(), multipathDevice).
+				Return([]string{"sdb", "sdc"}).Times(1),
+			r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{"/sys/block/sdb"}).Times(1),
+			r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return([]string{"sdb"}, nil).Times(1),
+			d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdb").Return(multipathDevice).Times(1),
+			d.EXPECT().FailMultipathPath(gomock.Any(), "sdb").Return(nil).Times(1),
+			d.EXPECT().ListAllDevices(gomock.Any()).Times(1),
+			d.EXPECT().RemoveDevice(gomock.Any(), []string{"sdb"}, true).Return(nil).Times(1),
+			d.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sdb"}, devicesRemovalMaxWaitTime).
+				Return(errors.New("device still present")).Times(1),
+			// Attempt 2: sdb is gone by now, so only the stale session's logout is left.
+			r.EXPECT().GetSysfsBlockDirsForLUN(0, newHostSessionMap).Return([]string{"/sys/block/sdc"}).Times(1),
+			r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).Return([]string{"sdc"}, nil).Times(1),
+			d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdc").Return(multipathDevice).Times(1),
+			d.EXPECT().FindDevicesForMultipathDevice(gomock.Any(), multipathDevice).Return([]string{"sdc"}).Times(1),
+			r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{}).Times(1),
+			r.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1),
+			c.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "--portal",
+				oldPortalFull, "-u").Return(nil, nil).Times(1),
+			d.EXPECT().ListAllDevices(gomock.Any()).Times(2),
+		)
+
+		client := NewDetailed("", c, nil, nil, d, nil, nil, r, afero.Afero{Fs: memFs}, nil)
+
+		result, err := client.PruneAttachmentRetry(context.Background(), publishInfo(), 10*time.Second)
+
+		require.NoError(t, err, "the retry must succeed once the stale device is gone")
+		require.NotNil(t, result, "the successful retry must return attachment info")
+		assert.Equal(t, oldPortalFull, result.VolumePublishInfo.IscsiTargetPortal,
+			"the retry must report the stale portal found by the failed attempt as logged out")
+		assert.Empty(t, result.VolumePublishInfo.IscsiPortals, "only the one stale portal must be reported")
+		assert.Nil(t, result.ScsiDeviceInfo, "a prune must not return device info")
+	})
+}
+
+// TestClient_PruneAttachment_StaleSessions pins how PruneAttachment cleans up a stale session: its devices
+// are failed, removed and awaited before the logout, and a busy session is not logged out. It is kept apart from
+// TestClient_PruneAttachment because these rows share a two-session sysfs fixture and a table the older subtests lack.
+func TestClient_PruneAttachment_StaleSessions(t *testing.T) {
+	const (
+		targetIQN       = "iqn.2010-01.com.netapp:target-1"
+		newPortalFull   = "10.0.0.2:3260"
+		oldPortalFull   = "10.0.0.1:3260"
+		lunSerial       = "SERIAL123"
+		multipathDevice = "dm-0"
+	)
+	newHostSessionMap := map[int]int{5: 2}
+	oldHostSessionMap := map[int]int{3: 1}
+
+	tests := []struct {
+		name           string
+		setup          func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand)
+		oldSessionBusy bool
+		errContains    string
+		expectedPortal string
+	}{
+		{
+			name: "stale session without devices is logged out",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1)
+				d.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				c.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "--portal",
+					oldPortalFull, "-u").Return(nil, nil).Times(1)
+			},
+			expectedPortal: oldPortalFull,
+		},
+		{
+			name: "stale session devices are removed before logout",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				gomock.InOrder(
+					r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).
+						Return([]string{"/sys/block/sdb"}).Times(1),
+					r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return([]string{"sdb"}, nil).Times(1),
+					d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdb").Return(multipathDevice).Times(1),
+					d.EXPECT().FailMultipathPath(gomock.Any(), "sdb").Return(errors.New("already failed")).Times(1),
+					d.EXPECT().ListAllDevices(gomock.Any()).Times(1),
+					d.EXPECT().RemoveDevice(gomock.Any(), []string{"sdb"}, true).Return(nil).Times(1),
+					d.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sdb"},
+						devicesRemovalMaxWaitTime).Return(nil).Times(1),
+					d.EXPECT().ListAllDevices(gomock.Any()).Times(1),
+					c.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "node", "-T", targetIQN, "--portal",
+						oldPortalFull, "-u").Return(nil, nil).Times(1),
+					d.EXPECT().ListAllDevices(gomock.Any()).Times(2),
+				)
+			},
+			expectedPortal: oldPortalFull,
+		},
+		{
+			name: "stale device removal fails",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{"/sys/block/sdb"}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return([]string{"sdb"}, nil).Times(1)
+				d.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdb").Return(multipathDevice).Times(1)
+				d.EXPECT().FailMultipathPath(gomock.Any(), "sdb").Return(nil).Times(1)
+				d.EXPECT().ListAllDevices(gomock.Any()).Times(1)
+				d.EXPECT().RemoveDevice(gomock.Any(), []string{"sdb"}, true).Return(nil).Times(1)
+				d.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sdb"},
+					devicesRemovalMaxWaitTime).Return(errors.New("device still present")).Times(1)
+			},
+			errContains: "device still present",
+		},
+		{
+			name: "stale session device lookup fails",
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{"/sys/block/sdb"}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdb"}).Return(nil, errors.New("read failed")).Times(1)
+			},
+			errContains: "read failed",
+		},
+		{
+			name:           "stale session still has devices and is not logged out",
+			oldSessionBusy: true,
+			setup: func(r *mock_iscsi.MockIscsiReconcileUtils, d *mock_devices.MockDevices, c *mockexec.MockCommand) {
+				r.EXPECT().GetSysfsBlockDirsForLUN(0, oldHostSessionMap).Return([]string{}).Times(1)
+				r.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1)
+			},
+			expectedPortal: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+
+			memFs := afero.NewMemMapFs()
+			setupSysfsSession(memFs, "host5", "session2", targetIQN, newPortalFull)
+			setupSysfsSession(memFs, "host3", "session1", targetIQN, oldPortalFull)
+			if tc.oldSessionBusy {
+				require.NoError(t, memFs.MkdirAll(
+					"/sys/class/iscsi_host/host3/device/session1/target3:0:0/3:0:0:0", 0o755),
+					"the busy session's device dir must be created")
+			}
+
+			mockReconcileUtils.EXPECT().GetSysfsBlockDirsForLUN(0, newHostSessionMap).
+				Return([]string{"/sys/block/sdc"}).Times(1)
+			mockReconcileUtils.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).
+				Return([]string{"sdc"}, nil).Times(1)
+			mockDevices.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sdc").Return(multipathDevice).Times(1)
+			mockDevices.EXPECT().FindDevicesForMultipathDevice(gomock.Any(), multipathDevice).
+				Return([]string{"sdb", "sdc"}).Times(1)
+			tc.setup(mockReconcileUtils, mockDevices, mockCommand)
+
+			client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, mockReconcileUtils,
+				afero.Afero{Fs: memFs}, nil)
+
+			publishInfo := &models.VolumePublishInfo{
+				VolumeAccessInfo: models.VolumeAccessInfo{
+					IscsiAccessInfo: models.IscsiAccessInfo{
+						IscsiTargetIQN:    targetIQN,
+						IscsiTargetPortal: newPortalFull,
+						IscsiLunSerial:    lunSerial,
+					},
+				},
+			}
+			result, err := client.PruneAttachment(context.Background(), publishInfo)
+
+			if tc.errContains != "" {
+				assert.ErrorContains(t, err, tc.errContains, "the stale-session cleanup failure must be reported")
+				assert.Nil(t, result, "a failed prune must not return attachment info")
+				return
+			}
+			require.NoError(t, err, "the prune must succeed for this row")
+			require.NotNil(t, result, "a successful prune must return attachment info")
+			assert.Equal(t, tc.expectedPortal, result.VolumePublishInfo.IscsiTargetPortal,
+				"only a logged-out stale portal must be reported")
+			assert.Empty(t, result.VolumePublishInfo.IscsiPortals, "no further portals must be reported")
+			assert.Nil(t, result.ScsiDeviceInfo, "a prune must not return device info")
+		})
+	}
+}
+
+// TestInitiateScanForLuns_ScansEveryLUNOnEveryAddress pins that a LUN scan writes a scan request
+// for each requested LUN to the scan file of every SCSI host of the target, and that a scan file
+// that cannot be opened fails the scan.
+func TestInitiateScanForLuns_ScansEveryLUNOnEveryAddress(t *testing.T) {
+	const target = "iqn.2010-01.com.netapp:target-1"
+	const scanFile = "/sys/class/scsi_host/host7/scan"
+	tests := []struct {
+		name         string
+		haveScanFile bool
+		assertErr    assert.ErrorAssertionFunc
+		wantScanned  string
+	}{
+		{name: "scan initiated", haveScanFile: true, assertErr: assert.NoError, wantScanned: "0 0 30 0 4"},
+		{
+			name: "scan file missing",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "failed to initiate scan", "the scan failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origIscsiUtils, origDevicesClient := IscsiUtils, devicesClient
+			t.Cleanup(func() { IscsiUtils, devicesClient = origIscsiUtils, origDevicesClient })
+			fs := afero.NewMemMapFs()
+			if tt.haveScanFile {
+				require.NoError(t, afero.WriteFile(fs, scanFile, nil, 0o200), "creating the scan file must succeed")
+			}
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(gomock.NewController(t))
+			IscsiUtils, devicesClient = mockReconcileUtils, devices.NewDetailed(nil, fs, nil)
+			ctx := context.Background()
+
+			mockReconcileUtils.EXPECT().DiscoverSCSIAddressMapForTarget(ctx, target).
+				Return(map[string]models.ScsiDeviceAddress{"7:0:0": {Host: "7", Channel: "0", Target: "0"}}, nil).Times(1)
+
+			err := InitiateScanForLuns(ctx, []int32{3, 4}, target)
+
+			tt.assertErr(t, err, "only a failed scan may fail the LUN scan")
+			if tt.haveScanFile {
+				scanned, readErr := afero.ReadFile(fs, scanFile)
+				require.NoError(t, readErr, "reading the scan file must succeed")
+				assert.Equal(t, tt.wantScanned, string(scanned), "each LUN must be scanned on the host's channel and target")
+			}
+		})
+	}
+}
+
+// sysfsSessionPath is the iscsi_session path of a session under /sys/class/scsi_host.
+func sysfsSessionPath(host, session string) string {
+	return filepath.Join("/sys/class/scsi_host", host, "device", session, "iscsi_session", session)
+}
+
+// seedUnusableSysfsSessions adds, next to the usable sessions a test creates, every kind of sysfs
+// entry the host session discovery must skip: entries that are not hosts or sessions, a host
+// without a device directory, a session without session data, an unreadable target name, a session
+// without a device directory, unparsable host and session numbers and, when unreadableAddress is
+// set, a connection whose address cannot be read.
+func seedUnusableSysfsSessions(t *testing.T, fs afero.Fs, targetIQN, address string, unreadableAddress bool) {
+	t.Helper()
+	mkdir := func(path string) {
+		require.NoError(t, fs.MkdirAll(path, 0o755), "creating a sysfs directory must succeed")
+	}
+	mkdir("/sys/class/scsi_host/not-a-host")
+	mkdir("/sys/class/scsi_host/host20")
+	mkdir("/sys/class/scsi_host/host21/device/power")
+	mkdir("/sys/class/scsi_host/host21/device/session30")
+	mkdir(sysfsSessionPath("host22", "session31"))
+	require.NoError(t, afero.WriteFile(fs, filepath.Join(sysfsSessionPath("host23", "session32"), "targetname"),
+		[]byte(targetIQN), 0o644), "writing a target name must succeed")
+	if unreadableAddress {
+		setupSysfsSession(fs, "host24", "session33", targetIQN, address)
+		connPath := filepath.Join(sysfsSessionPath("host24", "session33"), "device", "connection1:0",
+			"iscsi_connection", "connection1:0")
+		require.NoError(t, fs.Remove(filepath.Join(connPath, "address")), "removing the address must succeed")
+		mkdir(filepath.Join(sysfsSessionPath("host24", "session33"), "device", "power"))
+	}
+	setupSysfsSession(fs, "hostX", "session34", targetIQN, address)
+	setupSysfsSession(fs, "host25", "sessionX", targetIQN, address)
+}
+
+// TestClient_discoverHostSessionMapByTargetAndInPortals_SkipsUnusableEntries pins that sessions
+// whose sysfs entries cannot be read or parsed are skipped and the usable session is still found.
+func TestClient_discoverHostSessionMapByTargetAndInPortals_SkipsUnusableEntries(t *testing.T) {
+	const targetIQN, portal = "iqn.2010-01.com.netapp:target-1", "10.0.0.1"
+	fs := afero.NewMemMapFs()
+	setupSysfsSession(fs, "host3", "session1", targetIQN, portal)
+	seedUnusableSysfsSessions(t, fs, targetIQN, portal, true)
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+	result, err := client.discoverHostSessionMapByTargetAndInPortals(context.Background(), targetIQN, portal)
+
+	require.NoError(t, err, "unusable entries must be skipped, not fail the discovery")
+	assert.Equal(t, map[int]int{3: 1}, result, "only the usable session may be returned")
+}
+
+// SUSPECTED BUG: discoverHostSessionMapByTargetAndInPortals compares bracketed IPv6 portals with bare sysfs addresses.
+// Expected: normalize both with network.ParseHostportIP, as the ExPortals twin does, so the session is found.
+// Today: no IPv6 session matches, so GraftAttachment and PruneAttachment see no host sessions.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestClient_discoverHostSessionMapByTargetAndInPortals_SuspectedBug_MatchesIPv6Portal(t *testing.T) {
+// 	const targetIQN = "iqn.2010-01.com.netapp:target-1"
+// 	fs := afero.NewMemMapFs()
+// 	setupSysfsSession(fs, "host3", "session1", targetIQN, "fd20:8b1e:b258:2000::10")
+// 	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+//
+// 	result, err := client.discoverHostSessionMapByTargetAndInPortals(
+// 		context.Background(), targetIQN, network.EnsureHostportFormatted("fd20:8b1e:b258:2000::10"))
+//
+// 	require.NoError(t, err, "the discovery must succeed")
+// 	assert.Equal(t, map[int]int{3: 1}, result, "the session on the IPv6 portal must be found")
+// }
+
+// TestClient_discoverHostSessionMapBySerialTargetAndExPortals_SkipsUnusableEntries pins that the
+// prune's logout candidates skip sessions whose sysfs entries cannot be read or parsed, and sessions
+// whose target directory cannot be listed (their LUN serials are unknown, so logging out could cut
+// another volume's paths), while a usable session without a retained portal is still found.
+func TestClient_discoverHostSessionMapBySerialTargetAndExPortals_SkipsUnusableEntries(t *testing.T) {
+	const targetIQN, lunSerial = "iqn.2010-01.com.netapp:target-1", "SERIAL123"
+	fs := afero.NewMemMapFs()
+	setupSysfsSession(fs, "host3", "session1", targetIQN, "10.0.0.1")
+	seedUnusableSysfsSessions(t, fs, targetIQN, "10.0.0.1", false)
+	// A session whose target entry is a file: its devices cannot be listed.
+	setupSysfsSession(fs, "host26", "session35", targetIQN, "10.0.0.1")
+	require.NoError(t, afero.WriteFile(fs, filepath.Join(sysfsSessionPath("host26", "session35"), "device",
+		"target26:0:0"), nil, 0o644), "writing the unlistable target entry must succeed")
+	// A session with a target directory holding only non-device entries.
+	setupSysfsSession(fs, "host27", "session36", targetIQN, "10.0.0.1")
+	require.NoError(t, fs.MkdirAll(filepath.Join(sysfsSessionPath("host27", "session36"), "device", "target27:0:0",
+		"power"), 0o755), "creating a non-device entry must succeed")
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+	result, err := client.discoverHostSessionMapBySerialTargetAndExPortals(
+		context.Background(), lunSerial, targetIQN, []string{"10.0.0.2:3260"})
+
+	require.NoError(t, err, "unusable entries must be skipped, not fail the discovery")
+	assert.Equal(t, map[int]int{3: 1, 27: 36}, result,
+		"only sessions whose devices are all known may be logout candidates")
+}
+
+// TestClient_buildPortalHostSessionMapFromHostSessionMap_SkipsUnreadableSessions pins that the
+// portal-to-session map skips sessions without a device directory, non-connection entries, and
+// connections whose address cannot be read, while keeping the readable connections.
+func TestClient_buildPortalHostSessionMapFromHostSessionMap_SkipsUnreadableSessions(t *testing.T) {
+	const targetIQN = "iqn.2010-01.com.netapp:target-1"
+	fs := afero.NewMemMapFs()
+	setupSysfsSession(fs, "host3", "session1", targetIQN, "10.0.0.1")
+	require.NoError(t, fs.MkdirAll(filepath.Join(sysfsSessionPath("host3", "session1"), "device", "power"), 0o755),
+		"creating a non-connection entry must succeed")
+	seedUnusableSysfsSessions(t, fs, targetIQN, "10.0.0.1", true)
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+	result, err := client.buildPortalHostSessionMapFromHostSessionMap(context.Background(),
+		map[int]int{3: 1, 20: 29, 24: 33})
+
+	require.NoError(t, err, "unreadable sessions must be skipped")
+	assert.Equal(t, map[string]map[int]int{"10.0.0.1": {3: 1}}, result,
+		"only readable connections may map a portal to a session")
+}
+
+// SUSPECTED BUG: SafeToLogOut reports safe when the session's target directory exists but cannot be read.
+// Expected: unsafe (false): an unknown device list must not allow a logout; only a missing directory means none.
+// Today: it returns true, so detach can log out a session whose LUNs are still present.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestSafeToLogOut_SuspectedBug_UnreadableTargetDirIsUnsafe(t *testing.T) {
+// 	fs := afero.NewMemMapFs()
+// 	// A target entry that is not a directory cannot be listed.
+// 	require.NoError(t, afero.WriteFile(fs, "/sys/class/iscsi_host/host1/device/session2/target1:0:0", nil, 0o644),
+// 		"writing the unlistable target entry must succeed")
+// 	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+//
+// 	isSafe := client.SafeToLogOut(context.Background(), 1, 2)
+//
+// 	assert.False(t, isSafe, "a session whose devices cannot be listed must not be logged out")
+// }
+
+// TestRemovePortalsFromSession_NoSessionsIsNoOp pins that removing portals from nil or empty
+// self-healing sessions does nothing and does not panic.
+func TestRemovePortalsFromSession_NoSessionsIsNoOp(t *testing.T) {
+	publishInfo := &models.VolumePublishInfo{VolumeAccessInfo: models.VolumeAccessInfo{
+		IscsiAccessInfo: models.IscsiAccessInfo{IscsiTargetPortal: "192.168.1.100:3260"},
+	}}
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+	empty := models.NewISCSISessions()
+
+	assert.NotPanics(t, func() { client.RemovePortalsFromSession(context.Background(), publishInfo, nil) },
+		"nil sessions must be tolerated")
+	assert.NotPanics(t, func() { client.RemovePortalsFromSession(context.Background(), publishInfo, empty) },
+		"empty sessions must be tolerated")
+	assert.True(t, empty.IsEmpty(), "empty sessions must stay empty")
+}
+
+// TestClient_PruneAttachment_HostDiscoveryFailureStopsBeforeRemoval pins that a prune whose host
+// sessions cannot be discovered fails before any device is removed or any portal is logged out
+// (the strict mocks have no expectations), whatever portals it was asked to retain.
+func TestClient_PruneAttachment_HostDiscoveryFailureStopsBeforeRemoval(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	client := NewDetailed("", mockexec.NewMockCommand(ctrl), nil, nil, mock_devices.NewMockDevices(ctrl), nil, nil,
+		nil, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+	publishInfo := &models.VolumePublishInfo{VolumeAccessInfo: models.VolumeAccessInfo{
+		IscsiAccessInfo: models.IscsiAccessInfo{
+			IscsiTargetIQN:    "iqn.2010-01.com.netapp:target-1",
+			IscsiTargetPortal: "10.0.0.2",
+			IscsiPortals:      []string{"fd20:8b1e:b258:2000::10"},
+			IscsiLunSerial:    "SERIAL123",
+		},
+	}}
+
+	result, err := client.PruneAttachment(context.Background(), publishInfo)
+
+	assert.ErrorContains(t, err, "failed to list hosts", "the discovery failure must be returned")
+	assert.Nil(t, result, "a failed prune must not return attachment info")
+}
+
+// TestClient_EnsureVolumeFormattedAndMounted_FilesystemDecisions pins the decisions made before any
+// format or mount: an invalid LUKS flag and a LUKS volume that is not LUKS formatted fail without
+// probing the device; a freshly LUKS-formatted volume that is safe to format skips the probe; a
+// LUKS volume is probed through its mapper device; a raw block volume needs no filesystem work; and
+// a filesystem volume whose existing filesystem is unknown fails instead of being reformatted.
+func TestClient_EnsureVolumeFormattedAndMounted_FilesystemDecisions(t *testing.T) {
+	const name, rawDevice = "pvc-7f3c", "/dev/dm-3"
+	const mapperDevice = "/dev/mapper/luks-" + name
+	tests := []struct {
+		name           string
+		luks           string
+		luksFormatted  bool
+		safeToFormat   bool
+		volumeMode     string
+		setupMocks     func(ctx context.Context, mockDevices *mock_devices.MockDevices)
+		assertErr      assert.ErrorAssertionFunc
+		wantFilesystem string
+	}{
+		{
+			name: "invalid LUKS flag", luks: "maybe", volumeMode: string(tridentconfig.RawBlock),
+			setupMocks: func(context.Context, *mock_devices.MockDevices) {},
+			assertErr:  assert.Error,
+		},
+		{
+			name: "LUKS volume not LUKS formatted", luks: "true", volumeMode: string(tridentconfig.RawBlock),
+			setupMocks: func(context.Context, *mock_devices.MockDevices) {},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "not LUKS formatted", "an unformatted LUKS device must fail")
+			},
+		},
+		{
+			name: "freshly LUKS formatted raw volume skips the probe", luks: "true", luksFormatted: true,
+			safeToFormat: true, volumeMode: string(tridentconfig.RawBlock),
+			setupMocks: func(context.Context, *mock_devices.MockDevices) {},
+			assertErr:  assert.NoError, wantFilesystem: filesystem.Raw,
+		},
+		{
+			name: "LUKS raw volume is probed through its mapper", luks: "true", luksFormatted: true,
+			volumeMode: string(tridentconfig.RawBlock),
+			setupMocks: func(ctx context.Context, mockDevices *mock_devices.MockDevices) {
+				mockDevices.EXPECT().GetDeviceFSType(ctx, mapperDevice).Return("", nil).Times(1)
+			},
+			assertErr: assert.NoError, wantFilesystem: filesystem.Raw,
+		},
+		{
+			name: "raw block volume needs no filesystem", volumeMode: string(tridentconfig.RawBlock),
+			setupMocks: func(ctx context.Context, mockDevices *mock_devices.MockDevices) {
+				mockDevices.EXPECT().GetDeviceFSType(ctx, rawDevice).Return("", nil).Times(1)
+			},
+			assertErr: assert.NoError, wantFilesystem: filesystem.Raw,
+		},
+		{
+			name: "unknown existing filesystem", volumeMode: string(tridentconfig.Filesystem),
+			setupMocks: func(ctx context.Context, mockDevices *mock_devices.MockDevices) {
+				mockDevices.EXPECT().GetDeviceFSType(ctx, rawDevice).Return(filesystem.UnknownFstype, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "formatted with unknown filesystem type",
+					"an unknown filesystem must not be reformatted")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			client := NewDetailed("", mockexec.NewMockCommand(ctrl), nil, nil, mockDevices,
+				mock_filesystem.NewMockFilesystem(ctrl), mock_mount.NewMockMount(ctrl), nil,
+				afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+			ctx := context.Background()
+			publishInfo := &models.VolumePublishInfo{
+				DevicePath: rawDevice, LUKSEncryption: tt.luks, VolumeMode: tt.volumeMode,
+			}
+			tt.setupMocks(ctx, mockDevices)
+
+			err := client.EnsureVolumeFormattedAndMounted(ctx, name, "", publishInfo, tt.luksFormatted, tt.safeToFormat)
+
+			tt.assertErr(t, err, "the filesystem decision must fail only on the documented errors")
+			assert.Equal(t, tt.wantFilesystem, publishInfo.FilesystemType, "the chosen filesystem must be recorded")
+		})
+	}
+}
+
+// TestClient_findLUNBySerial pins that the LUN search requires a serial, returns the first LUN whose
+// device reports the expected serial, skips LUNs that have no device path or whose device is gone,
+// and fails at once when a device's serial cannot be read for another reason.
+func TestClient_findLUNBySerial(t *testing.T) {
+	const serial, target = "SYA5GZFJ8G1M905GVH7H", "iqn.2010-01.com.netapp:target-1"
+	hostSessionMap := map[int]int{3: 1}
+	vpdErr := errors.New("vpd page 0x80 unreadable")
+	tests := []struct {
+		name       string
+		serial     string
+		setupMocks func(ctx context.Context, utils *mock_iscsi.MockIscsiReconcileUtils, dev *mock_devices.MockDevices)
+		wantLUN    int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "serial required",
+			setupMocks: func(context.Context, *mock_iscsi.MockIscsiReconcileUtils, *mock_devices.MockDevices) {},
+			wantLUN:    -1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "requires a serial number", "a missing serial must be rejected")
+			},
+		},
+		{
+			name:   "skips missing paths and devices",
+			serial: serial,
+			setupMocks: func(ctx context.Context, utils *mock_iscsi.MockIscsiReconcileUtils, dev *mock_devices.MockDevices) {
+				utils.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), hostSessionMap).
+					DoAndReturn(func(lunID int, _ map[int]int) []string {
+						return map[int][]string{0: {"/sys/lun0"}, 2: {"/sys/lun2"}}[lunID]
+					}).Times(3)
+				dev.EXPECT().GetLunSerial(ctx, "/sys/lun0").Return("", os.ErrNotExist).Times(1)
+				dev.EXPECT().GetLunSerial(ctx, "/sys/lun2").Return(serial, nil).Times(1)
+			},
+			wantLUN:   2,
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "unreadable serial fails the search",
+			serial: serial,
+			setupMocks: func(ctx context.Context, utils *mock_iscsi.MockIscsiReconcileUtils, dev *mock_devices.MockDevices) {
+				utils.EXPECT().GetSysfsBlockDirsForLUN(0, hostSessionMap).Return([]string{"/sys/lun0"}).Times(1)
+				dev.EXPECT().GetLunSerial(ctx, "/sys/lun0").Return("", vpdErr).Times(1)
+			},
+			wantLUN: -1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, vpdErr, "the serial read failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			utils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			dev := mock_devices.NewMockDevices(ctrl)
+			client := NewDetailed("", nil, nil, nil, dev, nil, nil, utils, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+			ctx := context.Background()
+			tt.setupMocks(ctx, utils, dev)
+
+			lunID, err := client.findLUNBySerial(ctx, hostSessionMap, tt.serial, target)
+
+			tt.assertErr(t, err, "the LUN search must fail only on the documented errors")
+			assert.Equal(t, tt.wantLUN, lunID, "the LUN whose device has the serial must be returned")
+		})
+	}
 }

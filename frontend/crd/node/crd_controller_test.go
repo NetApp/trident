@@ -3,6 +3,7 @@ package crd
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -12,17 +13,24 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 
 	"github.com/netapp/trident/config"
 	"github.com/netapp/trident/core/node"
+	"github.com/netapp/trident/frontend/autogrow"
 	nodehelpers "github.com/netapp/trident/frontend/csi/node_helpers"
+	"github.com/netapp/trident/logging"
+	mockFrontendAutogrow "github.com/netapp/trident/mocks/mock_frontend/mock_autogrow"
 	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
 	tridentv1clientset "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned"
 	faketridentclient "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned/fake"
+	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -1415,6 +1423,26 @@ func TestNewTridentNodeCrdControllerImpl_ValidationErrors(t *testing.T) {
 			expectError:   true,
 			errorContains: "nodeName cannot be empty",
 		},
+		{
+			name:          "empty tridentNamespace",
+			namespace:     "",
+			kubeClient:    kubeClient,
+			crdClient:     crdClient,
+			nodeName:      testNodeName,
+			orchestrator:  orchestrator,
+			expectError:   true,
+			errorContains: "tridentNamespace cannot be empty",
+		},
+		{
+			name:          "nil nodeHelper with otherwise valid inputs",
+			namespace:     testNamespace,
+			kubeClient:    kubeClient,
+			crdClient:     crdClient,
+			nodeName:      testNodeName,
+			orchestrator:  orchestrator,
+			expectError:   true,
+			errorContains: "nodeHelper cannot be nil",
+		},
 	}
 
 	for _, tt := range tests {
@@ -1661,4 +1689,230 @@ func TestDeleteCRHandler_AllCRTypes(t *testing.T) {
 	assert.Equal(t, EventDelete, item.event)
 	assert.Equal(t, ObjectTypeTridentAutogrowPolicy, item.objectType)
 	controller.workqueue.Done(item)
+}
+
+// recordingNodeQueue wraps the node controller's workqueue and records its requeue decisions.
+type recordingNodeQueue struct {
+	workqueue.TypedRateLimitingInterface[KeyItem]
+	added       []KeyItem
+	rateLimited []KeyItem
+	forgotten   []KeyItem
+}
+
+func (q *recordingNodeQueue) Add(item KeyItem) {
+	q.added = append(q.added, item)
+	q.TypedRateLimitingInterface.Add(item)
+}
+
+func (q *recordingNodeQueue) AddRateLimited(item KeyItem) {
+	q.rateLimited = append(q.rateLimited, item)
+	q.TypedRateLimitingInterface.AddRateLimited(item)
+}
+
+func (q *recordingNodeQueue) Forget(item KeyItem) {
+	q.forgotten = append(q.forgotten, item)
+	q.TypedRateLimitingInterface.Forget(item)
+}
+
+// newRecordingNodeQueue swaps the controller's workqueue for a recording wrapper and returns it.
+func newRecordingNodeQueue(controller *TridentNodeCrdController) *recordingNodeQueue {
+	queue := &recordingNodeQueue{TypedRateLimitingInterface: controller.workqueue}
+	controller.workqueue = queue
+	return queue
+}
+
+// TestProcessNextWorkItem_RequeuePolicyByHandlerError pins how the node processNextWorkItem treats each kind of
+// handler result: success and unsupported configuration are forgotten, a deferred error is retried rate limited,
+// an incomplete error is retried immediately, and any other error leaves the item out of the queue.
+func TestProcessNextWorkItem_RequeuePolicyByHandlerError(t *testing.T) {
+	itemCtx := context.WithValue(context.Background(), logging.ContextKeyRequestID, "f00d-request")
+	item := KeyItem{key: "policy-gold", objectType: ObjectTypeTridentAutogrowPolicy, event: EventAdd, ctx: itemCtx}
+	retry := item
+	retry.isRetry = true
+
+	tests := []struct {
+		name            string
+		activateErr     error
+		wantForgotten   []KeyItem
+		wantAdded       []KeyItem
+		wantRateLimited []KeyItem
+		wantQueueLen    int
+	}{
+		{name: "success is forgotten", wantForgotten: []KeyItem{item}},
+		{
+			name:          "unsupported configuration is forgotten without a retry",
+			activateErr:   tridenterrors.UnsupportedConfigError("autogrow is not supported on this node"),
+			wantForgotten: []KeyItem{item},
+		},
+		{
+			name:            "deferred is requeued rate limited",
+			activateErr:     tridenterrors.ReconcileDeferredError("autogrow cache is warming up"),
+			wantRateLimited: []KeyItem{retry},
+		},
+		{
+			name:         "incomplete is requeued immediately",
+			activateErr:  tridenterrors.ReconcileIncompleteError("activation still running"),
+			wantAdded:    []KeyItem{retry},
+			wantQueueLen: 1,
+		},
+		{name: "other errors are neither forgotten nor requeued", activateErr: fmt.Errorf("scheduler failed to start")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, err := newTestTridentNodeCrdController(t, testNodeName)
+			require.NoError(t, err, "the test controller must be created")
+			mockCtrl := gomock.NewController(t)
+			agOrchestrator := mockFrontendAutogrow.NewMockAutogrowOrchestrator(mockCtrl)
+			agOrchestrator.EXPECT().GetState().Return(autogrow.StateStopped).Times(2)
+			agOrchestrator.EXPECT().Activate(itemCtx).Return(tt.activateErr).Times(1)
+			controller.autogrowOrchestrator = agOrchestrator
+			controller.tridentAutogrowPolicyLister = setupTestAGPLister(t,
+				[]*tridentv1.TridentAutogrowPolicy{createTestAGP("policy-gold")})
+			queue := newRecordingNodeQueue(controller)
+			queue.TypedRateLimitingInterface.Add(item)
+
+			assert.True(t, controller.processNextWorkItem(), "the worker must keep running after any handler result")
+
+			assert.Equal(t, tt.wantForgotten, queue.forgotten, "only success and permanent errors may be forgotten")
+			assert.Equal(t, tt.wantAdded, queue.added, "only incomplete work may be added back immediately")
+			assert.Equal(t, tt.wantRateLimited, queue.rateLimited, "only deferred work may be rate limited")
+			assert.Equal(t, tt.wantQueueLen, controller.workqueue.Len(), "the queue must hold only immediate retries")
+		})
+	}
+}
+
+// TestProcessNextWorkItem_RoutesVolumeMove pins that a TridentVolumeMove work item reaches the volume move
+// handler: a move that is gone is forgotten, and a move without attachments yet is retried rate limited.
+func TestProcessNextWorkItem_RoutesVolumeMove(t *testing.T) {
+	item := KeyItem{
+		key: testNamespace + "/move-pvc-1", objectType: ObjectTypeTridentVolumeMove, event: EventUpdate,
+		ctx: context.Background(),
+	}
+	retry := item
+	retry.isRetry = true
+
+	tests := []struct {
+		name            string
+		cached          *tridentv1.TridentVolumeMove
+		wantForgotten   []KeyItem
+		wantRateLimited []KeyItem
+	}{
+		{name: "volume move that is gone is forgotten", wantForgotten: []KeyItem{item}},
+		{
+			name:            "volume move without attachments is deferred",
+			cached:          fakeTVM(testNamespace, "move-pvc-1", nil),
+			wantRateLimited: []KeyItem{retry},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, err := newTestTridentNodeCrdController(t, testNodeName)
+			require.NoError(t, err, "the test controller must be created")
+			if tt.cached != nil {
+				require.NoError(t, controller.tridentVolumeMoveInformer.GetIndexer().Add(tt.cached),
+					"the volume move must be cached")
+			}
+			queue := newRecordingNodeQueue(controller)
+			queue.TypedRateLimitingInterface.Add(item)
+
+			assert.True(t, controller.processNextWorkItem(), "the worker must keep running")
+
+			assert.Equal(t, tt.wantForgotten, queue.forgotten, "only a finished volume move may be forgotten")
+			assert.Equal(t, tt.wantRateLimited, queue.rateLimited, "a deferred volume move must be rate limited")
+			assert.Empty(t, queue.added, "no immediate retry may be queued")
+		})
+	}
+}
+
+// TestUpdateCRHandler_VolumeMoveStatusChange pins that the node updateCRHandler queues a TridentVolumeMove whose
+// status changed without a generation bump, since node staging is driven by status, and ignores one whose status
+// did not change.
+func TestUpdateCRHandler_VolumeMoveStatusChange(t *testing.T) {
+	tvm := func(state models.VolumeMoveState) *tridentv1.TridentVolumeMove {
+		move := fakeTVM(testNamespace, "move-pvc-2", nil)
+		move.Generation = 4
+		move.Status.State = state
+		return move
+	}
+
+	tests := []struct {
+		name      string
+		old, new  *tridentv1.TridentVolumeMove
+		wantQueue bool
+	}{
+		{
+			name: "status moved to node staging", old: tvm(models.VolumeMoveStateControllerStaging),
+			new: tvm(models.VolumeMoveStateNodeStaging), wantQueue: true,
+		},
+		{
+			name: "status unchanged", old: tvm(models.VolumeMoveStateNodeStaging),
+			new: tvm(models.VolumeMoveStateNodeStaging),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, err := newTestTridentNodeCrdController(t, testNodeName)
+			require.NoError(t, err, "the test controller must be created")
+
+			controller.updateCRHandler(tt.old, tt.new)
+
+			if !tt.wantQueue {
+				assert.Equal(t, 0, controller.workqueue.Len(), "an unchanged status must not queue work")
+				return
+			}
+			require.Equal(t, 1, controller.workqueue.Len(), "a status change must queue one work item")
+			got, shutdown := controller.workqueue.Get()
+			require.False(t, shutdown, "the queue must not be shut down")
+			assert.Equal(t, testNamespace+"/move-pvc-2", got.key, "the key must name the volume move")
+			assert.Equal(t, EventUpdate, got.event, "a status change must be queued as an update")
+			assert.Equal(t, ObjectTypeTridentVolumeMove, got.objectType, "the item must carry the CR kind")
+		})
+	}
+}
+
+// TestActivate_StartsInformersAndWorkers pins that Activate starts the informers and a worker, so a TridentBackend
+// that already exists is delivered to the autogrow orchestrator, and that Deactivate stops the controller and
+// deactivates autogrow.
+func TestActivate_StartsInformersAndWorkers(t *testing.T) {
+	controller, err := newTestTridentNodeCrdController(t, testNodeName)
+	require.NoError(t, err, "the test controller must be created")
+	crdClient := controller.crdClientset
+	// The fake clientset has no REST client for the label-filtered TVP list-watch, so serve it from the fake.
+	tvpInformer := cache.NewSharedIndexInformer(&cache.ListWatch{
+		ListWithContextFunc: func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
+			return crdClient.TridentV1().TridentVolumePublications(testNamespace).List(ctx, options)
+		},
+		WatchFuncWithContext: func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
+			return crdClient.TridentV1().TridentVolumePublications(testNamespace).Watch(ctx, options)
+		},
+	}, &tridentv1.TridentVolumePublication{}, 0, cache.Indexers{})
+	controller.tridentVolumePublicationInformer = tvpInformer
+	controller.tridentVolumePublicationSynced = tvpInformer.HasSynced
+
+	mockCtrl := gomock.NewController(t)
+	agOrchestrator := mockFrontendAutogrow.NewMockAutogrowOrchestrator(mockCtrl)
+	controller.autogrowOrchestrator = agOrchestrator
+	delivered := make(chan string, 1)
+	agOrchestrator.EXPECT().HandleTBEEvent(gomock.Any(), EventAdd, testNamespace+"/tbe-activate").
+		DoAndReturn(func(_ context.Context, _ EventType, key string) { delivered <- key }).Times(1)
+	agOrchestrator.EXPECT().Deactivate(gomock.Any()).Return(nil).Times(1)
+
+	_, err = crdClient.TridentV1().TridentBackends(testNamespace).Create(context.Background(),
+		createTestTridentBackend("tbe-activate", testNamespace, "3f9d-backend-uuid"), metav1.CreateOptions{})
+	require.NoError(t, err, "the backend must be created")
+
+	require.NoError(t, controller.Activate(), "Activate must succeed")
+	t.Cleanup(func() {
+		assert.NoError(t, controller.Deactivate(), "Deactivate must stop the controller and autogrow")
+	})
+
+	select {
+	case key := <-delivered:
+		assert.Equal(t, testNamespace+"/tbe-activate", key, "the existing backend must reach the autogrow orchestrator")
+	case <-time.After(30 * time.Second):
+		require.Fail(t, "the worker did not process the backend added before Activate")
+	}
 }

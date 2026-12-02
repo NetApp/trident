@@ -423,3 +423,45 @@ func TestWaitForRegistrationInfo_pollGetErrorRetriesUntilCanceled(t *testing.T) 
 	assert.Nil(t, ack)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+// TestWaitForRegistrationInfo_SyncWaitBoundedByTimeout pins that a registration timeout shorter than the informer
+// sync timeout also bounds the sync wait, so a node whose informer cannot list still falls back to polling within
+// its own timeout instead of waiting out the full sync timeout.
+func TestWaitForRegistrationInfo_SyncWaitBoundedByTimeout(t *testing.T) {
+	const ns = "trident"
+	withSlowBackupAckPoll(t)
+	origSync := ackInformerSyncTimeout
+	t.Cleanup(func() { ackInformerSyncTimeout = origSync })
+	ackInformerSyncTimeout = time.Hour
+
+	pending := testRegistrationTridentNode("worker-1", ns, 1, false)
+	acked := testRegistrationTridentNode("worker-1", ns, 1, true)
+	tridentClient := tridentfake.NewSimpleClientset()
+	tridentClient.PrependReactor("list", "tridentnodes", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+	tridentClient.PrependReactor("get", "tridentnodes", func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+		return true, acked.DeepCopy(), nil
+	})
+	c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	type result struct {
+		ack *tridentv1.TridentNode
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ack, err := c.waitForRegistrationInfo(ctx, pending, 50*time.Millisecond)
+		done <- result{ack: ack, err: err}
+	}()
+
+	select {
+	case res := <-done:
+		require.NoError(t, res.err, "the backup poll must find the acknowledged node")
+		assert.True(t, isRegistrationComplete(res.ack), "the returned node must be acknowledged")
+	case <-time.After(5 * time.Second):
+		assert.Fail(t, "the informer sync wait must end after the registration timeout")
+	}
+}

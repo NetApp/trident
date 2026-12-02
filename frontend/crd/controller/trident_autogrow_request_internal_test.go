@@ -28,6 +28,7 @@ import (
 	mockcore "github.com/netapp/trident/mocks/mock_core"
 	mockk8s "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_controller_helpers/mock_kubernetes_helper"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
+	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/storage"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
@@ -3577,4 +3578,137 @@ func TestCompleteTagriIfCapacityAtTarget_GetVolumeFails_ReturnsFalseNil(t *testi
 		context.Background(), tagri, nil, nil, "")
 	assert.False(t, completed)
 	assert.NoError(t, err)
+}
+
+// TestBuildTagriInProgressMessage_Variants pins the InProgress status message for every combination of resize
+// delta bump, policy max size cap, and source volume size cap, including the fallback wording when no policy
+// max size string is known.
+func TestBuildTagriInProgressMessage_Variants(t *testing.T) {
+	const monitoring = "; monitoring resize progress (target: 120Gi)"
+	bump := int64(50 * 1000 * 1000)
+	bumpStr := capacity.BytesToDecimalSizeString(bump)
+
+	tests := []struct {
+		name        string
+		bump        int64
+		cappedAtMax bool
+		maxSize     string
+		cappedAtSrc bool
+		sourceSize  string
+		wantMessage string
+	}{
+		{name: "plain patch", wantMessage: "PVC patched" + monitoring},
+		{
+			name: "bump only", bump: bump,
+			wantMessage: "PVC patched after bumping by resize delta of " + bumpStr + monitoring,
+		},
+		{
+			name: "cap at named max size", cappedAtMax: true, maxSize: "200Gi",
+			wantMessage: "PVC patched after capping till max size (200Gi)" + monitoring,
+		},
+		{
+			name: "cap at unnamed max size", cappedAtMax: true,
+			wantMessage: "PVC patched after capping till max size (policy max)" + monitoring,
+		},
+		{
+			name: "bump and cap at named max size", bump: bump, cappedAtMax: true, maxSize: "200Gi",
+			wantMessage: "PVC patched after bumping by resize delta of " + bumpStr +
+				" and capping till max size (200Gi)" + monitoring,
+		},
+		{
+			name: "bump and cap at unnamed max size", bump: bump, cappedAtMax: true,
+			wantMessage: "PVC patched after bumping by resize delta of " + bumpStr +
+				" and capping till max size (policy max)" + monitoring,
+		},
+		{
+			name: "source cap without a source size falls back to the max size message", cappedAtMax: true,
+			maxSize: "200Gi", cappedAtSrc: true,
+			wantMessage: "PVC patched after capping till max size (200Gi)" + monitoring,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupTagriTest(t)
+
+			got := controller.buildTagriInProgressMessage("120Gi", tt.bump, tt.cappedAtMax, tt.maxSize, tt.cappedAtSrc,
+				tt.sourceSize)
+
+			assert.Equal(t, tt.wantMessage, got, "the InProgress message must describe exactly how the size was set")
+		})
+	}
+}
+
+// TestEmitPVCEventAutogrowTriggered pins that emitPVCEventAutogrowTriggered records one Normal AutogrowTriggered
+// event on the PVC naming the volume, policy, and target size, with a suffix for each bump or cap that applied,
+// where the source size cap replaces the policy max size cap, and records nothing without a PVC.
+func TestEmitPVCEventAutogrowTriggered(t *testing.T) {
+	const base = "Normal " + EventReasonAutogrowTriggered +
+		" Autogrow triggered for volume pvc-5d1c with effective autogrow policy gold: expanding to 120Gi"
+	bump := int64(50 * 1000 * 1000)
+	bumpSuffix := "final size bumped by minimum resize delta " + capacity.BytesToDecimalSizeString(bump) +
+		" required by backend"
+	pvc := createTestPVC("orders-data", "shop", "100Gi")
+
+	tests := []struct {
+		name        string
+		pvc         *corev1.PersistentVolumeClaim
+		bump        int64
+		cappedAtMax bool
+		maxSize     string
+		cappedAtSrc bool
+		sourceSize  string
+		wantEvents  []string
+	}{
+		{name: "no PVC records nothing", cappedAtMax: true, maxSize: "200Gi"},
+		{name: "plain expansion", pvc: pvc, wantEvents: []string{base}},
+		{
+			name: "bump and named max size cap", pvc: pvc, bump: bump, cappedAtMax: true, maxSize: "200Gi",
+			wantEvents: []string{base + " (" + bumpSuffix +
+				"; capped at policy maxSize 200Gi; volume will not autogrow beyond this size)"},
+		},
+		{
+			name: "unnamed max size cap", pvc: pvc, cappedAtMax: true,
+			wantEvents: []string{base + " (capped at policy maxSize; volume will not autogrow beyond this size)"},
+		},
+		{
+			name: "source size cap replaces the max size cap", pvc: pvc, cappedAtMax: true, maxSize: "200Gi",
+			cappedAtSrc: true, sourceSize: "120Gi",
+			wantEvents: []string{base +
+				" (capped at source volume size 120Gi; subordinate volume cannot exceed source)"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupTagriTest(t)
+			recorder := record.NewFakeRecorder(10)
+			controller.recorder = recorder
+
+			controller.emitPVCEventAutogrowTriggered(tt.pvc, "pvc-5d1c", "gold", "120Gi", tt.bump, tt.cappedAtMax,
+				tt.maxSize, tt.cappedAtSrc, tt.sourceSize)
+
+			assert.Equal(t, tt.wantEvents, drainEvents(recorder), "exactly one event with every applicable suffix")
+		})
+	}
+}
+
+// TestHandleTimeoutAndTerminalPhase_UnknownPhaseBeforeTimeout pins that a TAGRI in an unknown phase that has not
+// reached its timeout is left in place and rescheduled for the time remaining until the timeout.
+func TestHandleTimeoutAndTerminalPhase_UnknownPhaseBeforeTimeout(t *testing.T) {
+	controller, _, _ := setupTagriTest(t)
+	tagri := createTestTagri("tagri-unknown", "pvc-5d1c", "gold", "Paused", 1)
+	tagri.CreationTimestamp = metav1.NewTime(time.Now().Add(-1 * time.Minute))
+	crdClient := controller.crdClientset.(*Clientset)
+
+	handled, err := controller.handleTimeoutAndTerminalPhase(context.Background(), tagri)
+
+	assert.True(t, handled, "an unknown phase must stop further processing")
+	duration, ok := errors.ReconcileDeferredWithDurationValue(err)
+	require.True(t, ok, "an unknown phase must be rescheduled with a duration")
+	assert.Greater(t, duration, time.Duration(0), "the retry must be scheduled in the future")
+	assert.LessOrEqual(t, duration, config.GetTagriTimeout()-time.Minute,
+		"the retry must not be scheduled past the TAGRI timeout")
+	assert.Equal(t, 0, countActions(crdClient, "delete", "tridentautogrowrequestinternals"),
+		"a TAGRI before its timeout must not be deleted")
 }

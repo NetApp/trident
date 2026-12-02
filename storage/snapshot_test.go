@@ -69,3 +69,27 @@ func TestGenerateUniqueSnapshotName_ConcurrentFormat(t *testing.T) {
 		assert.Equal(t, 22, len(name))
 	}
 }
+
+// SUSPECTED BUG: ParseSnapshotID formats its errors with the empty volumeName, not the snapshot ID.
+// Expected: the error names the snapshot ID it could not parse, as the "snapshot ID %s" message intends.
+// Today: the error reads "snapshot ID  does not contain a volume name", with no ID.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestParseSnapshotID_SuspectedBug_ErrorNamesTheSnapshotID(t *testing.T) {
+// 	tests := []struct {
+// 		name       string
+// 		snapshotID string
+// 	}{
+// 		{name: "no slash", snapshotID: "volume-name-no-slash"},
+// 		{name: "too many slashes", snapshotID: "volume/snapshot/extra"},
+// 	}
+//
+// 	for _, tc := range tests {
+// 		t.Run(tc.name, func(t *testing.T) {
+// 			_, _, err := ParseSnapshotID(tc.snapshotID)
+//
+// 			assert.ErrorContains(t, err, "snapshot ID "+tc.snapshotID+" does not contain",
+// 				"the error must name the snapshot ID that could not be parsed")
+// 		})
+// 	}
+// }

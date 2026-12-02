@@ -7,12 +7,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	. "github.com/netapp/trident/logging"
 	mockcore "github.com/netapp/trident/mocks/mock_core"
+	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
 )
 
 func createTestSecret(name, namespace string) *corev1.Secret {
@@ -296,4 +298,127 @@ func TestHandleSecret_EdgeCases(t *testing.T) {
 	keyItem.key = "invalid-key"
 	err = crdController.handleSecret(keyItem)
 	assert.NoError(t, err) // Should handle gracefully
+}
+
+// TestUpdateSecretHandler_UnversionedSecrets pins that, for secrets without a generation, updateSecretHandler
+// queues a secret update only when the resource version changed.
+func TestUpdateSecretHandler_UnversionedSecrets(t *testing.T) {
+	secret := func(resourceVersion string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: "backend-creds", Namespace: "trident", ResourceVersion: resourceVersion,
+		}}
+	}
+
+	tests := []struct {
+		name      string
+		old, new  *corev1.Secret
+		wantQueue bool
+	}{
+		{name: "same resource version is ignored", old: secret("4711"), new: secret("4711")},
+		{name: "new resource version is queued", old: secret("4711"), new: secret("4712"), wantQueue: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+
+			controller.updateSecretHandler(tt.old, tt.new)
+
+			if !tt.wantQueue {
+				assert.Equal(t, 0, controller.workqueue.Len(), "an unchanged secret must not queue work")
+				return
+			}
+			require.Equal(t, 1, controller.workqueue.Len(), "a changed secret must queue one work item")
+			obj, _ := controller.workqueue.Get()
+			keyItem, ok := obj.(KeyItem)
+			require.True(t, ok, "the queued item must be a KeyItem")
+			assert.Equal(t, "trident/backend-creds", keyItem.key, "the key must name the secret")
+			assert.Equal(t, EventUpdate, keyItem.event, "a secret change must be queued as an update")
+			assert.Equal(t, ObjectTypeSecret, keyItem.objectType, "the item must be a secret item")
+		})
+	}
+}
+
+// TestHandleSecret_RequeuesBackendConfigsUsingSecret pins that handleSecret queues an update for every
+// TridentBackendConfig in the secret's namespace whose credentials name that secret, and queues nothing when
+// none does, when the backend configs cannot be listed, or when the event or key is not usable.
+func TestHandleSecret_RequeuesBackendConfigsUsingSecret(t *testing.T) {
+	const (
+		secretNamespace = "trident"
+		secretName      = "ontap-creds"
+	)
+	tbc := func(name, credentials string) *tridentv1.TridentBackendConfig {
+		tbcCR := createTestBackendConfig(name, secretNamespace)
+		tbcCR.Spec.Raw = []byte(`{"version":1,"storageDriverName":"ontap-nas"` + credentials + `}`)
+		return tbcCR
+	}
+	usesSecret := `,"credentials":{"name":"` + secretName + `"}`
+
+	tests := []struct {
+		name     string
+		event    EventType
+		key      string
+		configs  []*tridentv1.TridentBackendConfig
+		failList bool
+		wantKeys []string
+	}{
+		{
+			name: "backend configs using the secret are queued", event: EventUpdate,
+			key: secretNamespace + "/" + secretName,
+			configs: []*tridentv1.TridentBackendConfig{
+				tbc("tbc-gold", usesSecret),
+				tbc("tbc-other", `,"credentials":{"name":"other-creds"}`),
+				tbc("tbc-silver", usesSecret),
+				tbc("tbc-inline", ``),
+			},
+			wantKeys: []string{secretNamespace + "/tbc-gold", secretNamespace + "/tbc-silver"},
+		},
+		{
+			name: "no backend config uses the secret", event: EventUpdate, key: secretNamespace + "/" + secretName,
+			configs: []*tridentv1.TridentBackendConfig{tbc("tbc-other", `,"credentials":{"name":"other-creds"}`)},
+		},
+		{
+			name: "backend config list failure queues nothing", event: EventUpdate,
+			key: secretNamespace + "/" + secretName, configs: []*tridentv1.TridentBackendConfig{tbc("tbc-gold", usesSecret)},
+			failList: true,
+		},
+		{
+			name: "non-update event queues nothing", event: EventDelete, key: secretNamespace + "/" + secretName,
+			configs: []*tridentv1.TridentBackendConfig{tbc("tbc-gold", usesSecret)},
+		},
+		{
+			name: "invalid key queues nothing", event: EventUpdate, key: "a/b/c",
+			configs: []*tridentv1.TridentBackendConfig{tbc("tbc-gold", usesSecret)},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+			crdClient := controller.crdClientset.(*Clientset)
+			for _, tbcCR := range tt.configs {
+				require.NoError(t, crdClient.Tracker().Add(tbcCR), "the backend config must be stored")
+			}
+			if tt.failList {
+				failListReactor("tridentbackendconfigs")(crdClient)
+			}
+
+			err := controller.handleSecret(&KeyItem{
+				key: tt.key, event: tt.event, ctx: context.Background(), objectType: ObjectTypeSecret,
+			})
+
+			require.NoError(t, err, "handleSecret must never fail the secret work item")
+			var gotKeys []string
+			for controller.workqueue.Len() > 0 {
+				obj, _ := controller.workqueue.Get()
+				keyItem, ok := obj.(KeyItem)
+				require.True(t, ok, "the queued item must be a KeyItem")
+				assert.Equal(t, EventUpdate, keyItem.event, "the backend config must be queued as an update")
+				assert.Equal(t, ObjectTypeTridentBackendConfig, keyItem.objectType, "the item must be a backend config")
+				gotKeys = append(gotKeys, keyItem.key)
+				controller.workqueue.Done(obj)
+			}
+			assert.ElementsMatch(t, tt.wantKeys, gotKeys, "exactly the backend configs using the secret must be queued")
+		})
+	}
 }

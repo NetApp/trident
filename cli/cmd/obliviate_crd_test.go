@@ -11,6 +11,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,11 +20,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakedynamic "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
 	cosicrd "github.com/netapp/trident/cosi/crd"
 	"github.com/netapp/trident/logging"
 	mockK8sClient "github.com/netapp/trident/mocks/mock_cli/mock_k8s_client"
+	operatorv1 "github.com/netapp/trident/operator/crd/apis/netapp/v1"
+	fakeOperatorClient "github.com/netapp/trident/operator/crd/client/clientset/versioned/fake"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
 	fakeTridentClient "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned/fake"
 )
@@ -49,6 +53,7 @@ func withObliviateCRDTestMode(t *testing.T, fn func()) {
 	// Save original state
 	originalK8sClient := k8sClient
 	originalCRDClientset := crdClientset
+	originalOperatorCRDClientSet := operatorCrdClientSet
 	originalDynamicClient := dynamicClient
 	originalK8sTimeout := k8sTimeout
 	originalOperatingMode := OperatingMode
@@ -59,6 +64,7 @@ func withObliviateCRDTestMode(t *testing.T, fn func()) {
 		// Restore original state
 		k8sClient = originalK8sClient
 		crdClientset = originalCRDClientset
+		operatorCrdClientSet = originalOperatorCRDClientSet
 		dynamicClient = originalDynamicClient
 		k8sTimeout = originalK8sTimeout
 		OperatingMode = originalOperatingMode
@@ -791,6 +797,22 @@ func TestDeleteCRs(t *testing.T) {
 			},
 		},
 	}
+	// Every known CRD's delete function must hand its CRD check error back through deleteCRs.
+	for _, crdName := range getAllTridentCRDs() {
+		tests = append(tests, struct {
+			name         string
+			filteredCRDs []string
+			err          bool
+			mockFunc     func(*mockK8sClient.MockKubernetesClient)
+		}{
+			name:         "CheckErrorPropagated/" + crdName,
+			filteredCRDs: []string{crdName},
+			err:          true,
+			mockFunc: func(mockK8s *mockK8sClient.MockKubernetesClient) {
+				mockK8s.EXPECT().CheckCRDExists(crdName).Return(false, fmt.Errorf("check error")).Times(1)
+			},
+		})
+	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1101,4 +1123,804 @@ func withoutCRD(crdNames []string, exclude string) []string {
 		}
 	}
 	return kept
+}
+
+// typedCRCleanup describes one typed Trident or operator CR delete function under test.
+type typedCRCleanup struct {
+	name          string
+	crd           string
+	clusterScoped bool
+	operator      bool
+	newObj        func(metav1.ObjectMeta) runtime.Object
+	deleteFn      func() error
+}
+
+func typedCRCleanups() []typedCRCleanup {
+	return []typedCRCleanup{
+		{
+			name:     "Versions",
+			crd:      "tridentversions.trident.netapp.io",
+			deleteFn: deleteVersions,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentVersion{ObjectMeta: m} },
+		},
+		{
+			name:     "BackendConfigs",
+			crd:      "tridentbackendconfigs.trident.netapp.io",
+			deleteFn: deleteBackendConfigs,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentBackendConfig{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "Backends",
+			crd:      "tridentbackends.trident.netapp.io",
+			deleteFn: deleteBackends,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentBackend{ObjectMeta: m} },
+		},
+		{
+			name:     "ObjectStores",
+			crd:      "tridentobjectstores.trident.netapp.io",
+			deleteFn: deleteObjectStores,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentObjectStore{ObjectMeta: m} },
+		},
+		{
+			name:     "StorageClasses",
+			crd:      "tridentstorageclasses.trident.netapp.io",
+			deleteFn: deleteStorageClasses,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentStorageClass{ObjectMeta: m} },
+		},
+		{
+			name:     "MirrorRelationships",
+			crd:      "tridentmirrorrelationships.trident.netapp.io",
+			deleteFn: deleteTridentMirrorRelationships,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentMirrorRelationship{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "ActionMirrorUpdates",
+			crd:      "tridentactionmirrorupdates.trident.netapp.io",
+			deleteFn: deleteTridentActionMirrorUpdates,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentActionMirrorUpdate{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "SnapshotInfos",
+			crd:      "tridentsnapshotinfos.trident.netapp.io",
+			deleteFn: deleteTridentSnapshotInfos,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentSnapshotInfo{ObjectMeta: m} },
+		},
+		{
+			name:     "Volumes",
+			crd:      "tridentvolumes.trident.netapp.io",
+			deleteFn: deleteVolumes,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentVolume{ObjectMeta: m} },
+		},
+		{
+			name:     "Nodes",
+			crd:      "tridentnodes.trident.netapp.io",
+			deleteFn: deleteNodes,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentNode{ObjectMeta: m} },
+		},
+		{
+			name:     "Transactions",
+			crd:      "tridenttransactions.trident.netapp.io",
+			deleteFn: deleteTransactions,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentTransaction{ObjectMeta: m} },
+		},
+		{
+			name:     "Snapshots",
+			crd:      "tridentsnapshots.trident.netapp.io",
+			deleteFn: deleteSnapshots,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentSnapshot{ObjectMeta: m} },
+		},
+		{
+			name:     "GroupSnapshots",
+			crd:      "tridentgroupsnapshots.trident.netapp.io",
+			deleteFn: deleteGroupSnapshots,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentGroupSnapshot{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "VolumePublications",
+			crd:      "tridentvolumepublications.trident.netapp.io",
+			deleteFn: deleteVolumePublications,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentVolumePublication{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "VolumeReferences",
+			crd:      "tridentvolumereferences.trident.netapp.io",
+			deleteFn: deleteVolumeReferences,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentVolumeReference{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "ActionSnapshotRestores",
+			crd:      "tridentactionsnapshotrestores.trident.netapp.io",
+			deleteFn: deleteActionSnapshotRestores,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentActionSnapshotRestore{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "VolumeMoves",
+			crd:      "tridentvolumemoves.trident.netapp.io",
+			deleteFn: deleteVolumeMoves,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentVolumeMove{ObjectMeta: m} },
+		},
+		{
+			name:     "NodeRemediations",
+			crd:      "tridentnoderemediations.trident.netapp.io",
+			deleteFn: deleteNodeRemediations,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentNodeRemediation{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "NodeRemediationTemplates",
+			crd:      "tridentnoderemediationtemplates.trident.netapp.io",
+			deleteFn: deleteNodeRemediationTemplates,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentNodeRemediationTemplate{ObjectMeta: m}
+			},
+		},
+		{
+			name:          "AutogrowPolicies",
+			crd:           "tridentautogrowpolicies.trident.netapp.io",
+			clusterScoped: true,
+			deleteFn:      deleteTridentAutogrowPolicies,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentAutogrowPolicy{ObjectMeta: m}
+			},
+		},
+		{
+			name:     "AutogrowRequestInternals",
+			crd:      "tridentautogrowrequestinternals.trident.netapp.io",
+			deleteFn: deleteTridentAutogrowRequestInternals,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &tridentv1.TridentAutogrowRequestInternal{ObjectMeta: m}
+			},
+		},
+		{
+			name:          "Configurators",
+			crd:           "tridentconfigurators.trident.netapp.io",
+			clusterScoped: true,
+			operator:      true,
+			deleteFn:      deleteTridentConfigurators,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &operatorv1.TridentConfigurator{ObjectMeta: m}
+			},
+		},
+		{
+			name:          "Orchestrators",
+			crd:           "tridentorchestrators.trident.netapp.io",
+			clusterScoped: true,
+			operator:      true,
+			deleteFn:      deleteTridentOrchestrators,
+			newObj: func(m metav1.ObjectMeta) runtime.Object {
+				return &operatorv1.TridentOrchestrator{ObjectMeta: m}
+			},
+		},
+	}
+}
+
+// failNthReactor fails every call of the given verb from the nth one on, letting earlier calls
+// fall through to the object tracker.
+func failNthReactor(f *k8stesting.Fake, verb string, n int, err error) {
+	calls := 0
+	f.PrependReactor(verb, "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls < n {
+			return false, nil, nil
+		}
+		return true, nil, err
+	})
+}
+
+// uniqueNames returns names with repeats removed, keeping the first occurrence of each.
+func uniqueNames(names []string) []string {
+	seen := make(map[string]bool, len(names))
+	var unique []string
+	for _, name := range names {
+		if !seen[name] {
+			seen[name] = true
+			unique = append(unique, name)
+		}
+	}
+	return unique
+}
+
+// TestDeleteTypedCRs pins that every typed CR delete function deletes the CRs that are not yet
+// terminating, then strips the Trident finalizer from what is left and deletes it, and that each
+// failing API call is returned.
+func TestDeleteTypedCRs(t *testing.T) {
+	const (
+		active      = "active"
+		terminating = "terminating"
+	)
+	notFound := &apierrors.StatusError{ErrStatus: metav1.Status{Reason: metav1.StatusReasonNotFound}}
+
+	tests := []struct {
+		name        string
+		crdExists   bool
+		crdErr      error
+		objects     []string
+		reactors    func(f *k8stesting.Fake)
+		assertErr   assert.ErrorAssertionFunc
+		wantDeleted []string
+		wantUpdated []string
+	}{
+		{
+			name:      "CRDCheckError",
+			crdErr:    fmt.Errorf("api error"),
+			assertErr: errorContainsFn("api error"),
+		},
+		{
+			name:      "CRDNotPresent",
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "ListError",
+			crdExists: true,
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "list", 1, fmt.Errorf("list error")) },
+			assertErr: errorContainsFn("list error"),
+		},
+		{
+			name:      "NoResources",
+			crdExists: true,
+			assertErr: assert.NoError,
+		},
+		{
+			name:        "ResourcesDeleted",
+			crdExists:   true,
+			objects:     []string{active, terminating},
+			assertErr:   assert.NoError,
+			wantDeleted: []string{active, terminating},
+			wantUpdated: []string{terminating},
+		},
+		{
+			name:      "SecondListError",
+			crdExists: true,
+			objects:   []string{terminating},
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "list", 2, fmt.Errorf("list error")) },
+			assertErr: errorContainsFn("list error"),
+		},
+		{
+			name:        "FinalizerUpdateError",
+			crdExists:   true,
+			objects:     []string{terminating},
+			reactors:    func(f *k8stesting.Fake) { failNthReactor(f, "update", 1, fmt.Errorf("update error")) },
+			assertErr:   errorContainsFn("update error"),
+			wantUpdated: []string{terminating},
+		},
+		{
+			name:        "FinalizerUpdateNotFound",
+			crdExists:   true,
+			objects:     []string{terminating},
+			reactors:    func(f *k8stesting.Fake) { failNthReactor(f, "update", 1, notFound) },
+			assertErr:   assert.NoError,
+			wantUpdated: []string{terminating},
+		},
+		{
+			name:        "DeleteError",
+			crdExists:   true,
+			objects:     []string{terminating},
+			reactors:    func(f *k8stesting.Fake) { failNthReactor(f, "delete", 1, fmt.Errorf("delete error")) },
+			assertErr:   errorContainsFn("object terminating was not deleted after"),
+			wantDeleted: []string{terminating},
+			wantUpdated: []string{terminating},
+		},
+	}
+
+	for _, res := range typedCRCleanups() {
+		for _, tt := range tests {
+			t.Run(res.name+"/"+tt.name, func(t *testing.T) {
+				withObliviateCRDTestMode(t, func() {
+					ctrl := gomock.NewController(t)
+					defer ctrl.Finish()
+
+					mockK8s := mockK8sClient.NewMockKubernetesClient(ctrl)
+					mockK8s.EXPECT().CheckCRDExists(res.crd).Return(tt.crdExists, tt.crdErr).Times(1)
+					k8sClient = mockK8s
+
+					namespace := "trident"
+					if res.clusterScoped {
+						namespace = ""
+					}
+					objects := make([]runtime.Object, 0, len(tt.objects))
+					for _, name := range tt.objects {
+						meta := metav1.ObjectMeta{
+							Name:       name,
+							Namespace:  namespace,
+							Finalizers: []string{tridentv1.TridentFinalizerName},
+						}
+						if name == terminating {
+							meta.DeletionTimestamp = new(metav1.NewTime(time.Now()))
+						}
+						objects = append(objects, res.newObj(meta))
+					}
+
+					var fake *k8stesting.Fake
+					if res.operator {
+						clientset := fakeOperatorClient.NewSimpleClientset(objects...)
+						operatorCrdClientSet = clientset
+						fake = &clientset.Fake
+					} else {
+						clientset := fakeTridentClient.NewSimpleClientset(objects...)
+						crdClientset = clientset
+						fake = &clientset.Fake
+					}
+					if tt.reactors != nil {
+						tt.reactors(fake)
+					}
+
+					err := res.deleteFn()
+
+					tt.assertErr(t, err, "the delete function must return the failing API call's error, or none")
+
+					var deleted, updated []string
+					for _, action := range fake.Actions() {
+						switch a := action.(type) {
+						case k8stesting.DeleteAction:
+							deleted = append(deleted, a.GetName())
+						case k8stesting.UpdateAction:
+							obj := a.GetObject().(metav1.Object)
+							updated = append(updated, obj.GetName())
+							assert.Empty(t, obj.GetFinalizers(),
+								"the finalizer update must send %s without its Trident finalizer", obj.GetName())
+						}
+					}
+					// deleteWithRetry repeats a failing delete, so only the set of deleted names is stable.
+					assert.ElementsMatch(t, tt.wantDeleted, uniqueNames(deleted),
+						"only the CRs not yet terminating, then the ones left after the finalizer update, are deleted")
+					assert.ElementsMatch(t, tt.wantUpdated, updated,
+						"only the CRs still present after the first delete pass get their finalizers removed")
+				})
+			})
+		}
+	}
+}
+
+// TestDeleteBucketsAndAccesses pins that the bucket and bucket access delete functions delete
+// every listed CR, ignore a CR that is already gone, and return any other API error.
+func TestDeleteBucketsAndAccesses(t *testing.T) {
+	resources := []struct {
+		name     string
+		crd      string
+		resource string
+		newObj   func(metav1.ObjectMeta) runtime.Object
+		deleteFn func() error
+	}{
+		{
+			name:     "Buckets",
+			crd:      "tridentbuckets.trident.netapp.io",
+			resource: "tridentbuckets",
+			deleteFn: deleteBuckets,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentBucket{ObjectMeta: m} },
+		},
+		{
+			name:     "BucketAccesses",
+			crd:      "tridentbucketaccesses.trident.netapp.io",
+			resource: "tridentbucketaccesses",
+			deleteFn: deleteBucketAccesses,
+			newObj:   func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentBucketAccess{ObjectMeta: m} },
+		},
+	}
+
+	notFound := &apierrors.StatusError{ErrStatus: metav1.Status{Reason: metav1.StatusReasonNotFound}}
+
+	tests := []struct {
+		name       string
+		crdExists  bool
+		crdErr     error
+		withObject bool
+		reactors   func(f *k8stesting.Fake)
+		assertErr  assert.ErrorAssertionFunc
+		wantGone   bool
+	}{
+		{
+			name:      "CRDCheckError",
+			crdErr:    fmt.Errorf("api error"),
+			assertErr: errorContainsFn("api error"),
+		},
+		{name: "CRDNotPresent", assertErr: assert.NoError},
+		{
+			name:      "ListError",
+			crdExists: true,
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "list", 1, fmt.Errorf("list error")) },
+			assertErr: errorContainsFn("list error"),
+		},
+		{name: "ResourcesDeleted", crdExists: true, withObject: true, assertErr: assert.NoError, wantGone: true},
+		{
+			name:       "DeleteNotFound",
+			crdExists:  true,
+			withObject: true,
+			reactors:   func(f *k8stesting.Fake) { failNthReactor(f, "delete", 1, notFound) },
+			assertErr:  assert.NoError,
+		},
+		{
+			name:       "DeleteError",
+			crdExists:  true,
+			withObject: true,
+			reactors:   func(f *k8stesting.Fake) { failNthReactor(f, "delete", 1, fmt.Errorf("delete error")) },
+			assertErr:  errorContainsFn("delete error"),
+		},
+	}
+
+	for _, res := range resources {
+		for _, tt := range tests {
+			t.Run(res.name+"/"+tt.name, func(t *testing.T) {
+				withObliviateCRDTestMode(t, func() {
+					ctrl := gomock.NewController(t)
+					defer ctrl.Finish()
+
+					mockK8s := mockK8sClient.NewMockKubernetesClient(ctrl)
+					mockK8s.EXPECT().CheckCRDExists(res.crd).Return(tt.crdExists, tt.crdErr).Times(1)
+					k8sClient = mockK8s
+
+					var objects []runtime.Object
+					if tt.withObject {
+						objects = append(objects, res.newObj(metav1.ObjectMeta{Name: "bucket", Namespace: "trident"}))
+					}
+					clientset := fakeTridentClient.NewSimpleClientset(objects...)
+					if tt.reactors != nil {
+						tt.reactors(&clientset.Fake)
+					}
+					crdClientset = clientset
+
+					err := res.deleteFn()
+
+					tt.assertErr(t, err, "the delete function must return a failing API call's error, or none")
+					if tt.wantGone {
+						_, err = clientset.Tracker().Get(schema.GroupVersionResource{
+							Group: "trident.netapp.io", Version: "v1", Resource: res.resource,
+						}, "trident", "bucket")
+						assert.True(t, apierrors.IsNotFound(err), "the listed CR must be deleted")
+					}
+				})
+			})
+		}
+	}
+}
+
+func newCOSIObject(kind, namespace, name string, finalizers []string) *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{}
+	obj.SetAPIVersion(cosicrd.Group + "/" + cosicrd.Version)
+	obj.SetKind(kind)
+	obj.SetNamespace(namespace)
+	obj.SetName(name)
+	obj.SetFinalizers(finalizers)
+	return obj
+}
+
+func newCOSISecret(name string, finalizers []string) *unstructured.Unstructured {
+	secret := &unstructured.Unstructured{}
+	secret.SetAPIVersion("v1")
+	secret.SetKind("Secret")
+	secret.SetNamespace("default")
+	secret.SetName(name)
+	secret.SetFinalizers(finalizers)
+	return secret
+}
+
+// TestDeleteCOSICRs pins that deleteCOSICRs strips the finalizers from every CR of a
+// Trident-managed COSI CRD and from the credentials Secrets a BucketAccess names, leaves a
+// foreign COSI CRD's CRs alone, and wraps each failing API call in its own message.
+func TestDeleteCOSICRs(t *testing.T) {
+	const protection = "objectstorage.k8s.io/protection"
+
+	claimGVR := schema.GroupVersionResource{Group: cosicrd.Group, Version: cosicrd.Version, Resource: "bucketclaims"}
+	accessGVR := schema.GroupVersionResource{Group: cosicrd.Group, Version: cosicrd.Version, Resource: "bucketaccesses"}
+	gvrByKind := map[string]schema.GroupVersionResource{
+		"BucketClaim":  claimGVR,
+		"BucketAccess": accessGVR,
+		"Secret":       secretGVR,
+	}
+
+	managedCRD := func(name, plural string) *apiextensionsv1.CustomResourceDefinition {
+		crd := tridentManagedCOSICRD(name)
+		crd.Spec.Group = cosicrd.Group
+		crd.Spec.Names.Plural = plural
+		return crd
+	}
+	accessWithClaims := func(finalizers []string, claims ...interface{}) *unstructured.Unstructured {
+		access := newCOSIObject("BucketAccess", "default", "access-1", finalizers)
+		if claims != nil {
+			require.NoError(t, unstructured.SetNestedSlice(access.Object, claims, "spec", "bucketClaims"),
+				"the test BucketAccess must accept its bucketClaims")
+		}
+		return access
+	}
+	secretClaim := map[string]interface{}{"accessSecretName": "secret-1"}
+
+	tests := []struct {
+		name               string
+		crdName            string
+		mockFunc           func(*mockK8sClient.MockKubernetesClient)
+		objects            []runtime.Object
+		reactors           func(f *k8stesting.Fake)
+		assertErr          assert.ErrorAssertionFunc
+		wantCleared        []schema.GroupVersionResource
+		wantFinalizersKept bool
+	}{
+		{
+			name:    "CRDCheckError",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(false, fmt.Errorf("api error")).Times(1)
+			},
+			assertErr: errorContainsFn("api error"),
+		},
+		{
+			name:    "CRDNotPresent",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(false, nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "GetCRDError",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketClaimCRDName).Return(nil, fmt.Errorf("get error")).Times(1)
+			},
+			assertErr: errorContainsFn("get error"),
+		},
+		{
+			name:    "ForeignCRDLeftAlone",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketClaimCRDName).
+					Return(createTestCRD(cosicrd.BucketClaimCRDName, false, false), nil).Times(1)
+			},
+			objects: []runtime.Object{
+				newCOSIObject("BucketClaim", "default", "claim-1", []string{protection}),
+			},
+			assertErr:          assert.NoError,
+			wantFinalizersKept: true,
+		},
+		{
+			name:    "ListError",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketClaimCRDName).
+					Return(managedCRD(cosicrd.BucketClaimCRDName, "bucketclaims"), nil).Times(1)
+			},
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "list", 1, fmt.Errorf("list error")) },
+			assertErr: errorContainsFn("could not list " + cosicrd.BucketClaimCRDName),
+		},
+		{
+			name:    "ClaimsCleared",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketClaimCRDName).
+					Return(managedCRD(cosicrd.BucketClaimCRDName, "bucketclaims"), nil).Times(1)
+			},
+			objects: []runtime.Object{
+				newCOSIObject("BucketClaim", "default", "claim-1", []string{protection}),
+				newCOSIObject("BucketClaim", "default", "claim-2", nil),
+			},
+			assertErr:   assert.NoError,
+			wantCleared: []schema.GroupVersionResource{claimGVR},
+		},
+		{
+			name:    "ClaimUpdateError",
+			crdName: cosicrd.BucketClaimCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketClaimCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketClaimCRDName).
+					Return(managedCRD(cosicrd.BucketClaimCRDName, "bucketclaims"), nil).Times(1)
+			},
+			objects:   []runtime.Object{newCOSIObject("BucketClaim", "default", "claim-1", []string{protection})},
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "update", 1, fmt.Errorf("update error")) },
+			assertErr: errorContainsFn("could not remove finalizers from " + cosicrd.BucketClaimCRDName + " claim-1"),
+		},
+		{
+			name:    "AccessWithoutClaims",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects:     []runtime.Object{accessWithClaims([]string{protection})},
+			assertErr:   assert.NoError,
+			wantCleared: []schema.GroupVersionResource{accessGVR},
+		},
+		{
+			name:    "AccessSecretCleared",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects: []runtime.Object{
+				accessWithClaims([]string{protection}, "not-a-map", map[string]interface{}{}, secretClaim),
+				newCOSISecret("secret-1", []string{protection}),
+			},
+			assertErr:   assert.NoError,
+			wantCleared: []schema.GroupVersionResource{accessGVR, secretGVR},
+		},
+		{
+			name:    "AccessSecretWithoutFinalizers",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects: []runtime.Object{
+				accessWithClaims(nil, secretClaim),
+				newCOSISecret("secret-1", nil),
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "AccessSecretNotFound",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects:     []runtime.Object{accessWithClaims([]string{protection}, secretClaim)},
+			assertErr:   assert.NoError,
+			wantCleared: []schema.GroupVersionResource{accessGVR},
+		},
+		{
+			name:    "AccessSecretGetError",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects:   []runtime.Object{accessWithClaims([]string{protection}, secretClaim)},
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "get", 1, fmt.Errorf("get error")) },
+			assertErr: errorContainsFn("could not retrieve COSI credentials secret secret-1"),
+		},
+		{
+			name:    "AccessSecretUpdateError",
+			crdName: cosicrd.BucketAccessCRDName,
+			mockFunc: func(m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().CheckCRDExists(cosicrd.BucketAccessCRDName).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(cosicrd.BucketAccessCRDName).
+					Return(managedCRD(cosicrd.BucketAccessCRDName, "bucketaccesses"), nil).Times(1)
+			},
+			objects: []runtime.Object{
+				accessWithClaims([]string{protection}, secretClaim),
+				newCOSISecret("secret-1", []string{protection}),
+			},
+			reactors:  func(f *k8stesting.Fake) { failNthReactor(f, "update", 1, fmt.Errorf("update error")) },
+			assertErr: errorContainsFn("could not remove finalizers from COSI credentials secret secret-1"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			withObliviateCRDTestMode(t, func() {
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
+
+				mockK8s := mockK8sClient.NewMockKubernetesClient(ctrl)
+				tt.mockFunc(mockK8s)
+				k8sClient = mockK8s
+
+				fakeDynamic := fakedynamic.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+					map[schema.GroupVersionResource]string{
+						claimGVR:  "BucketClaimList",
+						accessGVR: "BucketAccessList",
+						secretGVR: "SecretList",
+					}, tt.objects...)
+				if tt.reactors != nil {
+					tt.reactors(&fakeDynamic.Fake)
+				}
+				dynamicClient = fakeDynamic
+
+				err := deleteCOSICRs(tt.crdName)
+
+				tt.assertErr(t, err, "deleteCOSICRs must return the failing API call's error, or none")
+				if err != nil {
+					return
+				}
+
+				var updated []schema.GroupVersionResource
+				for _, action := range fakeDynamic.Actions() {
+					if action.GetVerb() == "update" {
+						updated = append(updated, action.GetResource())
+					}
+				}
+				assert.ElementsMatch(t, tt.wantCleared, updated,
+					"only objects that carry finalizers are updated")
+
+				for _, obj := range tt.objects {
+					want := obj.(*unstructured.Unstructured)
+					got, err := fakeDynamic.Resource(gvrByKind[want.GetKind()]).Namespace(want.GetNamespace()).
+						Get(testCtx, want.GetName(), metav1.GetOptions{})
+					require.NoError(t, err, "%s %s must still exist", want.GetKind(), want.GetName())
+					if tt.wantFinalizersKept {
+						assert.Equal(t, want.GetFinalizers(), got.GetFinalizers(),
+							"a foreign COSI CRD's %s %s must keep its finalizers", want.GetKind(), want.GetName())
+					} else {
+						assert.Empty(t, got.GetFinalizers(),
+							"%s %s must be left without finalizers", want.GetKind(), want.GetName())
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestObliviateCRDCommandDirectModeWithClients pins that the obliviate crd command in direct mode
+// runs the COSI ownership lookup with working clients and returns its error.
+func TestObliviateCRDCommandDirectModeWithClients(t *testing.T) {
+	firstCOSICRD := k8sclient.COSICRDNames()[0]
+
+	tests := []struct {
+		name      string
+		mockFunc  func(*mockK8sClient.MockKubernetesClient)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "AllCRDsSkipped",
+			mockFunc: func(mockK8s *mockK8sClient.MockKubernetesClient) {
+				expectCOSIOwnershipPrePass(mockK8s)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "OwnershipLookupFails",
+			mockFunc: func(mockK8s *mockK8sClient.MockKubernetesClient) {
+				mockK8s.EXPECT().GetCRD(firstCOSICRD).Return(nil, fmt.Errorf("api error")).Times(1)
+			},
+			assertErr: errorContainsFn("could not retrieve COSI CRD " + firstCOSICRD),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// initLogging points the standard logger at stdout and resets its level and formatter.
+			logger := log.StandardLogger()
+			originalOut, originalFormatter, originalLevel := logger.Out, logger.Formatter, logger.GetLevel()
+			originalDebug := Debug
+			t.Cleanup(func() {
+				logger.SetOutput(originalOut)
+				logger.SetFormatter(originalFormatter)
+				logger.SetLevel(originalLevel)
+				Debug = originalDebug
+			})
+
+			originalInitClients := initClientsFunc
+			t.Cleanup(func() { initClientsFunc = originalInitClients })
+			initClientsFunc = func() error { return nil }
+
+			withObliviateCRDTestMode(t, func() {
+				ctrl := gomock.NewController(t)
+				defer ctrl.Finish()
+
+				mockK8s := mockK8sClient.NewMockKubernetesClient(ctrl)
+				tt.mockFunc(mockK8s)
+				k8sClient = mockK8s
+
+				OperatingMode = ModeDirect
+				forceObliviate = true
+				skipCRDs = getAllTridentCRDs()
+
+				err := obliviateCRDCmd.RunE(&cobra.Command{}, []string{})
+
+				tt.assertErr(t, err, "the command must return the COSI ownership lookup error, or none")
+			})
+		})
+	}
 }

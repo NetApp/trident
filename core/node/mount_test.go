@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/filesystem"
@@ -726,4 +727,154 @@ func TestMountISCSIVolume_LUKS_LockDeleteErrorPreventsMount(t *testing.T) {
 	err := core.mountISCSIVolume(context.Background(), "vol1", "/target", publishInfo, secrets, locker)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, distlock.ErrLockDeleteFailed)
+}
+
+// TestMountProtocolVolumes_LimiterRejectionStopsBeforeHostWork pins that every protocol mount
+// returns the limiter's admission error unchanged and neither mounts nor records a published path
+// (the strict mocks have no expectations).
+func TestMountProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T) {
+	admissionErr := errors.New("mount limiter rejected the request")
+	tests := []struct {
+		name     string
+		key      string
+		protocol models.StorageProtocol
+		mount    func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error
+	}{
+		{
+			name: "NFS", key: mountNFSVolumeKey, protocol: NFS,
+			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.mountNFSVolume(ctx, "vol1", "/target", publishInfo)
+			},
+		},
+		{
+			name: "SMB", key: mountSMBVolumeKey, protocol: SMB,
+			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.mountSMBVolume(ctx, "vol1", "/target", publishInfo)
+			},
+		},
+		{
+			name: "FCP", key: mountFCPVolumeKey, protocol: FCP,
+			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.mountFCPVolume(ctx, "vol1", "/target", publishInfo, nil)
+			},
+		},
+		{
+			name: "iSCSI", key: mountISCSIVolumeKey, protocol: ISCSI,
+			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.mountISCSIVolume(ctx, "vol1", "/target", publishInfo, nil, distlock.NewNoopLock())
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, _ := newTestCore(t)
+			withRejectingLimiter(t, core, ctx, tt.key, admissionErr)
+
+			err := tt.mount(ctx, core, samplePublishInfo(tt.protocol))
+
+			assert.ErrorIs(t, err, admissionErr, "the limiter's admission error must be returned unchanged")
+		})
+	}
+}
+
+// TestMount_LockForErrorStopsBeforeProtocolMount pins that Mount fails with a distributed-lock
+// error, and mounts nothing, when the volume's lock cannot be built.
+func TestMount_LockForErrorStopsBeforeProtocolMount(t *testing.T) {
+	ctx := context.Background()
+	nodeHelper := mockNodeHelpers.NewMockNodeHelper(gomock.NewController(t))
+	core, _ := newTestCore(t, WithNodeHelper(nodeHelper))
+	ti := sampleTrackingInfo(ISCSI)
+
+	nodeHelper.EXPECT().ReadTrackingInfo(ctx, "vol1").Return(ti, nil).Times(1)
+	nodeHelper.EXPECT().LockFor(ctx, "vol1", "test-node", &ti.VolumePublishInfo).
+		Return(nil, errors.New("lease API unavailable")).Times(1)
+
+	err := core.Mount(ctx, "vol1", testMountReq("/target", false, nil))
+
+	require.Error(t, err, "a lock that cannot be built must fail the mount")
+	assert.ErrorContains(t, err, "failed to create distributed lock for volume vol1",
+		"the error must name the volume whose lock failed")
+}
+
+// TestMountNFSVolume_AttachErrorIsClassified pins that an NFS attach failure caused by a permission
+// problem is reported as PermissionDenied and one caused by an invalid argument as InvalidInput,
+// and that no published path is recorded for either.
+func TestMountNFSVolume_AttachErrorIsClassified(t *testing.T) {
+	tests := []struct {
+		name      string
+		attachErr error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "permission denied",
+			attachErr: os.ErrPermission,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsPermissionDeniedError(err), "a permission failure must be PermissionDenied")
+			},
+		},
+		{
+			name:      "invalid argument",
+			attachErr: errors.New("mount.nfs: an incorrect mount option was specified: invalid argument"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsInvalidInputError(err), "an invalid argument must be InvalidInput")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, mocks := newTestCore(t)
+			publishInfo := samplePublishInfo(NFS)
+			mocks.Mount.EXPECT().IsLikelyNotMountPoint(ctx, "/target").Return(true, nil).Times(1)
+			mocks.Mount.EXPECT().AttachNFSVolume(ctx, publishInfo.InternalID, "/target", publishInfo).
+				Return(tt.attachErr).Times(1)
+
+			err := core.mountNFSVolume(ctx, "vol1", "/target", publishInfo)
+
+			tt.assertErr(t, err, "the NFS attach failure must be classified")
+		})
+	}
+}
+
+// TestMountNFSAndSMBVolume_TargetPathCannotBeCreated pins that NFS and SMB mounts return the error
+// from creating a missing target path and do not mount.
+func TestMountNFSAndSMBVolume_TargetPathCannotBeCreated(t *testing.T) {
+	tests := []struct {
+		name     string
+		protocol models.StorageProtocol
+		mount    func(ctx context.Context, core *Core, targetPath string, publishInfo *models.VolumePublishInfo) error
+	}{
+		{
+			name: "NFS", protocol: NFS,
+			mount: func(ctx context.Context, core *Core, targetPath string, publishInfo *models.VolumePublishInfo) error {
+				return core.mountNFSVolume(ctx, "vol1", targetPath, publishInfo)
+			},
+		},
+		{
+			name: "SMB", protocol: SMB,
+			mount: func(ctx context.Context, core *Core, targetPath string, publishInfo *models.VolumePublishInfo) error {
+				return core.mountSMBVolume(ctx, "vol1", targetPath, publishInfo)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, mocks := newTestCore(t)
+			// A regular file where a parent directory should be makes MkdirAll fail.
+			blocker := filepath.Join(t.TempDir(), "not-a-directory")
+			require.NoError(t, os.WriteFile(blocker, nil, 0o600), "creating the blocking file must succeed")
+			targetPath := filepath.Join(blocker, "target")
+			mocks.Mount.EXPECT().IsLikelyNotMountPoint(ctx, targetPath).Return(false, os.ErrNotExist).Times(1)
+
+			err := tt.mount(ctx, core, targetPath, samplePublishInfo(tt.protocol))
+
+			require.Error(t, err, "a target path that cannot be created must fail the mount")
+			assert.NoDirExists(t, targetPath, "the target path must not exist")
+		})
+	}
 }

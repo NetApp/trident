@@ -503,6 +503,140 @@ func TestDecryptCHAPAccessInfo_Success(t *testing.T) {
 	assert.Equal(t, "targetSecret", accessInfo.IscsiTargetSecret)
 }
 
+// TestCore_Graft_NVMeErrorPaths pins that an NVMe graft rejects a request that names an NVMe identity
+// but has no tracked NVMe attachment as terminal, and that a failed driver graft or a failed
+// tracking update is returned unchanged without recording the grafted target IPs.
+func TestCore_Graft_NVMeErrorPaths(t *testing.T) {
+	graftErr := errors.New("nvme connect failed")
+	updateErr := errors.New("tracking file is read-only")
+	tests := []struct {
+		name         string
+		trackingInfo func() *models.VolumeTrackingInfo
+		trackingErr  error
+		setupMocks   func(mocks *testMocks)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			name:         "no tracked attachment for an identified request",
+			trackingInfo: func() *models.VolumeTrackingInfo { return nil },
+			trackingErr:  errors.NotFoundError("not found"),
+			setupMocks:   func(*testMocks) {},
+			assertErr:    assertTerminalReconciliationError("NVMe tracking info not found"),
+		},
+		{
+			name:         "tracked attachment is not NVMe",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(ISCSI) },
+			setupMocks:   func(*testMocks) {},
+			assertErr:    assertTerminalReconciliationError("NVMe tracking info not found"),
+		},
+		{
+			name:         "driver graft fails",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(NVMe) },
+			setupMocks: func(mocks *testMocks) {
+				mocks.NVMeDriver.EXPECT().Graft(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, graftErr).Times(1)
+			},
+			assertErr: errorIs(graftErr),
+		},
+		{
+			name:         "tracking update fails",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(NVMe) },
+			setupMocks: func(mocks *testMocks) {
+				mocks.NVMeDriver.EXPECT().Graft(gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(echoGraftedState).Times(1)
+				mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).Return(updateErr).Times(1)
+			},
+			assertErr: errorIs(updateErr),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			req := GraftRequest{Protocol: tridentconfig.Block, VolumeAccessInfo: samplePublishInfo(NVMe).VolumeAccessInfo}
+			req.NVMeTargetIPs = []string{"192.0.2.10"}
+			mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(tt.trackingInfo(), tt.trackingErr).Times(1)
+			tt.setupMocks(mocks)
+
+			resp, err := core.Graft(context.Background(), "vol1", req)
+
+			tt.assertErr(t, err, "the NVMe graft must fail with the documented error")
+			assert.Nil(t, resp, "a failed graft must not return a response")
+		})
+	}
+}
+
+// assertTerminalReconciliationError returns an assertErr that requires a terminal reconciliation
+// error carrying fragment.
+func assertTerminalReconciliationError(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, _ ...interface{}) bool {
+		return assert.True(t, errors.IsTerminalReconciliationError(err), "the error must be terminal") &&
+			assert.ErrorContains(t, err, fragment, "the error must say why the request cannot be reconciled")
+	}
+}
+
+// errorIs returns an assertErr that requires err to wrap want.
+func errorIs(want error) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, _ ...interface{}) bool {
+		return assert.ErrorIs(t, err, want, "the dependency's error must be returned")
+	}
+}
+
+// TestGraftISCSIAttachment_StopsOnLimiterOrSessionLockWait pins that an iSCSI graft returns the
+// limiter's rejection before any host work, and that an exceeded session lock wait after the
+// tracking update returns MaxWaitExceeded without adding the new sessions to self-healing.
+func TestGraftISCSIAttachment_StopsOnLimiterOrSessionLockWait(t *testing.T) {
+	admissionErr := errors.New("graft limiter rejected the request")
+	tests := []struct {
+		name       string
+		setupMocks func(ctx context.Context, t *testing.T, core *Core, mocks *testMocks, pi *models.VolumePublishInfo)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "limiter rejects the graft",
+			setupMocks: func(ctx context.Context, t *testing.T, core *Core, _ *testMocks, _ *models.VolumePublishInfo) {
+				withRejectingLimiter(t, core, ctx, graftISCSIAttachmentKey, admissionErr)
+			},
+			assertErr: errorIs(admissionErr),
+		},
+		{
+			name: "session lock wait exceeded after the tracking update",
+			setupMocks: func(ctx context.Context, _ *testing.T, _ *Core, mocks *testMocks, pi *models.VolumePublishInfo) {
+				attachInfo := &models.AttachmentInfo{VolumePublishInfo: &models.VolumePublishInfo{
+					VolumeAccessInfo: pi.VolumeAccessInfo,
+				}}
+				mocks.ISCSI.EXPECT().GraftAttachmentRetry(ctx, pi, GraftAttachmentTimeoutShort).Return(attachInfo, nil).Times(1)
+				mocks.NodeHelper.EXPECT().UpdatePublishInfo(ctx, "vol1", pi).
+					DoAndReturn(func(context.Context, string, *models.VolumePublishInfo) error {
+						sharedLocksNodeLockTimeout = -time.Nanosecond
+						return nil
+					}).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsMaxWaitExceededError(err), "the lock wait must be a MaxWaitExceeded error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, mocks := newTestCore(t)
+			resetISCSISessionGlobals(t)
+			previousTimeout := sharedLocksNodeLockTimeout
+			t.Cleanup(func() { sharedLocksNodeLockTimeout = previousTimeout })
+			publishInfo := samplePublishInfo(ISCSI)
+			tt.setupMocks(ctx, t, core, mocks, publishInfo)
+
+			resp, err := core.graftISCSIAttachment(ctx, "vol1", sampleGraftRequest("vol1"), publishInfo)
+
+			tt.assertErr(t, err, "the iSCSI graft must fail with the documented error")
+			assert.Nil(t, resp, "a failed graft must not return a response")
+			assert.True(t, publishedISCSISessions.IsEmpty(), "a failed graft must not add sessions to self-healing")
+			assertSharedLockReleased(t, iSCSISelfHealingSessionLock)
+		})
+	}
+}
+
 // echoGraftedState is a driver Graft that finds the namespace where the tracking file says it is.
 func echoGraftedState(
 	_ context.Context, state *models.VolumeAttachState, _ *models.GraftAttachmentRequest,

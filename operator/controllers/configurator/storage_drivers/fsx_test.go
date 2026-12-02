@@ -6,10 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1043,4 +1049,361 @@ func TestAWS_Create_SCManagedTConf(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, backends, 1)
 	assert.Contains(t, backends, expectedBackendName)
+}
+
+const (
+	fakeAWSFSxTarget     = "AWSSimbaAPIService_v20180301."
+	fakeAWSSecretsTarget = "secretsmanager."
+	testAutoSvmName      = "trident-" + testFsxnID
+)
+
+// fakeAWSHandler answers one AWS JSON 1.1 operation. It receives the decoded
+// request body and the 1-based call count of that operation.
+type fakeAWSHandler func(body map[string]any, call int) (status int, response any)
+
+// fakeAWS is an httptest stand-in for the FSx and Secrets Manager endpoints,
+// keyed on the operation named in the X-Amz-Target header.
+type fakeAWS struct {
+	t        *testing.T
+	mu       sync.Mutex
+	handlers map[string]fakeAWSHandler
+	calls    map[string]int
+}
+
+// newFakeAWS starts the fake and points the AWS SDK at it for the rest of the
+// test. Static credentials and empty shared config files keep the SDK from
+// consulting the host.
+func newFakeAWS(t *testing.T) *fakeAWS {
+	t.Helper()
+	f := &fakeAWS{t: t, handlers: map[string]fakeAWSHandler{}, calls: map[string]int{}}
+	server := httptest.NewServer(http.HandlerFunc(f.route))
+	t.Cleanup(server.Close)
+
+	emptyFile := t.TempDir() + "/empty"
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600), "the empty AWS config file must be written")
+	t.Setenv(AWSRegion, testAWSRegion)
+	t.Setenv("AWS_ENDPOINT_URL", server.URL)
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("AWS_CONFIG_FILE", emptyFile)
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", emptyFile)
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	t.Setenv("AWS_MAX_ATTEMPTS", "1")
+	return f
+}
+
+func (f *fakeAWS) handle(op string, h fakeAWSHandler) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.handlers[op] = h
+}
+
+func (f *fakeAWS) callCount(op string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[op]
+}
+
+func (f *fakeAWS) route(w http.ResponseWriter, r *http.Request) {
+	op := r.Header.Get("X-Amz-Target")
+	op = strings.TrimPrefix(strings.TrimPrefix(op, fakeAWSFSxTarget), fakeAWSSecretsTarget)
+
+	f.mu.Lock()
+	handler, ok := f.handlers[op]
+	f.calls[op]++
+	call := f.calls[op]
+	f.mu.Unlock()
+
+	body := map[string]any{}
+	raw, err := io.ReadAll(r.Body)
+	if !assert.NoError(f.t, err, "the fake AWS endpoint must be able to read the request body") {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err = json.Unmarshal(raw, &body); !assert.NoError(f.t, err, "an AWS JSON request body must decode") {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	status, response := http.StatusBadRequest, any(map[string]string{
+		"__type": "UnhandledOperation", "message": "unexpected operation " + op,
+	})
+	if ok {
+		status, response = handler(body, call)
+	} else {
+		f.t.Errorf("unexpected AWS operation %q", op)
+	}
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	w.WriteHeader(status)
+	assert.NoError(f.t, json.NewEncoder(w).Encode(response), "the fake AWS endpoint must encode its response")
+}
+
+func awsOK(response any) fakeAWSHandler {
+	return func(map[string]any, int) (int, any) { return http.StatusOK, response }
+}
+
+func awsFail(errType string) fakeAWSHandler {
+	return func(map[string]any, int) (int, any) {
+		return http.StatusBadRequest, map[string]string{"__type": errType, "message": errType}
+	}
+}
+
+func fsxFilesystem() map[string]any {
+	return map[string]any{"FileSystems": []map[string]any{{"FileSystemId": testFsxnID, "FileSystemType": "ONTAP"}}}
+}
+
+func fsxSVMs(names ...string) map[string]any {
+	svms := []map[string]any{}
+	for _, name := range names {
+		svms = append(svms, map[string]any{
+			"Name":         name,
+			"FileSystemId": testFsxnID,
+			"Lifecycle":    SvmStateCreated,
+			"Endpoints": map[string]any{
+				"Management": map[string]any{"IpAddresses": []string{testManagementLIF}},
+			},
+		})
+	}
+	return map[string]any{"StorageVirtualMachines": svms}
+}
+
+func secretValue(name string) map[string]any {
+	return map[string]any{
+		"ARN":          testSecretARN,
+		"Name":         name,
+		"SecretString": `{"username":"vsadmin","password":"pw"}`,
+	}
+}
+
+// expectFSxNCleanup expects the cleanup of the NFS storage class, backend and (when no backends remain)
+// snapshot class that Validate runs when the filesystem is gone. deleteErr is returned by every delete and
+// listErr by the backend listing; a listing error skips the snapshot class delete.
+func expectFSxNCleanup(conf *mockConfClients.MockConfiguratorClientInterface, deleteErr, listErr error) {
+	conf.EXPECT().DeleteObject(confClients.OStorageClass, getFSxNStorageClassName(testFsxnID, sa.NFS),
+		testTridentNamespace).Return(deleteErr).Times(1)
+	conf.EXPECT().DeleteObject(confClients.OBackend, getFSxNBackendName(&AWS{}, testFsxnID, sa.NFS),
+		testTridentNamespace).Return(deleteErr).Times(1)
+	if listErr != nil {
+		conf.EXPECT().ListObjects(confClients.OBackend, "").Return(nil, listErr).Times(1)
+		return
+	}
+	conf.EXPECT().ListObjects(confClients.OBackend, "").Return(&tridentV1.TridentBackendList{}, nil).Times(1)
+	conf.EXPECT().DeleteObject(confClients.OSnapshotClass, NetAppSnapshotClassName, "").Return(deleteErr).Times(1)
+}
+
+// expectDeleteSecret answers DeleteSecret for the auto-backend secret, asserting the secret it is asked to delete.
+func expectDeleteSecret(t *testing.T, f *fakeAWS, status int, response any) {
+	f.handle("DeleteSecret", func(body map[string]any, _ int) (int, any) {
+		assert.Equal(t, getAWSSecretName(testAutoSvmName), body["SecretId"],
+			"the cleanup must delete the auto-backend SVM's secret")
+		return status, response
+	})
+}
+
+// TestAWS_Validate_AutoBackendSetup pins how Validate resolves the FSxN filesystem, secret and SVM against AWS:
+// existing objects are reused, missing ones are created, a missing filesystem cleans up the related objects,
+// and every AWS failure is reported.
+func TestAWS_Validate_AutoBackendSetup(t *testing.T) {
+	errContains := func(fragment string) assert.ErrorAssertionFunc {
+		return func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+			return assert.ErrorContains(t, err, fragment, msgAndArgs...)
+		}
+	}
+
+	tests := []struct {
+		name              string
+		scManaged         bool
+		svmName           string
+		setup             func(t *testing.T, f *fakeAWS, conf *mockConfClients.MockConfiguratorClientInterface)
+		assertErr         assert.ErrorAssertionFunc
+		wantSvmName       string
+		wantSecretARN     string
+		wantCreatedSVM    bool
+		wantDeleteSecrets int
+	}{
+		{
+			name: "existing secret and SVM are reused",
+			setup: func(t *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("GetSecretValue", func(body map[string]any, _ int) (int, any) {
+					assert.Equal(t, testAutoSvmName, body["SecretId"], "the secret must be looked up by SVM name")
+					return http.StatusOK, secretValue(testAutoSvmName)
+				})
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs("other-svm", testAutoSvmName)))
+			},
+			assertErr:     assert.NoError,
+			wantSvmName:   testAutoSvmName,
+			wantSecretARN: testSecretARN,
+		},
+		{
+			name: "secret and SVM are created when missing",
+			setup: func(t *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				// The lookup by name misses; the later lookup by ARN during SVM creation hits.
+				f.handle("GetSecretValue", func(body map[string]any, _ int) (int, any) {
+					if body["SecretId"] == testSecretARN {
+						return http.StatusOK, secretValue(testAutoSvmName)
+					}
+					return http.StatusBadRequest, map[string]string{"__type": "ResourceNotFoundException"}
+				})
+				f.handle("CreateSecret", func(body map[string]any, _ int) (int, any) {
+					assert.Equal(t, testAutoSvmName, body["Name"], "the secret must be named after the SVM")
+					return http.StatusOK, map[string]any{"ARN": testSecretARN, "Name": testAutoSvmName}
+				})
+				f.handle("DescribeStorageVirtualMachines", func(_ map[string]any, call int) (int, any) {
+					if call == 1 {
+						return http.StatusOK, fsxSVMs()
+					}
+					return http.StatusOK, fsxSVMs(testAutoSvmName)
+				})
+				f.handle("CreateStorageVirtualMachine", func(body map[string]any, _ int) (int, any) {
+					assert.Equal(t, testAutoSvmName, body["Name"], "the SVM must get the auto-backend name")
+					assert.Equal(t, "pw", body["SvmAdminPassword"], "the SVM password must come from the secret")
+					return http.StatusOK, map[string]any{"StorageVirtualMachine": map[string]any{
+						"Name": testAutoSvmName, "FileSystemId": testFsxnID, "Lifecycle": "CREATING",
+					}}
+				})
+			},
+			assertErr:      assert.NoError,
+			wantSvmName:    testAutoSvmName,
+			wantSecretARN:  testSecretARN,
+			wantCreatedSVM: true,
+		},
+		{
+			name: "missing filesystem cleans up related objects",
+			setup: func(t *testing.T, f *fakeAWS, conf *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(map[string]any{"FileSystems": []any{}}))
+				expectDeleteSecret(t, f, http.StatusOK, map[string]any{})
+				expectFSxNCleanup(conf, nil, nil)
+			},
+			assertErr:         errContains("error occurred while getting fsxn id"),
+			wantDeleteSecrets: 1,
+		},
+		{
+			name: "filesystem lookup rejected by AWS cleans up related objects",
+			setup: func(t *testing.T, f *fakeAWS, conf *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsFail("BadRequest"))
+				expectDeleteSecret(t, f, http.StatusBadRequest,
+					map[string]string{"__type": "ResourceNotFoundException", "message": "gone"})
+				expectFSxNCleanup(conf, fmt.Errorf("gone"), fmt.Errorf("list failed"))
+			},
+			assertErr:         errContains("error occurred while getting fsxn id"),
+			wantDeleteSecrets: 1,
+		},
+		{
+			name: "secret creation fails",
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("GetSecretValue", awsFail("ResourceNotFoundException"))
+				f.handle("CreateSecret", awsFail("AccessDeniedException"))
+			},
+			assertErr: errContains("error occurred while creating secret"),
+		},
+		{
+			name: "SVM listing fails",
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("GetSecretValue", awsOK(secretValue(testAutoSvmName)))
+				f.handle("DescribeStorageVirtualMachines", awsFail("BadRequest"))
+			},
+			assertErr: errContains("error occurred while getting SVMs"),
+		},
+		{
+			name: "SVM creation fails",
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("GetSecretValue", awsOK(secretValue(testAutoSvmName)))
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs()))
+				f.handle("CreateStorageVirtualMachine", awsFail("BadRequest"))
+			},
+			assertErr: errContains("error occurred while creating SVM"),
+		},
+		{
+			name:      "SC-managed config picks the first SVM",
+			scManaged: true,
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs("first-svm", "second-svm")))
+			},
+			assertErr:     assert.NoError,
+			wantSvmName:   "first-svm",
+			wantSecretARN: testSecretName,
+		},
+		{
+			name:      "SC-managed config matches the named SVM",
+			scManaged: true,
+			svmName:   "second-svm",
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs("first-svm", "second-svm")))
+			},
+			assertErr:     assert.NoError,
+			wantSvmName:   "second-svm",
+			wantSecretARN: testSecretName,
+		},
+		{
+			name:      "SC-managed config with an unknown SVM",
+			scManaged: true,
+			svmName:   testSvmName,
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs("first-svm")))
+			},
+			assertErr: errContains(`specified SVM "test-svm" not found`),
+		},
+		{
+			name:      "SC-managed config on a filesystem without SVMs",
+			scManaged: true,
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("DescribeStorageVirtualMachines", awsOK(fsxSVMs()))
+			},
+			assertErr: errContains("no SVMs available on filesystem"),
+		},
+		{
+			name:      "SC-managed SVM listing fails",
+			scManaged: true,
+			setup: func(_ *testing.T, f *fakeAWS, _ *mockConfClients.MockConfiguratorClientInterface) {
+				f.handle("DescribeFileSystems", awsOK(fsxFilesystem()))
+				f.handle("DescribeStorageVirtualMachines", awsFail("BadRequest"))
+			},
+			assertErr: errContains("error occurred while getting SVMs"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockClient := mockConfClients.NewMockConfiguratorClientInterface(mockCtrl)
+			fake := newFakeAWS(t)
+			tc.setup(t, fake, mockClient)
+
+			aws := &AWS{
+				AwsConfig: AwsConfig{
+					StorageDriverName: testStorageDriverName,
+					SVMs:              []SVM{{FsxnID: testFsxnID, Protocols: []string{sa.NFS}, SvmName: tc.svmName}},
+				},
+				ConfClient:       mockClient,
+				TBCNamePrefix:    testFSxConfiguratorName,
+				TridentNamespace: testTridentNamespace,
+				SCManagedTConf:   tc.scManaged,
+				SecretARNName:    testSecretName,
+			}
+
+			err := aws.Validate()
+			assert.Equal(t, tc.wantDeleteSecrets, fake.callCount("DeleteSecret"),
+				"only a filesystem cleanup may delete the auto-backend secret")
+			if !tc.assertErr(t, err, "the AWS responses must decide the Validate outcome") || err != nil {
+				return
+			}
+			assert.Equal(t, tc.wantSvmName, aws.SVMs[0].SvmName, "Validate must record the resolved SVM name")
+			assert.Equal(t, testManagementLIF, aws.SVMs[0].ManagementLIF, "Validate must record the SVM's LIF")
+			assert.Equal(t, tc.wantSecretARN, aws.SVMs[0].SecretARNName, "Validate must record the secret ARN")
+			assert.Equal(t, tc.wantCreatedSVM, fake.callCount("CreateStorageVirtualMachine") == 1,
+				"an SVM must be created only when none matches")
+			if tc.scManaged {
+				assert.Zero(t, fake.callCount("GetSecretValue"), "an SC-managed config must not touch secrets")
+			}
+		})
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/netapp/trident/config"
 	db "github.com/netapp/trident/core/concurrent_cache"
 	"github.com/netapp/trident/logging"
+	mockfrontend "github.com/netapp/trident/mocks/mock_frontend"
 	mockpersistentstore "github.com/netapp/trident/mocks/mock_persistent_store"
 	mockstorage "github.com/netapp/trident/mocks/mock_storage"
 	mock_filesystem "github.com/netapp/trident/mocks/mock_utils/mock_filesystem"
@@ -86,6 +87,14 @@ func persistenceCleanup(t *testing.T, o *ConcurrentTridentOrchestrator) {
 	}
 
 	config.CurrentDriverContext = ""
+}
+
+// restoreDriverContextOnCleanup restores config.CurrentDriverContext to its current value when the test ends,
+// so tests that switch the driver context do not leak it into later tests.
+func restoreDriverContextOnCleanup(t *testing.T) {
+	t.Helper()
+	prev := config.CurrentDriverContext
+	t.Cleanup(func() { config.CurrentDriverContext = prev })
 }
 
 func getConcurrentOrchestrator() *ConcurrentTridentOrchestrator {
@@ -488,6 +497,7 @@ func getFakeVolumePublication(volumeName, nodeName string) *models.VolumePublica
 // Bootstrap tests
 
 func TestBootstrapConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	version := &config.PersistentStateVersion{
 		PublicationsSynced:     true,
 		OrchestratorAPIVersion: "1",
@@ -790,6 +800,7 @@ func TestBootstrapConcurrentCore(t *testing.T) {
 }
 
 func TestBootstrapBackendsConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	backend := &storage.BackendPersistent{
 		Version: "1",
 		Config: storage.PersistentStorageBackendConfig{
@@ -2272,6 +2283,7 @@ func TestBootstrapVolumeTransactionsConcurrentCore(t *testing.T) {
 }
 
 func TestBootstrapVolumePublicationsConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	pub := &models.VolumePublication{
 		NodeName:   "node1",
 		VolumeName: "vol1",
@@ -2466,6 +2478,7 @@ func TestBootstrapVolumePublicationsConcurrentCore(t *testing.T) {
 }
 
 func TestBootstrapNodesConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	node := &models.Node{
 		Name: "node1",
 	}
@@ -5431,6 +5444,7 @@ func TestAddBackendConcurrentCore(t *testing.T) {
 
 // TestUpdateBackendStateConcurrentCore covers public UpdateBackendState API.
 func TestUpdateBackendStateConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name             string
 		backendName      string
@@ -7941,8 +7955,8 @@ func TestReloadVolumesConcurrentCore(t *testing.T) {
 			o.storeClient = mockStore
 			o.bootstrapError = tt.bootstrapErr
 
+			restoreDriverContextOnCleanup(t)
 			config.CurrentDriverContext = tt.driverCtx
-			t.Cleanup(func() { config.CurrentDriverContext = "" })
 
 			if tt.setupMocks != nil {
 				tt.setupMocks(t, mockCtrl, mockStore, o)
@@ -8166,6 +8180,7 @@ func TestReloadVolumesCleanupConcurrentCore(t *testing.T) {
 }
 
 func TestCloneVolumeConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	sourceVolume := &storage.Volume{
 		Config: &storage.VolumeConfig{
 			InternalName: "sourceVolume",
@@ -15939,6 +15954,7 @@ func TestListNodesConcurrentCore(t *testing.T) {
 }
 
 func TestDeleteNodeConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name           string
 		nodeName       string
@@ -16158,6 +16174,7 @@ func TestDeleteNodeConcurrentCore(t *testing.T) {
 }
 
 func TestPeriodicallyReconcileNodeAccessOnBackendsConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name                           string
 		reconcilePeriod                time.Duration
@@ -17162,6 +17179,7 @@ func TestListVolumePublicationsForNodeConcurrentCore(t *testing.T) {
 }
 
 func TestPublishVolumeConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name        string
 		volumeName  string
@@ -17233,6 +17251,7 @@ func TestPublishVolumeConcurrentCore(t *testing.T) {
 // TestPublishVolume_VerifyVolumePublicationFields tests that VolumePublication is created with all fields
 // including the new StorageClass, BackendUUID, and Pool fields from the commit
 func TestPublishVolume_VerifyVolumePublicationFields(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17296,6 +17315,7 @@ func TestPublishVolume_VerifyVolumePublicationFields(t *testing.T) {
 
 // TestPublishVolume_VerifyVolumePublicationFields_EmptyValues tests VolumePublication creation with empty new fields
 func TestPublishVolume_VerifyVolumePublicationFields_EmptyValues(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17355,6 +17375,7 @@ func TestPublishVolume_VerifyVolumePublicationFields_EmptyValues(t *testing.T) {
 // handles AlreadyExistsError gracefully when the volume publication already exists
 // (e.g., during Kubernetes retries of ControllerPublishVolume).
 func TestPublishVolumeConcurrentCore_PublicationAlreadyExists(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17403,6 +17424,7 @@ func TestPublishVolumeConcurrentCore_PublicationAlreadyExists(t *testing.T) {
 // core which creates it before), so the VP ends up with zeroed AccessMode and ReadOnly.
 // The test also verifies that Labels are correctly set on the VolumePublication.
 func TestPublishVolume_AccessModeClobbered_ConcurrentCore(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17696,6 +17718,7 @@ func TestDiscoverROCloneSource(t *testing.T) {
 }
 
 func TestPublishVolumeSubordinate(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17739,6 +17762,7 @@ func TestPublishVolumeSubordinate(t *testing.T) {
 }
 
 func TestPublishVolumeSubordinate_SourceNotFound(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	db.Initialize()
 	o := getConcurrentOrchestrator()
@@ -17767,6 +17791,7 @@ func TestPublishVolumeSubordinate_SourceNotFound(t *testing.T) {
 }
 
 func TestPublishVolumeROClone(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	mockCtrl := gomock.NewController(t)
 	defer mockCtrl.Finish()
@@ -17804,6 +17829,7 @@ func TestPublishVolumeROClone(t *testing.T) {
 }
 
 func TestPublishVolumeSubordinate_SourceDeleting(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	db.Initialize()
 	o := getConcurrentOrchestrator()
@@ -17839,6 +17865,7 @@ func TestPublishVolumeSubordinate_SourceDeleting(t *testing.T) {
 }
 
 func TestPublishVolumeSubordinate_EmptySource(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	config.CurrentDriverContext = config.ContextCSI
 	db.Initialize()
 	o := getConcurrentOrchestrator()
@@ -23038,6 +23065,7 @@ func TestUnpublishVolumeWithNVMeNamespaceUUIDs(t *testing.T) {
 }
 
 func TestPublishVolumeAutogrowIneligible(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name                       string
 		volumeName                 string
@@ -24758,6 +24786,7 @@ func TestConcurrent_SyncVolumePublications(t *testing.T) {
 // ============================================================================
 
 func TestBootstrapVolumes_SubordinateAutogrowPolicy(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
 	tests := []struct {
 		name        string
 		setupMocks  func(mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient, o *ConcurrentTridentOrchestrator)
@@ -27985,4 +28014,3292 @@ func TestAddVolumeTransactionUpdateFailureKeepsBackendEligibleConcurrentCore(t *
 	assert.Equal(t, "backend-uuid1", volume.BackendUUID)
 
 	persistenceCleanup(t, o)
+}
+
+// upsertAutogrowPolicyInCache stores policy in the concurrent cache.
+func upsertAutogrowPolicyInCache(t *testing.T, policy *storage.AutogrowPolicy) {
+	t.Helper()
+	_, results, unlocker, err := db.Lock(testCtx, db.Query(db.UpsertAutogrowPolicy(policy.Name())))
+	defer unlocker()
+	require.NoError(t, err, "locking the autogrow policy for upsert must succeed")
+	results[0].AutogrowPolicy.Upsert(policy)
+}
+
+// readAutogrowPolicyFromCache returns the cached autogrow policy with the given name.
+func readAutogrowPolicyFromCache(t *testing.T, name string) *storage.AutogrowPolicy {
+	t.Helper()
+	_, results, unlocker, err := db.Lock(testCtx, db.Query(db.ReadAutogrowPolicy(name)))
+	defer unlocker()
+	require.NoError(t, err, "locking the autogrow policy for read must succeed")
+	return results[0].AutogrowPolicy.Read
+}
+
+// addAutogrowVolumeToCache caches a volume whose effective autogrow policy is policyName.
+func addAutogrowVolumeToCache(t *testing.T, name, backendUUID, policyName string) {
+	t.Helper()
+	addVolumesToCache(t, &storage.Volume{
+		Config:      &storage.VolumeConfig{Name: name, StorageClass: "sc1", RequestedAutogrowPolicy: policyName},
+		BackendUUID: backendUUID,
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{
+			PolicyName: policyName,
+			Reason:     models.AutogrowPolicyReasonActive,
+		},
+	})
+}
+
+// canceledTestCtx returns a context derived from testCtx that is already canceled.
+func canceledTestCtx() context.Context {
+	ctx, cancel := context.WithCancel(testCtx)
+	cancel()
+	return ctx
+}
+
+// TestConcurrent_GetAutogrowPolicy pins that GetAutogrowPolicy honours the bootstrap error and a canceled
+// context, reports a missing policy, and lists only the volumes whose effective policy is the requested one.
+func TestConcurrent_GetAutogrowPolicy(t *testing.T) {
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		bootstrapErr  error
+		setupCache    func(t *testing.T)
+		expectVolumes []string
+		assertErr     func(t *testing.T, err error)
+	}{
+		{
+			name: "canceled context",
+			ctx:  canceledTestCtx(),
+			setupCache: func(t *testing.T) {
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy1", "80", "20", "1000Gi", storage.AutogrowPolicyStateSuccess))
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.Canceled, "a canceled context must stop the policy lookup")
+			},
+		},
+		{
+			name:         "bootstrap error",
+			bootstrapErr: failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "policy not found",
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsAutogrowPolicyNotFoundError(err), "a missing policy must be not found")
+			},
+		},
+		{
+			name: "policy with volumes",
+			setupCache: func(t *testing.T) {
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy1", "80", "20", "1000Gi", storage.AutogrowPolicyStateSuccess))
+				addBackendsToCache(t, getFakeBackend("backend1", "backend1", nil))
+				addAutogrowVolumeToCache(t, "vol1", "backend1", "policy1")
+				addAutogrowVolumeToCache(t, "vol2", "backend1", "other")
+			},
+			expectVolumes: []string{"vol1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			o := getConcurrentOrchestrator()
+			o.bootstrapError = tt.bootstrapErr
+			if tt.setupCache != nil {
+				tt.setupCache(t)
+			}
+
+			callCtx := testCtx
+			if tt.ctx != nil {
+				callCtx = tt.ctx
+			}
+
+			result, err := o.GetAutogrowPolicy(callCtx, "policy1")
+
+			if tt.assertErr != nil {
+				tt.assertErr(t, err)
+				assert.Nil(t, result, "no policy must be returned on error")
+			} else {
+				require.NoError(t, err, "getting a cached policy must succeed")
+				assert.Equal(t, "policy1", result.Name, "the requested policy must be returned")
+				assert.ElementsMatch(t, tt.expectVolumes, result.Volumes,
+					"only volumes using the policy must be listed")
+			}
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_ListAutogrowPolicies pins that ListAutogrowPolicies honours the bootstrap error and a
+// canceled context, and returns every cached policy with the volumes that use it.
+func TestConcurrent_ListAutogrowPolicies(t *testing.T) {
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		bootstrapErr  error
+		setupCache    func(t *testing.T)
+		expectVolumes map[string][]string
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name:         "bootstrap error",
+			bootstrapErr: failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "canceled context",
+			ctx:  canceledTestCtx(),
+			setupCache: func(t *testing.T) {
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy1", "80", "20", "1000Gi", storage.AutogrowPolicyStateSuccess))
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, context.Canceled, "a canceled context must stop the policy listing")
+			},
+		},
+		{
+			name:          "no policies",
+			expectVolumes: map[string][]string{},
+		},
+		{
+			name: "policies with and without volumes",
+			setupCache: func(t *testing.T) {
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy1", "80", "20", "1000Gi", storage.AutogrowPolicyStateSuccess))
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy2", "90", "10", "500Gi", storage.AutogrowPolicyStateFailed))
+				addBackendsToCache(t, getFakeBackend("backend1", "backend1", nil))
+				addAutogrowVolumeToCache(t, "vol1", "backend1", "policy1")
+			},
+			expectVolumes: map[string][]string{"policy1": {"vol1"}, "policy2": {}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			o := getConcurrentOrchestrator()
+			o.bootstrapError = tt.bootstrapErr
+			if tt.setupCache != nil {
+				tt.setupCache(t)
+			}
+
+			callCtx := testCtx
+			if tt.ctx != nil {
+				callCtx = tt.ctx
+			}
+
+			result, err := o.ListAutogrowPolicies(callCtx)
+
+			if tt.assertErr != nil {
+				tt.assertErr(t, err)
+				assert.Nil(t, result, "no policies must be returned on error")
+			} else {
+				require.NoError(t, err, "listing cached policies must succeed")
+				got := make(map[string][]string, len(result))
+				for _, policy := range result {
+					got[policy.Name] = policy.Volumes
+				}
+				assert.Equal(t, tt.expectVolumes, got, "every policy must be listed with the volumes using it")
+			}
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_UpdateAutogrowPolicy pins that UpdateAutogrowPolicy stores the new settings in the
+// cache and, on a state transition, invalidates or re-evaluates the volumes that request the policy.
+func TestConcurrent_UpdateAutogrowPolicy(t *testing.T) {
+	newConfig := func(state storage.AutogrowPolicyState) *storage.AutogrowPolicyConfig {
+		return &storage.AutogrowPolicyConfig{
+			Name:          "policy1",
+			UsedThreshold: "85",
+			GrowthAmount:  "25",
+			MaxSize:       "2000Gi",
+			State:         state,
+		}
+	}
+
+	tests := []struct {
+		name          string
+		ctx           context.Context
+		bootstrapErr  error
+		initialState  storage.AutogrowPolicyState
+		seedPolicy    bool
+		config        *storage.AutogrowPolicyConfig
+		expectVolumes []string
+		expectReason  models.AutogrowPolicyReason
+		assertErr     func(t *testing.T, err error)
+	}{
+		{
+			name:         "bootstrap error",
+			bootstrapErr: failed,
+			config:       newConfig(storage.AutogrowPolicyStateSuccess),
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name:         "canceled context leaves the cached policy unchanged",
+			ctx:          canceledTestCtx(),
+			initialState: storage.AutogrowPolicyStateSuccess,
+			seedPolicy:   true,
+			config:       newConfig(storage.AutogrowPolicyStateFailed),
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.Canceled, "a canceled context must stop the policy update")
+			},
+		},
+		{
+			name:   "policy not found",
+			config: newConfig(storage.AutogrowPolicyStateSuccess),
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsAutogrowPolicyNotFoundError(err), "a missing policy must be not found")
+			},
+		},
+		{
+			name:          "settings change without state change keeps volumes",
+			initialState:  storage.AutogrowPolicyStateSuccess,
+			seedPolicy:    true,
+			config:        newConfig(storage.AutogrowPolicyStateSuccess),
+			expectVolumes: []string{"vol1"},
+			expectReason:  models.AutogrowPolicyReasonActive,
+		},
+		{
+			name:          "transition to failed invalidates volumes",
+			initialState:  storage.AutogrowPolicyStateSuccess,
+			seedPolicy:    true,
+			config:        newConfig(storage.AutogrowPolicyStateFailed),
+			expectVolumes: []string{},
+			expectReason:  models.AutogrowPolicyReasonUnusable,
+		},
+		{
+			name:          "transition to success re-evaluates volumes",
+			initialState:  storage.AutogrowPolicyStateFailed,
+			seedPolicy:    true,
+			config:        newConfig(storage.AutogrowPolicyStateSuccess),
+			expectVolumes: []string{"vol1"},
+			expectReason:  models.AutogrowPolicyReasonActive,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			o := getConcurrentOrchestrator()
+			o.bootstrapError = tt.bootstrapErr
+			if tt.seedPolicy {
+				upsertAutogrowPolicyInCache(t,
+					storage.NewAutogrowPolicy("policy1", "80", "20", "1000Gi", tt.initialState))
+				addBackendsToCache(t, getFakeBackend("backend1", "backend1", nil))
+				if tt.initialState.IsSuccess() {
+					addAutogrowVolumeToCache(t, "vol1", "backend1", "policy1")
+				} else {
+					addVolumesToCache(t, &storage.Volume{
+						Config: &storage.VolumeConfig{
+							Name: "vol1", StorageClass: "sc1", RequestedAutogrowPolicy: "policy1",
+						},
+						BackendUUID: "backend1",
+						EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{
+							Reason: models.AutogrowPolicyReasonUnusable,
+						},
+					})
+				}
+			}
+
+			callCtx := testCtx
+			if tt.ctx != nil {
+				callCtx = tt.ctx
+			}
+
+			result, err := o.UpdateAutogrowPolicy(callCtx, tt.config)
+
+			if tt.assertErr != nil {
+				tt.assertErr(t, err)
+				assert.Nil(t, result, "no policy must be returned on error")
+				if tt.seedPolicy {
+					cached := readAutogrowPolicyFromCache(t, "policy1")
+					assert.Equal(t, "80", cached.UsedThreshold(), "a failed update must keep the cached settings")
+					assert.Equal(t, tt.initialState, cached.State(), "a failed update must keep the cached state")
+					assert.Equal(t, models.AutogrowPolicyReasonActive,
+						getVolumeByNameFromCache(t, "vol1").EffectiveAGPolicy.Reason,
+						"a failed update must not invalidate the volumes using the policy")
+				}
+				persistenceCleanup(t, o)
+				return
+			}
+			require.NoError(t, err, "updating a cached policy must succeed")
+			assert.Equal(t, "85", result.UsedThreshold, "the returned policy must carry the new settings")
+			assert.Equal(t, "85", readAutogrowPolicyFromCache(t, "policy1").UsedThreshold(),
+				"the cached policy must carry the new settings")
+			assert.ElementsMatch(t, tt.expectVolumes, result.Volumes, "the policy must list the volumes using it")
+			vol := getVolumeByNameFromCache(t, "vol1")
+			assert.Equal(t, tt.expectReason, vol.EffectiveAGPolicy.Reason,
+				"the volume's effective policy reason must follow the policy state")
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_ReconcileVolumeMove pins that ReconcileVolumeMove requires a volume name, ignores
+// unknown volumes, and replaces the cached move info with a copy of the input (or clears it on nil).
+func TestConcurrent_ReconcileVolumeMove(t *testing.T) {
+	moveInfo := &models.VolumeMoveInfo{
+		State:      models.VolumeMoveStateMoving,
+		VolumeName: "vol1",
+		SourcePool: "pool-a",
+		SourceNode: "node-a",
+		TargetPool: "pool-b",
+		TargetNode: "node-b",
+	}
+
+	tests := []struct {
+		name         string
+		ctx          context.Context
+		bootstrapErr error
+		volumeName   string
+		seedVolume   bool
+		moveInfo     *models.VolumeMoveInfo
+		assertErr    func(t *testing.T, err error)
+	}{
+		{
+			name:       "canceled context leaves the cached move info unchanged",
+			ctx:        canceledTestCtx(),
+			volumeName: "vol1",
+			seedVolume: true,
+			moveInfo:   moveInfo,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, context.Canceled, "a canceled context must stop the reconcile")
+			},
+		},
+		{
+			name:         "bootstrap error",
+			bootstrapErr: failed,
+			volumeName:   "vol1",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "volume name required",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "volume name is required", "an empty volume name must be rejected")
+			},
+		},
+		{name: "unknown volume is ignored", volumeName: "vol1"},
+		{name: "move info is copied", volumeName: "vol1", seedVolume: true, moveInfo: moveInfo},
+		{name: "move info is cleared", volumeName: "vol1", seedVolume: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			o := getConcurrentOrchestrator()
+			o.bootstrapError = tt.bootstrapErr
+			if tt.seedVolume {
+				addBackendsToCache(t, getFakeBackend("backend1", "backend1", nil))
+				vol := getFakeVolume("vol1", "backend1")
+				vol.Config.MoveInfo = &models.VolumeMoveInfo{
+					State: models.VolumeMoveStatePending, VolumeName: "vol1", SourcePool: "seed-pool",
+				}
+				addVolumesToCache(t, vol)
+			}
+
+			callCtx := testCtx
+			if tt.ctx != nil {
+				callCtx = tt.ctx
+			}
+
+			err := o.ReconcileVolumeMove(callCtx, tt.volumeName, tt.moveInfo)
+
+			if tt.assertErr != nil {
+				tt.assertErr(t, err)
+				if tt.seedVolume {
+					assert.Equal(t, "seed-pool", getVolumeByNameFromCache(t, "vol1").Config.MoveInfo.SourcePool,
+						"a failed reconcile must keep the cached move info")
+				}
+			} else {
+				require.NoError(t, err, "reconciling the volume move must succeed")
+				if tt.seedVolume {
+					got := getVolumeByNameFromCache(t, "vol1").Config.MoveInfo
+					if tt.moveInfo == nil {
+						assert.Nil(t, got, "a nil move info must clear the cached move info")
+					} else {
+						assert.Equal(t, tt.moveInfo, got, "the cached move info must equal the input")
+						assert.NotSame(t, tt.moveInfo, got, "the cached move info must be a copy of the input")
+					}
+				}
+			}
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_GetMirrorTransferTime pins that GetMirrorTransferTime validates the volume and backend
+// and asks a mirror-capable backend for the transfer time of the volume's internal name.
+func TestConcurrent_GetMirrorTransferTime(t *testing.T) {
+	transferTime := time.Unix(1700000000, 0)
+
+	tests := []struct {
+		name         string
+		bootstrapErr error
+		seedVolume   bool
+		seedBackend  bool
+		setupBackend func(b *mockstorage.MockBackend)
+		assertErr    func(t *testing.T, err error)
+	}{
+		{
+			name:         "bootstrap error",
+			bootstrapErr: failed,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+			},
+		},
+		{
+			name: "volume not found",
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "could not find volume", "an unknown volume must be reported")
+			},
+		},
+		{
+			name:       "backend not found",
+			seedVolume: true,
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorContains(t, err, "backend backend1 not found", "an unknown backend must be reported")
+			},
+		},
+		{
+			name:        "backend cannot mirror",
+			seedVolume:  true,
+			seedBackend: true,
+			setupBackend: func(b *mockstorage.MockBackend) {
+				b.EXPECT().CanMirror().Return(false).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.True(t, errors.IsUnsupportedError(err), "a non-mirroring backend is unsupported")
+			},
+		},
+		{
+			name:        "backend error",
+			seedVolume:  true,
+			seedBackend: true,
+			setupBackend: func(b *mockstorage.MockBackend) {
+				b.EXPECT().CanMirror().Return(true).Times(1)
+				b.EXPECT().GetMirrorTransferTime(gomock.Any(), "internal_vol1").Return(nil, failed).Times(1)
+			},
+			assertErr: func(t *testing.T, err error) {
+				assert.ErrorIs(t, err, failed, "the backend's error must be returned")
+			},
+		},
+		{
+			name:        "success",
+			seedVolume:  true,
+			seedBackend: true,
+			setupBackend: func(b *mockstorage.MockBackend) {
+				b.EXPECT().CanMirror().Return(true).Times(1)
+				b.EXPECT().GetMirrorTransferTime(gomock.Any(), "internal_vol1").Return(&transferTime, nil).Times(1)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			mockCtrl := gomock.NewController(t)
+			o := getConcurrentOrchestrator()
+			o.bootstrapError = tt.bootstrapErr
+			if tt.seedBackend {
+				mockBackend := getMockBackend(mockCtrl, "backend1", "backend1")
+				if tt.setupBackend != nil {
+					tt.setupBackend(mockBackend)
+				}
+				addBackendsToCache(t, mockBackend)
+			}
+			if tt.seedVolume {
+				vol := getFakeVolume("vol1", "backend1")
+				vol.Config.InternalName = "internal_vol1"
+				addVolumesToCache(t, vol)
+			}
+
+			result, err := o.GetMirrorTransferTime(testCtx, "vol1")
+
+			if tt.assertErr != nil {
+				tt.assertErr(t, err)
+				assert.Nil(t, result, "no transfer time must be returned on error")
+			} else {
+				require.NoError(t, err, "getting the transfer time must succeed")
+				assert.Equal(t, &transferTime, result, "the backend's transfer time must be returned")
+			}
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_GetVolumeByInternalName pins that GetVolumeByInternalName maps an internal name to the
+// Trident volume name, reports unknown internal names as not found, and honours a canceled context.
+func TestConcurrent_GetVolumeByInternalName(t *testing.T) {
+	tests := []struct {
+		name         string
+		ctx          context.Context
+		internalName string
+		expectName   string
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			name:         "cached internal name is resolved",
+			ctx:          testCtx,
+			internalName: "internal_vol1",
+			expectName:   "vol1",
+			assertErr:    assert.NoError,
+		},
+		{
+			name:         "unknown internal name is not found",
+			ctx:          testCtx,
+			internalName: "internal_missing",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown internal name must be not found")
+			},
+		},
+		{
+			name:         "canceled context",
+			ctx:          canceledTestCtx(),
+			internalName: "internal_vol1",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, context.Canceled, "a canceled context must stop the lookup")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+			o := getConcurrentOrchestrator()
+			addBackendsToCache(t, getFakeBackend("backend1", "backend1", nil))
+			vol := getFakeVolume("vol1", "backend1")
+			vol.Config.InternalName = "internal_vol1"
+			addVolumesToCache(t, vol)
+
+			name, err := o.GetVolumeByInternalName(tt.ctx, tt.internalName)
+
+			tt.assertErr(t, err, "the lookup error must match the row")
+			assert.Equal(t, tt.expectName, name, "the Trident name of the matching volume, or none, must be returned")
+			persistenceCleanup(t, o)
+		})
+	}
+}
+
+// TestConcurrent_GetResizeDeltaForBackend pins that GetResizeDeltaForBackend returns the backend's resize
+// delta, zero for an unknown backend, and the bootstrap error.
+func TestConcurrent_GetResizeDeltaForBackend(t *testing.T) {
+	db.Initialize()
+	mockCtrl := gomock.NewController(t)
+	o := getConcurrentOrchestrator()
+	mockBackend := getMockBackend(mockCtrl, "backend1", "backend1")
+	mockBackend.EXPECT().GetResizeDeltaBytes().Return(int64(4096)).Times(1)
+	addBackendsToCache(t, mockBackend)
+
+	delta, err := o.GetResizeDeltaForBackend(testCtx, "backend1")
+	assert.NoError(t, err, "a cached backend's resize delta must be returned")
+	assert.Equal(t, int64(4096), delta, "the backend's resize delta must be returned unchanged")
+
+	delta, err = o.GetResizeDeltaForBackend(testCtx, "missing")
+	assert.NoError(t, err, "an unknown backend must not be an error")
+	assert.Zero(t, delta, "an unknown backend must have a zero resize delta")
+
+	o.bootstrapError = failed
+	_, err = o.GetResizeDeltaForBackend(testCtx, "backend1")
+	assert.ErrorIs(t, err, failed, "the bootstrap error must be returned")
+
+	persistenceCleanup(t, o)
+}
+
+// TestConcurrent_AddGetFrontend pins that GetFrontend reports unknown frontends and that AddFrontend keeps
+// the first plugin registered under a name.
+func TestConcurrent_AddGetFrontend(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o := getConcurrentOrchestrator()
+	first := mockfrontend.NewMockPlugin(mockCtrl)
+	first.EXPECT().GetName().Return("test-frontend").Times(1)
+	second := mockfrontend.NewMockPlugin(mockCtrl)
+	second.EXPECT().GetName().Return("test-frontend").Times(1)
+
+	_, err := o.GetFrontend(testCtx, "test-frontend")
+	assert.ErrorContains(t, err, "requested frontend test-frontend does not exist",
+		"an unregistered frontend must be reported as missing")
+
+	o.AddFrontend(testCtx, first)
+	o.AddFrontend(testCtx, second)
+
+	fe, err := o.GetFrontend(testCtx, "test-frontend")
+	assert.NoError(t, err, "a registered frontend must be found")
+	assert.Same(t, first, fe, "the first plugin registered under a name must win")
+}
+
+// TestConcurrent_LoggingConfiguration pins that the log level, workflow and layer setters accept valid
+// values, reject invalid ones, and are reflected by the matching getters.
+func TestConcurrent_LoggingConfiguration(t *testing.T) {
+	o := getConcurrentOrchestrator()
+
+	level, err := o.GetLogLevel(testCtx)
+	require.NoError(t, err, "reading the current log level must succeed")
+	flows, err := o.GetSelectedLoggingWorkflows(testCtx)
+	require.NoError(t, err, "reading the current logging workflows must succeed")
+	layers, err := o.GetSelectedLogLayers(testCtx)
+	require.NoError(t, err, "reading the current log layers must succeed")
+	t.Cleanup(func() {
+		assert.NoError(t, o.SetLogLevel(testCtx, level), "restoring the log level must succeed")
+		// A rejected SetLoggingWorkflows call leaves its category selected with no operations (for example
+		// "foo="), so the selection is cleared before the original one is set again.
+		assert.NoError(t, o.SetLoggingWorkflows(testCtx, ""), "clearing the logging workflows must succeed")
+		assert.NoError(t, o.SetLoggingWorkflows(testCtx, flows), "restoring the logging workflows must succeed")
+		restored, err := o.GetSelectedLoggingWorkflows(testCtx)
+		assert.NoError(t, err, "reading the restored logging workflows must succeed")
+		assert.Equal(t, flows, restored, "the original logging workflows must be restored exactly")
+		assert.NoError(t, o.SetLogLayers(testCtx, layers), "restoring the log layers must succeed")
+	})
+
+	t.Run("log level", func(t *testing.T) {
+		assert.NoError(t, o.SetLogLevel(testCtx, "trace"), "a valid log level must be accepted")
+		got, err := o.GetLogLevel(testCtx)
+		assert.NoError(t, err, "reading the log level must succeed")
+		assert.Equal(t, "trace", got, "the new log level must be reported")
+		assert.ErrorContains(t, o.SetLogLevel(testCtx, "foo"), "not a valid log level",
+			"an invalid log level must be rejected")
+	})
+
+	t.Run("workflows", func(t *testing.T) {
+		assert.NoError(t, o.SetLoggingWorkflows(testCtx, "core=init:trident_rest=logger"),
+			"valid logging workflows must be accepted")
+		got, err := o.GetSelectedLoggingWorkflows(testCtx)
+		assert.NoError(t, err, "reading the logging workflows must succeed")
+		assert.Equal(t, "core=init:trident_rest=logger", got, "the new logging workflows must be reported")
+		assert.ErrorContains(t, o.SetLoggingWorkflows(testCtx, "foo=bar"), "not a valid workflow category",
+			"invalid logging workflows must be rejected")
+		all, err := o.ListLoggingWorkflows(testCtx)
+		assert.NoError(t, err, "listing the logging workflows must succeed")
+		assert.NotEmpty(t, all, "the known logging workflows must be listed")
+	})
+
+	t.Run("layers", func(t *testing.T) {
+		assert.NoError(t, o.SetLogLayers(testCtx, "core,csi_frontend"), "valid log layers must be accepted")
+		got, err := o.GetSelectedLogLayers(testCtx)
+		assert.NoError(t, err, "reading the log layers must succeed")
+		assert.Equal(t, "core,csi_frontend", got, "the new log layers must be reported")
+		assert.ErrorContains(t, o.SetLogLayers(testCtx, "foo"), "not a valid log layer",
+			"invalid log layers must be rejected")
+		all, err := o.ListLogLayers(testCtx)
+		assert.NoError(t, err, "listing the log layers must succeed")
+		assert.NotEmpty(t, all, "the known log layers must be listed")
+	})
+}
+
+// TestConcurrent_LoggingConfiguration_BootstrapError pins that every logging configuration call returns
+// the bootstrap error.
+func TestConcurrent_LoggingConfiguration_BootstrapError(t *testing.T) {
+	o := getConcurrentOrchestrator()
+	o.bootstrapError = failed
+
+	calls := map[string]func() error{
+		"GetLogLevel":                 func() error { _, err := o.GetLogLevel(testCtx); return err },
+		"SetLogLevel":                 func() error { return o.SetLogLevel(testCtx, "debug") },
+		"GetSelectedLoggingWorkflows": func() error { _, err := o.GetSelectedLoggingWorkflows(testCtx); return err },
+		"ListLoggingWorkflows":        func() error { _, err := o.ListLoggingWorkflows(testCtx); return err },
+		"SetLoggingWorkflows":         func() error { return o.SetLoggingWorkflows(testCtx, "") },
+		"GetSelectedLogLayers":        func() error { _, err := o.GetSelectedLogLayers(testCtx); return err },
+		"ListLogLayers":               func() error { _, err := o.ListLogLayers(testCtx); return err },
+		"SetLogLayers":                func() error { return o.SetLogLayers(testCtx, "") },
+	}
+
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			assert.ErrorIs(t, call(), failed, "the bootstrap error must be returned")
+		})
+	}
+}
+
+// cacheUnlockTimeout bounds how long a test waits to take the whole-cache lock. It is generous on purpose: a
+// held lock never frees itself, so the wait only ends early when the lock was released.
+const cacheUnlockTimeout = 10 * time.Second
+
+// requireCacheUnlocked fails the test when any consistent cache lock is still held, by taking the whole-cache
+// lock (which waits for every consistent lock) within cacheUnlockTimeout and releasing it again.
+func requireCacheUnlocked(t *testing.T) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		_, _, unlocker, err := db.Lock(testCtx, db.Query(db.LockCache()))
+		unlocker()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err, "the whole-cache lock must be available once the call has returned")
+	case <-time.After(cacheUnlockTimeout):
+		require.FailNow(t, "a cache lock is still held after the call returned")
+	}
+}
+
+// newStrictConcurrentOrchestrator returns a bootstrapped orchestrator on a fresh cache whose store is a mock with
+// no expectations, so any store call made by the code under test fails the test.
+func newStrictConcurrentOrchestrator(
+	t *testing.T,
+) (*ConcurrentTridentOrchestrator, *mockpersistentstore.MockStoreClient, *gomock.Controller) {
+	t.Helper()
+	db.Initialize()
+	mockCtrl := gomock.NewController(t)
+	mockStoreClient := mockpersistentstore.NewMockStoreClient(mockCtrl)
+	o := getConcurrentOrchestrator()
+	o.storeClient = mockStoreClient
+	t.Cleanup(func() { persistenceCleanup(t, o) })
+	return o, mockStoreClient, mockCtrl
+}
+
+// TestConcurrentCore_BootstrapErrorShortCircuits pins that each API call returns the bootstrap error
+// unchanged before it reads the cache or the store.
+func TestConcurrentCore_BootstrapErrorShortCircuits(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(o *ConcurrentTridentOrchestrator) error
+	}{
+		{"GetVersion", func(o *ConcurrentTridentOrchestrator) error {
+			version, err := o.GetVersion(testCtx)
+			assert.Equal(t, config.OrchestratorVersion.String(), version, "the version must be reported even when not ready")
+			return err
+		}},
+		{"PublishVolume", func(o *ConcurrentTridentOrchestrator) error {
+			return o.PublishVolume(testCtx, "vol1", &models.VolumePublishInfo{HostName: "node1"})
+		}},
+		{"UnpublishVolume", func(o *ConcurrentTridentOrchestrator) error {
+			return o.UnpublishVolume(testCtx, "vol1", "node1")
+		}},
+		{"ResizeVolume", func(o *ConcurrentTridentOrchestrator) error {
+			return o.ResizeVolume(testCtx, "vol1", "2Gi")
+		}},
+		{"ImportSnapshot", func(o *ConcurrentTridentOrchestrator) error {
+			_, err := o.ImportSnapshot(testCtx, &storage.SnapshotConfig{Name: "snap1", VolumeName: "vol1"})
+			return err
+		}},
+		{"AddNode", func(o *ConcurrentTridentOrchestrator) error {
+			return o.AddNode(testCtx, &models.Node{Name: "node1"}, nil)
+		}},
+		{"UpdateNode", func(o *ConcurrentTridentOrchestrator) error {
+			return o.UpdateNode(testCtx, "node1", &models.NodePublicationStateFlags{})
+		}},
+		{"GetNode", func(o *ConcurrentTridentOrchestrator) error {
+			_, err := o.GetNode(testCtx, "node1")
+			return err
+		}},
+		{"GetCHAP", func(o *ConcurrentTridentOrchestrator) error {
+			_, err := o.GetCHAP(testCtx, "vol1", "node1")
+			return err
+		}},
+		{"AddAutogrowPolicy", func(o *ConcurrentTridentOrchestrator) error {
+			_, err := o.AddAutogrowPolicy(testCtx, &storage.AutogrowPolicyConfig{Name: "policy1"})
+			return err
+		}},
+		{"DeleteAutogrowPolicy", func(o *ConcurrentTridentOrchestrator) error {
+			return o.DeleteAutogrowPolicy(testCtx, "policy1")
+		}},
+		{"UpdateVolumeAutogrowPolicy", func(o *ConcurrentTridentOrchestrator) error {
+			return o.UpdateVolumeAutogrowPolicy(testCtx, "vol1", "policy1")
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, _, _ := newStrictConcurrentOrchestrator(t)
+			bootstrapErr := errors.NotReadyError()
+			o.bootstrapError = bootstrapErr
+
+			err := tt.call(o)
+
+			assert.ErrorIs(t, err, bootstrapErr, "the bootstrap error must be returned unchanged")
+		})
+	}
+}
+
+// TestConcurrentCore_ExpiredContextReleasesLocks pins that when the request context has already expired, each call
+// returns the context error from its first cache lock, makes no store call, and leaves no cache lock held.
+func TestConcurrentCore_ExpiredContextReleasesLocks(t *testing.T) {
+	const backendConfig = `{"version": 1, "storageDriverName": "fake", "backendName": "backend1"}`
+
+	tests := []struct {
+		name string
+		call func(o *ConcurrentTridentOrchestrator, ctx context.Context) error
+	}{
+		{"AddBackend", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.AddBackend(ctx, backendConfig, "")
+			return err
+		}},
+		{"DeleteBackend", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteBackend(ctx, "backend1")
+		}},
+		{"GetBackend", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetBackend(ctx, "backend1")
+			return err
+		}},
+		{"ListBackends", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListBackends(ctx)
+			return err
+		}},
+		{"UpdateBackend", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.UpdateBackend(ctx, "backend1", backendConfig, "")
+			return err
+		}},
+		{"UpdateBackendByBackendUUID", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.UpdateBackendByBackendUUID(ctx, "backend1", backendConfig, "backend-uuid1", "")
+			return err
+		}},
+		{"RemoveBackendConfigRef", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.RemoveBackendConfigRef(ctx, "backend-uuid1", "config-ref1")
+		}},
+		{"invalidateAllBackendNodeAccess", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.invalidateAllBackendNodeAccess(ctx)
+		}},
+		{"reconcileNodeAccessOnAllBackends", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			restoreDriverContextOnCleanup(t)
+			config.CurrentDriverContext = config.ContextCSI
+			return o.reconcileNodeAccessOnAllBackends(ctx)
+		}},
+		{"reconcileBackendState", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.reconcileBackendState(ctx, "backend-uuid1")
+		}},
+		{"AddVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.AddVolume(ctx, &storage.VolumeConfig{Name: "vol1", Size: "1Gi"})
+			return err
+		}},
+		{"UpdateVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UpdateVolume(ctx, "vol1", &models.VolumeUpdateInfo{})
+		}},
+		{"UpdateVolumeLUKSPassphraseNames", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UpdateVolumeLUKSPassphraseNames(ctx, "vol1", &[]string{"passphrase1"})
+		}},
+		{"RefreshVolumeNodeConfig", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.RefreshVolumeNodeConfig(ctx, "vol1", []string{"passphrase1"})
+		}},
+		{"UpdateVolumeAutogrowStatus", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UpdateVolumeAutogrowStatus(ctx, "vol1", &models.VolumeAutogrowStatus{})
+		}},
+		{"AttachVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.AttachVolume(ctx, "vol1", "/mnt/vol1", &models.VolumePublishInfo{})
+		}},
+		{"DetachVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DetachVolume(ctx, "vol1", "/mnt/vol1")
+		}},
+		{"DeleteVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteVolume(ctx, "vol1")
+		}},
+		{"deleteVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.deleteVolume(ctx, "vol1")
+		}},
+		{"GetVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetVolume(ctx, "vol1")
+			return err
+		}},
+		{"GetVolumeForImport", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetVolumeForImport(ctx, "vol1", "backend1")
+			return err
+		}},
+		{"ListVolumes", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListVolumes(ctx)
+			return err
+		}},
+		{"discoverSubordinateVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, _, err := o.discoverSubordinateVolume(ctx, "vol1")
+			return err
+		}},
+		{"discoverROCloneSource", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, _, err := o.discoverROCloneSource(ctx, "vol1")
+			return err
+		}},
+		{"UnpublishVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UnpublishVolume(ctx, "vol1", "node1")
+		}},
+		{"tryDeleteSoftDeletedNode", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.tryDeleteSoftDeletedNode(ctx, "node1")
+		}},
+		{"resizeVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			vol := &storage.Volume{Config: &storage.VolumeConfig{Name: "vol1", Size: "1Gi"}, BackendUUID: "backend-uuid1"}
+			return o.resizeVolume(ctx, vol, "2Gi")
+		}},
+		{"resizeSubordinateVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.resizeSubordinateVolume(ctx, "subvol1", "2Gi")
+		}},
+		{"ResizeVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.ResizeVolume(ctx, "vol1", "2Gi")
+		}},
+		{"ReloadVolumes", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			restoreDriverContextOnCleanup(t)
+			config.CurrentDriverContext = config.ContextDocker
+			return o.ReloadVolumes(ctx)
+		}},
+		{"StageVolumeMove", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.StageVolumeMove(ctx, &models.VolumeMoveInfo{VolumeName: "vol1"})
+		}},
+		{"MoveVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.MoveVolume(ctx, &models.VolumeMoveInfo{VolumeName: "vol1"})
+		}},
+		{"UnstageVolumeMove", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UnstageVolumeMove(ctx, &models.VolumeMoveInfo{VolumeName: "vol1"})
+		}},
+		{"addSubordinateVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.addSubordinateVolume(ctx, &storage.VolumeConfig{Name: "subvol1", ShareSourceVolume: "vol1"})
+			return err
+		}},
+		{"deleteSubordinateVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.deleteSubordinateVolume(ctx, "subvol1")
+		}},
+		{"ListSubordinateVolumes", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListSubordinateVolumes(ctx, "")
+			return err
+		}},
+		{"GetSubordinateSourceVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetSubordinateSourceVolume(ctx, "subvol1")
+			return err
+		}},
+		{"CreateSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.CreateSnapshot(ctx, &storage.SnapshotConfig{Name: "snap1", VolumeName: "vol1"})
+			return err
+		}},
+		{"ImportSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ImportSnapshot(ctx, &storage.SnapshotConfig{
+				Name: "snap1", InternalName: "snapshot-internal1", VolumeName: "vol1",
+			})
+			return err
+		}},
+		{"GetSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetSnapshot(ctx, "vol1", "snap1")
+			return err
+		}},
+		{"fetchAndUpdateSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			snap := &storage.Snapshot{Config: &storage.SnapshotConfig{Name: "snap1", VolumeName: "vol1"}}
+			_, err := o.fetchAndUpdateSnapshot(ctx, snap)
+			return err
+		}},
+		{"ListSnapshots", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListSnapshots(ctx)
+			return err
+		}},
+		{"ListSnapshotsByName", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListSnapshotsByName(ctx, "snap1")
+			return err
+		}},
+		{"ListSnapshotsForVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListSnapshotsForVolume(ctx, "vol1")
+			return err
+		}},
+		{"ReadSnapshotsForVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ReadSnapshotsForVolume(ctx, "vol1")
+			return err
+		}},
+		{"RestoreSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.RestoreSnapshot(ctx, "vol1", "snap1")
+		}},
+		{"deleteSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.deleteSnapshot(ctx, "vol1", "snap1", "")
+		}},
+		{"DeleteSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteSnapshot(ctx, "vol1", "snap1")
+		}},
+		{"CreateGroupSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.CreateGroupSnapshot(ctx, &storage.GroupSnapshotConfig{
+				Name: "groupsnapshot-1", VolumeNames: []string{"vol1"},
+			})
+			return err
+		}},
+		{"DeleteGroupSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteGroupSnapshot(ctx, "groupsnapshot-1")
+		}},
+		{"GetGroupSnapshot", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetGroupSnapshot(ctx, "groupsnapshot-1")
+			return err
+		}},
+		{"ListGroupSnapshots", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListGroupSnapshots(ctx)
+			return err
+		}},
+		{"ListSnapshotsForGroup", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListSnapshotsForGroup(ctx, "groupsnapshot-1")
+			return err
+		}},
+		{"AddStorageClass", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.AddStorageClass(ctx, &storageclass.Config{Name: "sc1"})
+			return err
+		}},
+		{"UpdateStorageClass", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.UpdateStorageClass(ctx, &storageclass.Config{Name: "sc1"})
+			return err
+		}},
+		{"DeleteStorageClass", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteStorageClass(ctx, "sc1")
+		}},
+		{"GetStorageClass", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetStorageClass(ctx, "sc1")
+			return err
+		}},
+		{"ListStorageClasses", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListStorageClasses(ctx)
+			return err
+		}},
+		{"AddNode", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.AddNode(ctx, &models.Node{Name: "node1"}, nil)
+		}},
+		{"UpdateNode", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UpdateNode(ctx, "node1", &models.NodePublicationStateFlags{})
+		}},
+		{"GetNode", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetNode(ctx, "node1")
+			return err
+		}},
+		{"ListNodes", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListNodes(ctx)
+			return err
+		}},
+		{"GetVolumePublication", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetVolumePublication(ctx, "vol1", "node1")
+			return err
+		}},
+		{"ListVolumePublications", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListVolumePublications(ctx)
+			return err
+		}},
+		{"ListVolumePublicationsForVolume", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListVolumePublicationsForVolume(ctx, "vol1")
+			return err
+		}},
+		{"ListVolumePublicationsForNode", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListVolumePublicationsForNode(ctx, "node1")
+			return err
+		}},
+		{"GetObjectStore", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetObjectStore(ctx, "store1")
+			return err
+		}},
+		{"ListObjectStores", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.ListObjectStores(ctx)
+			return err
+		}},
+		{"DeleteObjectStore", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteObjectStore(ctx, "store1")
+		}},
+		{"AddBucket", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.AddBucket(ctx, &object.Bucket{Name: "bucket1"}, nil)
+			return err
+		}},
+		{"GetBucket", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.GetBucket(ctx, "bucket1")
+			return err
+		}},
+		{"DeleteBucket", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteBucket(ctx, "bucket1")
+		}},
+		{"GrantBucketAccess", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, _, err := o.GrantBucketAccess(ctx, []object.BucketAccessMode{
+				{BucketName: "bucket1", AccessMode: object.AccessModeRead},
+			}, "access1")
+			return err
+		}},
+		{"RevokeBucketAccess", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.RevokeBucketAccess(ctx, "access1")
+		}},
+		{"AddAutogrowPolicy", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.AddAutogrowPolicy(ctx, &storage.AutogrowPolicyConfig{Name: "policy1"})
+			return err
+		}},
+		{"DeleteAutogrowPolicy", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.DeleteAutogrowPolicy(ctx, "policy1")
+		}},
+		{"UpdateVolumeAutogrowPolicy", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.UpdateVolumeAutogrowPolicy(ctx, "vol1", "policy1")
+		}},
+		{"upsertStorageClassAutogrowPolicyInternal", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.upsertStorageClassAutogrowPolicyInternal(ctx, "sc1")
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, _, _ := newStrictConcurrentOrchestrator(t)
+
+			err := tt.call(o, expiredCtx)
+
+			assert.ErrorContains(t, err, context.DeadlineExceeded.Error(),
+				"the expired context must stop the call at its first cache lock")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestConcurrentCore_MirrorCallsExpiredContextReleaseLocks pins that the mirror calls on a mirroring backend stop
+// at the volume lock when the request context has expired, never reach the backend, and leave no lock held.
+func TestConcurrentCore_MirrorCallsExpiredContextReleaseLocks(t *testing.T) {
+	const backendUUID = "backend-uuid1"
+
+	tests := []struct {
+		name string
+		call func(o *ConcurrentTridentOrchestrator, ctx context.Context) error
+	}{
+		{"EstablishMirror", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.EstablishMirror(ctx, backendUUID, "vol1", "trident_vol1", "svm:remote", "policy", "schedule")
+		}},
+		{"ReestablishMirror", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.ReestablishMirror(ctx, backendUUID, "vol1", "trident_vol1", "svm:remote", "policy", "schedule")
+		}},
+		{"PromoteMirror", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			_, err := o.PromoteMirror(ctx, backendUUID, "vol1", "trident_vol1", "svm:remote", "snap1")
+			return err
+		}},
+		{"ReleaseMirror", func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+			return o.ReleaseMirror(ctx, backendUUID, "vol1", "trident_vol1")
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, _, mockCtrl := newStrictConcurrentOrchestrator(t)
+			mockBackend := getMockBackend(mockCtrl, "backend1", backendUUID)
+			mockBackend.EXPECT().CanMirror().Return(true).Times(1)
+			addBackendsToCache(t, mockBackend)
+
+			err := tt.call(o, expiredCtx)
+
+			assert.ErrorContains(t, err, context.DeadlineExceeded.Error(),
+				"the expired context must stop the call at the volume lock")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestConcurrentCore_BootstrapStepsExpiredContext pins that each bootstrap step that reads a record from the store
+// and then cannot lock the cache returns (or logs) the lock error, leaves the record out of the cache, and holds no
+// cache lock afterwards, so a failed start-up step cannot block the next attempt.
+func TestConcurrentCore_BootstrapStepsExpiredContext(t *testing.T) {
+	deadlineErr := func(t assert.TestingT, err error, _ ...interface{}) bool {
+		return assert.ErrorContains(t, err, context.DeadlineExceeded.Error(), "the lock error must be returned")
+	}
+	groupSnapshot := storage.NewGroupSnapshot(&storage.GroupSnapshotConfig{
+		Name: "groupsnapshot-1", VolumeNames: []string{"vol1"},
+	}, []string{"vol1/snap1"}, "2026-01-01T00:00:00Z")
+
+	tests := []struct {
+		name       string
+		ctx        context.Context
+		csiContext bool
+		setupMocks func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient)
+		step       func(o *ConcurrentTridentOrchestrator, ctx context.Context) error
+		assertErr  assert.ErrorAssertionFunc
+		verify     func(t *testing.T)
+	}{
+		{
+			name: "bucket lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetBuckets(expiredCtx).
+					Return([]*object.Bucket{{Name: "bucket1", StoreUUID: "store-uuid1"}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapBuckets,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getBucketByNameFromCache(t, "bucket1"), "the bucket must not be cached")
+			},
+		},
+		{
+			name: "nil and unnamed buckets are skipped",
+			ctx:  testCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetBuckets(testCtx).
+					Return([]*object.Bucket{nil, {Name: "", StoreUUID: "store-uuid1"}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapBuckets,
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				_, results, unlocker, err := db.Lock(testCtx, db.Query(db.ListBuckets()))
+				unlocker()
+				require.NoError(t, err, "listing buckets must succeed")
+				assert.Empty(t, results[0].Buckets, "no bucket may be cached for a nil or unnamed record")
+			},
+		},
+		{
+			name: "bucket access lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetBucketAccesses(expiredCtx).
+					Return([]*object.BucketAccess{{Name: "access1", StoreUUID: "store-uuid1"}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapBucketAccesses,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getBucketAccessByNameFromCache(t, "access1"), "the bucket access must not be cached")
+			},
+		},
+		{
+			name: "nil and unnamed bucket accesses are skipped",
+			ctx:  testCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetBucketAccesses(testCtx).
+					Return([]*object.BucketAccess{nil, {Name: "", StoreUUID: "store-uuid1"}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapBucketAccesses,
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				_, results, unlocker, err := db.Lock(testCtx, db.Query(db.ListBucketAccesses()))
+				unlocker()
+				require.NoError(t, err, "listing bucket accesses must succeed")
+				assert.Empty(t, results[0].BucketAccesses, "no access may be cached for a nil or unnamed record")
+			},
+		},
+		{
+			name: "storage class lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetStorageClasses(expiredCtx).
+					Return([]*storageclass.Persistent{getFakeStorageClass("sc1").ConstructPersistent()}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapStorageClasses,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getStorageClassByNameFromCache(t, "sc1"), "the storage class must not be cached")
+			},
+		},
+		{
+			name: "volume lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				vol := &storage.Volume{
+					Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+					BackendUUID: "backend-uuid1",
+					State:       storage.VolumeStateOnline,
+				}
+				mockStoreClient.EXPECT().GetVolumes(expiredCtx).
+					Return([]*storage.VolumeExternal{vol.ConstructExternal()}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapVolumes,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getVolumeByNameFromCache(t, "vol1"), "the volume must not be cached")
+			},
+		},
+		{
+			name: "subordinate volume lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				subVol := &storage.Volume{
+					Config: &storage.VolumeConfig{
+						Name: "subvol1", InternalName: "trident_subvol1", ShareSourceVolume: "vol1",
+					},
+					BackendUUID: "backend-uuid1",
+					State:       storage.VolumeStateSubordinate,
+				}
+				mockStoreClient.EXPECT().GetVolumes(expiredCtx).
+					Return([]*storage.VolumeExternal{subVol.ConstructExternal()}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapVolumes,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getSubordinateVolumeByNameFromCache(t, "subvol1"),
+					"the subordinate volume must not be cached")
+			},
+		},
+		{
+			name: "active volume move lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				addVolumesToCache(t, &storage.Volume{
+					Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+					BackendUUID: "backend-uuid1",
+					State:       storage.VolumeStateOnline,
+				})
+				mockStoreClient.EXPECT().GetVolumeMoves(expiredCtx).Return([]*storage.VolumeMoveExternal{{
+					VolumeName: "vol1",
+					State:      models.VolumeMoveStateMoving,
+					SourceNode: "node-src",
+					TargetNode: "node-tgt",
+				}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapVolumeMoves,
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				vol := getVolumeByNameFromCache(t, "vol1")
+				require.NotNil(t, vol, "the volume must stay cached")
+				assert.Nil(t, vol.Config.MoveInfo, "the move must not be projected onto the volume without its lock")
+			},
+		},
+		{
+			name: "snapshot lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				snap := &storage.Snapshot{
+					Config: &storage.SnapshotConfig{
+						Name: "snap1", InternalName: "snapshot-1", VolumeName: "vol1", VolumeInternalName: "trident_vol1",
+					},
+					State: storage.SnapshotStateOnline,
+				}
+				mockStoreClient.EXPECT().GetSnapshots(expiredCtx).
+					Return([]*storage.SnapshotPersistent{snap.ConstructPersistent()}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapSnapshots,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getSnapshotByIDFromCache(t, storage.MakeSnapshotID("vol1", "snap1")),
+					"the snapshot must not be cached")
+			},
+		},
+		{
+			name: "group snapshot lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetGroupSnapshots(expiredCtx).
+					Return([]*storage.GroupSnapshotPersistent{storage.NewGroupSnapshotPersistent(groupSnapshot)}, nil).
+					Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapGroupSnapshots,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getGroupSnapshotByIDFromCache(t, groupSnapshot.ID()), "the group snapshot must not be cached")
+			},
+		},
+		{
+			name: "autogrow policy lock fails",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetAutogrowPolicies(expiredCtx).Return([]*storage.AutogrowPolicyPersistent{{
+					Name: "policy1", UsedThreshold: "80", GrowthAmount: "10", State: storage.AutogrowPolicyStateSuccess,
+				}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapAutogrowPolicies,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				_, results, unlocker, err := db.Lock(testCtx, db.Query(db.ReadAutogrowPolicy("policy1")))
+				unlocker()
+				require.NoError(t, err, "reading the policy must succeed")
+				assert.Nil(t, results[0].AutogrowPolicy.Read, "the autogrow policy must not be cached")
+			},
+		},
+		{
+			name:       "volume publication lock fails",
+			ctx:        expiredCtx,
+			csiContext: true,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetVolumePublications(expiredCtx).Return([]*models.VolumePublication{{
+					Name: "vol1.node1", VolumeName: "vol1", NodeName: "node1",
+				}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapVolumePublications,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getVolumePublicationByIDFromCache(t, "vol1", "node1"), "the publication must not be cached")
+			},
+		},
+		{
+			name:       "node lock fails",
+			ctx:        expiredCtx,
+			csiContext: true,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetNodes(expiredCtx).Return([]*models.Node{{Name: "node1"}}, nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapNodes,
+			assertErr: deadlineErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getNodeByNameFromCache(t, "node1"), "the node must not be cached")
+			},
+		},
+		{
+			name:      "subordinate volume listing fails",
+			ctx:       expiredCtx,
+			step:      (*ConcurrentTridentOrchestrator).bootstrapSubordinateVolumes,
+			assertErr: deadlineErr,
+		},
+		{
+			name: "object store lock fails outside Docker",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				restoreDriverContextOnCleanup(t)
+				config.CurrentDriverContext = config.ContextCSI
+				mockStoreClient.EXPECT().GetObjectStores(expiredCtx).
+					Return(fakeNamedStores(t, "store1"), nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapObjectStores,
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				_, results, unlocker, err := db.Lock(testCtx, db.Query(db.ListObjectStores()))
+				unlocker()
+				require.NoError(t, err, "listing object stores must succeed")
+				assert.Empty(t, results[0].ObjectStores, "a store that could not be locked must be skipped")
+			},
+		},
+		{
+			name: "object store lock fails in Docker",
+			ctx:  expiredCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				restoreDriverContextOnCleanup(t)
+				config.CurrentDriverContext = config.ContextDocker
+				mockStoreClient.EXPECT().GetObjectStores(expiredCtx).
+					Return(fakeNamedStores(t, "store1"), nil).Times(1)
+			},
+			step:      (*ConcurrentTridentOrchestrator).bootstrapObjectStores,
+			assertErr: deadlineErr,
+		},
+		{
+			name: "object store listing fails",
+			ctx:  testCtx,
+			setupMocks: func(t *testing.T, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetObjectStores(testCtx).Return(nil, failed).Times(1)
+			},
+			step: (*ConcurrentTridentOrchestrator).bootstrapObjectStores,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			if tt.csiContext {
+				restoreDriverContextOnCleanup(t)
+				config.CurrentDriverContext = config.ContextCSI
+			}
+			if tt.setupMocks != nil {
+				tt.setupMocks(t, mockStoreClient)
+			}
+
+			err := tt.step(o, tt.ctx)
+
+			tt.assertErr(t, err, "unexpected bootstrap step result")
+			requireCacheUnlocked(t)
+			if tt.verify != nil {
+				tt.verify(t)
+			}
+		})
+	}
+}
+
+// requireTxnUnlocked fails the test when the named transaction lock is still held, by taking it within
+// cacheUnlockTimeout and releasing it again.
+func requireTxnUnlocked(t *testing.T, o *ConcurrentTridentOrchestrator, txnName string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		o.txnMutex.Lock(txnName)
+		o.txnMutex.Unlock(txnName)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(cacheUnlockTimeout):
+		require.FailNow(t, "the transaction lock is still held after bootstrap returned", txnName)
+	}
+}
+
+// TestBootstrapVolTxns_FailedTransactionReleasesLocks pins that when start-up finds a half-finished transaction
+// whose clean-up fails on a store or backend call, bootstrapVolTxns returns that error, keeps the transaction for
+// the next start-up, and releases both the transaction lock and every cache lock, so start-up never blocks on it.
+func TestBootstrapVolTxns_FailedTransactionReleasesLocks(t *testing.T) {
+	importTxn := &storage.VolumeTransaction{
+		Op: storage.ImportVolume,
+		Config: &storage.VolumeConfig{
+			Name: "vol1", InternalName: "trident_vol1", ImportOriginalName: "original1",
+			ImportBackendUUID: "backend-uuid1",
+		},
+	}
+	addVolumeTxn := &storage.VolumeTransaction{
+		Op:     storage.AddVolume,
+		Config: &storage.VolumeConfig{Name: "vol2", InternalName: "trident_vol2"},
+	}
+	addSnapshotTxn := &storage.VolumeTransaction{
+		Op:     storage.AddSnapshot,
+		Config: &storage.VolumeConfig{Name: "vol3", InternalName: "trident_vol3"},
+		SnapshotConfig: &storage.SnapshotConfig{
+			Name: "snap1", InternalName: "snapshot-1", VolumeName: "vol3", VolumeInternalName: "trident_vol3",
+		},
+	}
+
+	tests := []struct {
+		name       string
+		txn        *storage.VolumeTransaction
+		setupMocks func(t *testing.T, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient)
+		verify     func(t *testing.T)
+	}{
+		{
+			name: "import clean-up fails to delete the persisted volume",
+			txn:  importTxn,
+			setupMocks: func(t *testing.T, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				vol := &storage.Volume{
+					Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"}, BackendUUID: "backend-uuid1",
+				}
+				addVolumesToCache(t, vol)
+				mockStoreClient.EXPECT().DeleteVolume(gomock.Any(), vol).Return(failed).Times(1)
+			},
+			verify: func(t *testing.T) {
+				assert.NotNil(t, getVolumeByNameFromCache(t, "vol1"),
+					"the volume must stay cached when the store still holds it")
+			},
+		},
+		{
+			name: "add volume clean-up fails on the backend",
+			txn:  addVolumeTxn,
+			setupMocks: func(t *testing.T, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+				mockBackend.EXPECT().RemoveVolume(gomock.Any(), addVolumeTxn.Config).Return(failed).Times(1)
+				addBackendsToCache(t, mockBackend)
+			},
+		},
+		{
+			name: "add snapshot clean-up fails on the backend",
+			txn:  addSnapshotTxn,
+			setupMocks: func(t *testing.T, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+				mockBackend.EXPECT().DeleteSnapshot(gomock.Any(), addSnapshotTxn.SnapshotConfig, addSnapshotTxn.Config).
+					Return(failed).Times(1)
+				addBackendsToCache(t, mockBackend)
+			},
+		},
+		{
+			name: "add volume transaction cannot be deleted",
+			txn:  addVolumeTxn,
+			setupMocks: func(t *testing.T, mockCtrl *gomock.Controller, mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().DeleteVolumeTransaction(gomock.Any(), addVolumeTxn).Return(failed).Times(1)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+			later := &storage.VolumeTransaction{
+				Op:     storage.DeleteVolume,
+				Config: &storage.VolumeConfig{Name: "vol-later", InternalName: "trident_vol-later"},
+			}
+			mockStoreClient.EXPECT().GetVolumeTransactions(testCtx).
+				Return([]*storage.VolumeTransaction{tt.txn, later}, nil).Times(1)
+			tt.setupMocks(t, mockCtrl, mockStoreClient)
+
+			err := o.bootstrapVolTxns(testCtx)
+
+			assert.ErrorContains(t, err, failed.Error(), "the clean-up failure must be returned to bootstrap")
+			requireTxnUnlocked(t, o, tt.txn.Name())
+			requireCacheUnlocked(t)
+			if tt.verify != nil {
+				tt.verify(t)
+			}
+		})
+	}
+}
+
+// TestBootstrapConcurrentCore_FailedTransactionFailsBootstrapWithoutHoldingLocks pins that a failing transaction
+// clean-up during Bootstrap is reported as a bootstrap error, wakes any waiter, and leaves the cache and the
+// transaction lock free so a later Bootstrap can run.
+func TestBootstrapConcurrentCore_FailedTransactionFailsBootstrapWithoutHoldingLocks(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
+	config.CurrentDriverContext = ""
+	prevIsConcurrent := config.IsConcurrent
+	t.Cleanup(func() { config.IsConcurrent = prevIsConcurrent })
+	o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+	o.bootstrapped = false
+	o.bootstrapError = errors.NotReadyError()
+
+	txn := &storage.VolumeTransaction{
+		Op:     storage.AddVolume,
+		Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+	}
+	version := &config.PersistentStateVersion{
+		PersistentStoreVersion: string(persistentstore.CRDV1Store),
+		OrchestratorAPIVersion: config.OrchestratorAPIVersion,
+		PublicationsSynced:     true,
+	}
+	mockStoreClient.EXPECT().GetVersion(gomock.Any()).Return(version, nil).Times(1)
+	mockStoreClient.EXPECT().GetType().Return(persistentstore.CRDV1Store).Times(1)
+	mockStoreClient.EXPECT().SetVersion(gomock.Any(), version).Return(nil).Times(1)
+	mockStoreClient.EXPECT().GetTridentUUID(gomock.Any()).Return("trident-uuid1", nil).Times(1)
+	mockStoreClient.EXPECT().GetBackends(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetObjectStores(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetBuckets(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetBucketAccesses(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetAutogrowPolicies(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetStorageClasses(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetVolumes(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetSnapshots(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetGroupSnapshots(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetVolumeMoves(gomock.Any()).Return(nil, nil).Times(1)
+	mockStoreClient.EXPECT().GetVolumeTransactions(gomock.Any()).Return([]*storage.VolumeTransaction{txn}, nil).Times(1)
+	mockStoreClient.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(failed).Times(1)
+
+	err := o.Bootstrap(false)
+
+	assert.True(t, errors.IsBootstrapError(err), "a failed transaction clean-up must fail bootstrap")
+	assert.ErrorContains(t, err, failed.Error(), "the bootstrap error must carry the clean-up failure")
+	assert.False(t, o.bootstrapped, "the orchestrator must not report itself bootstrapped")
+	assert.ErrorIs(t, o.bootstrapError, err, "the bootstrap error must be recorded for API callers")
+	requireTxnUnlocked(t, o, txn.Name())
+	requireCacheUnlocked(t)
+}
+
+// TestTransformPersistentStateConcurrentCore_VersionNotFound pins that a missing version record is created as
+// CRD v1 with the current API version and with publications marked as not synced.
+func TestTransformPersistentStateConcurrentCore_VersionNotFound(t *testing.T) {
+	o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+	notFound := persistentstore.NewPersistentStoreError(persistentstore.KeyNotFoundErr, "version")
+	var stored *config.PersistentStateVersion
+
+	mockStoreClient.EXPECT().GetVersion(testCtx).Return(nil, notFound).Times(1)
+	mockStoreClient.EXPECT().GetType().Return(persistentstore.CRDV1Store).Times(1)
+	mockStoreClient.EXPECT().SetVersion(testCtx, gomock.AssignableToTypeOf(stored)).DoAndReturn(
+		func(_ context.Context, v *config.PersistentStateVersion) error {
+			stored = v
+			return nil
+		}).Times(1)
+
+	err := o.transformPersistentState(testCtx)
+
+	require.NoError(t, err, "a missing version record must be created, not reported")
+	require.NotNil(t, stored, "the new version record must be stored")
+	assert.Equal(t, string(persistentstore.CRDV1Store), stored.PersistentStoreVersion,
+		"the store version must be CRD v1")
+	assert.Equal(t, config.OrchestratorAPIVersion, stored.OrchestratorAPIVersion,
+		"the API version must be the current one")
+	assert.False(t, stored.PublicationsSynced, "publications must be treated as not yet synced")
+}
+
+// TestBootstrapConcurrentCore_MissingKeyContinues pins that a bootstrap step failing with a store "key not found"
+// error is skipped and bootstrap continues, while the same message without the store error type stops bootstrap.
+func TestBootstrapConcurrentCore_MissingKeyContinues(t *testing.T) {
+	tests := []struct {
+		name        string
+		backendsErr error
+		assertErr   assert.ErrorAssertionFunc
+		wantLater   int
+	}{
+		{
+			name:        "store key not found continues",
+			backendsErr: persistentstore.NewPersistentStoreError(persistentstore.KeyNotFoundErr, "backends"),
+			assertErr:   assert.NoError,
+			wantLater:   1,
+		},
+		{
+			name:        "untyped key not found stops",
+			backendsErr: errors.New(persistentstore.KeyNotFoundErr),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "could not perform assertion", "an untyped error must fail the type check")
+			},
+			wantLater: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreDriverContextOnCleanup(t)
+			config.CurrentDriverContext = ""
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+
+			mockStoreClient.EXPECT().GetBackends(testCtx).Return(nil, tt.backendsErr).Times(1)
+			mockStoreClient.EXPECT().GetObjectStores(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetBuckets(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetBucketAccesses(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetAutogrowPolicies(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetStorageClasses(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetVolumes(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetSnapshots(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetGroupSnapshots(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetVolumeMoves(testCtx).Return(nil, nil).Times(tt.wantLater)
+			mockStoreClient.EXPECT().GetVolumeTransactions(testCtx).Return(nil, nil).Times(tt.wantLater)
+
+			err := o.bootstrap(testCtx)
+
+			tt.assertErr(t, err, "unexpected bootstrap result")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestAddVolumeTransactionConcurrentCore_PreexistingTransactions pins how a new transaction is recorded when the
+// store lookup fails, when the old transaction cannot be cleaned up, and when a volume-creating transaction is
+// already present.
+func TestAddVolumeTransactionConcurrentCore_PreexistingTransactions(t *testing.T) {
+	newTxn := &storage.VolumeTransaction{
+		Op:     storage.ResizeVolume,
+		Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1", Size: "2Gi"},
+	}
+
+	tests := []struct {
+		name       string
+		setupMocks func(mockStoreClient *mockpersistentstore.MockStoreClient)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "lookup of the old transaction fails",
+			setupMocks: func(mockStoreClient *mockpersistentstore.MockStoreClient) {
+				mockStoreClient.EXPECT().GetVolumeTransaction(gomock.Any(), newTxn).Return(nil, failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the lookup error must be returned")
+			},
+		},
+		{
+			name: "old transaction clean-up fails",
+			setupMocks: func(mockStoreClient *mockpersistentstore.MockStoreClient) {
+				oldTxn := &storage.VolumeTransaction{
+					Op:     storage.ResizeVolume,
+					Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1", Size: "1Gi"},
+				}
+				mockStoreClient.EXPECT().GetVolumeTransaction(gomock.Any(), newTxn).Return(oldTxn, nil).Times(1)
+				mockStoreClient.EXPECT().DeleteVolumeTransaction(gomock.Any(), oldTxn).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unable to process the preexisting transaction for volume vol1",
+					"the clean-up failure must name the volume")
+			},
+		},
+		{
+			name: "volume creating transaction already exists",
+			setupMocks: func(mockStoreClient *mockpersistentstore.MockStoreClient) {
+				oldTxn := &storage.VolumeTransaction{
+					Op: storage.VolumeCreating,
+					VolumeCreatingConfig: &storage.VolumeCreatingConfig{
+						VolumeConfig: storage.VolumeConfig{Name: "vol1"}, BackendUUID: "backend-uuid1",
+					},
+				}
+				mockStoreClient.EXPECT().GetVolumeTransaction(gomock.Any(), newTxn).Return(oldTxn, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsFoundError(err), "an existing creating transaction must be reported")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			tt.setupMocks(mockStoreClient)
+
+			err := o.AddVolumeTransaction(testCtx, newTxn)
+
+			tt.assertErr(t, err, "unexpected AddVolumeTransaction result")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestHandleFailedTransactionConcurrentCore_AddVolumeInternalNameOwnedByAnotherVolume pins that rolling back an
+// add-volume transaction never removes a backend volume whose internal name now belongs to another Trident volume,
+// and still deletes the transaction.
+func TestHandleFailedTransactionConcurrentCore_AddVolumeInternalNameOwnedByAnotherVolume(t *testing.T) {
+	o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+	txn := &storage.VolumeTransaction{
+		Op:     storage.AddVolume,
+		Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_shared"},
+	}
+	mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+	addBackendsToCache(t, mockBackend)
+
+	other := &storage.Volume{
+		Config:      &storage.VolumeConfig{Name: "vol-other", InternalName: "trident_shared"},
+		BackendUUID: "backend-uuid1",
+	}
+	_, results, unlocker, err := db.Lock(testCtx,
+		db.Query(db.UpsertVolumeByInternalName(other.Config.Name, "", other.Config.InternalName, "")))
+	require.NoError(t, err, "caching the other volume must succeed")
+	results[0].Volume.Upsert(other)
+	unlocker()
+
+	mockStoreClient.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
+
+	err = o.handleFailedTransaction(testCtx, txn)
+
+	assert.NoError(t, err, "the roll-back must finish by deleting the transaction")
+	assert.NotNil(t, getVolumeByNameFromCache(t, "vol-other"), "the other volume must stay cached")
+	requireCacheUnlocked(t)
+}
+
+// TestUpdateVolumeLUKSPassphraseNamesConcurrentCore_ClearWithNilSlice pins that a pointer to a nil slice is an
+// explicit clear: it is persisted and the cache then holds an empty, non-nil list.
+func TestUpdateVolumeLUKSPassphraseNamesConcurrentCore_ClearWithNilSlice(t *testing.T) {
+	o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+	addVolumesToCache(t, &storage.Volume{
+		Config: &storage.VolumeConfig{
+			Name: "vol1", InternalName: "trident_vol1", LUKSPassphraseNames: []string{"passphrase-old"},
+		},
+		BackendUUID: "backend-uuid1",
+	})
+	var cleared []string
+	mockStoreClient.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "vol1",
+		&models.NodeVolumeUpdate{LUKSPassphraseNames: &cleared}).Return(nil).Times(1)
+
+	err := o.UpdateVolumeLUKSPassphraseNames(testCtx, "vol1", &cleared)
+
+	require.NoError(t, err, "clearing the passphrase names must succeed")
+	vol := getVolumeByNameFromCache(t, "vol1")
+	require.NotNil(t, vol, "the volume must stay cached")
+	assert.NotNil(t, vol.Config.LUKSPassphraseNames, "a clear must leave an empty list, not nil")
+	assert.Empty(t, vol.Config.LUKSPassphraseNames, "a clear must remove every passphrase name")
+}
+
+// TestUpdateVolumeLUKSPassphraseNamesConcurrentCore_ConcurrentCallsDoNotDeadlock pins that concurrent passphrase
+// updates and node-config refreshes on the same and on different volumes all finish, persist once per update, and
+// leave each volume holding one of the requested name sets.
+func TestUpdateVolumeLUKSPassphraseNamesConcurrentCore_ConcurrentCallsDoNotDeadlock(t *testing.T) {
+	const callsPerVolume = 8
+	o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+	volumeNames := []string{"vol1", "vol2"}
+	nameSets := [][]string{{"passphrase-a"}, {"passphrase-a", "passphrase-b"}}
+	for _, name := range volumeNames {
+		addVolumesToCache(t, &storage.Volume{
+			Config:      &storage.VolumeConfig{Name: name, InternalName: "trident_" + name},
+			BackendUUID: "backend-uuid1",
+		})
+		mockStoreClient.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), name, gomock.Any()).Return(nil).
+			Times(callsPerVolume)
+	}
+
+	errs := make(chan error, 2*callsPerVolume*len(volumeNames))
+	var wg sync.WaitGroup
+	for _, name := range volumeNames {
+		for i := 0; i < callsPerVolume; i++ {
+			names := nameSets[i%len(nameSets)]
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				errs <- o.UpdateVolumeLUKSPassphraseNames(testCtx, name, &names)
+			}()
+			go func() {
+				defer wg.Done()
+				errs <- o.RefreshVolumeNodeConfig(testCtx, name, names)
+			}()
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(cacheUnlockTimeout):
+		require.FailNow(t, "concurrent passphrase updates did not finish")
+	}
+	close(errs)
+
+	for err := range errs {
+		assert.NoError(t, err, "every concurrent call must succeed")
+	}
+	for _, name := range volumeNames {
+		vol := getVolumeByNameFromCache(t, name)
+		require.NotNil(t, vol, "the volume must stay cached")
+		assert.Contains(t, nameSets, vol.Config.LUKSPassphraseNames, "the volume must hold one requested name set")
+	}
+	requireCacheUnlocked(t)
+}
+
+// publishEnforcementFixture caches a clean node, a volume and a CSI backend that supports publish enforcement,
+// and returns the volume and the backend mock.
+func publishEnforcementFixture(
+	t *testing.T, mockCtrl *gomock.Controller, nodeState models.NodePublicationState,
+) (*storage.Volume, *mockstorage.MockBackend) {
+	t.Helper()
+	restoreDriverContextOnCleanup(t)
+	config.CurrentDriverContext = config.ContextCSI
+
+	mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+	mockBackend.EXPECT().CanEnablePublishEnforcement().Return(true).Times(1)
+	addBackendsToCache(t, mockBackend)
+	addNodesToCache(t, &models.Node{Name: "node1", PublicationState: nodeState})
+	vol := &storage.Volume{
+		Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+		BackendUUID: "backend-uuid1",
+		State:       storage.VolumeStateOnline,
+	}
+	addVolumesToCache(t, vol)
+	return vol, mockBackend
+}
+
+// TestPublishVolumeConcurrentCore_PublishEnforcement pins the publish-enforcement decisions made in CSI mode on a
+// backend that supports it: a node that is not clean is refused, enforcement is enabled only when no other
+// publication shares the volume, an unsupported enforcement does not stop the publish, and any other enforcement
+// failure stops it before the backend publish.
+func TestPublishVolumeConcurrentCore_PublishEnforcement(t *testing.T) {
+	tests := []struct {
+		name          string
+		nodeState     models.NodePublicationState
+		setup         func(t *testing.T)
+		enforceErr    error
+		wantEnforce   int
+		wantPublished bool
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "dirty node is refused",
+			nodeState: models.NodeDirty,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNodeNotSafeToPublishForBackendError(err),
+					"a dirty node must not be published to")
+			},
+		},
+		{
+			name:          "first publication enables enforcement",
+			nodeState:     models.NodeClean,
+			wantEnforce:   1,
+			wantPublished: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:      "repeat publication to the same node enables enforcement",
+			nodeState: models.NodeClean,
+			setup: func(t *testing.T) {
+				addVolumePublicationsToCache(t, &models.VolumePublication{
+					Name: "vol1.node1", VolumeName: "vol1", NodeName: "node1",
+				})
+			},
+			wantEnforce:   1,
+			wantPublished: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:      "publication of a subordinate volume skips enforcement",
+			nodeState: models.NodeClean,
+			setup: func(t *testing.T) {
+				addSubordinateVolumesToCache(t, &storage.Volume{
+					Config: &storage.VolumeConfig{
+						Name: "subvol1", InternalName: "trident_subvol1", ShareSourceVolume: "vol1",
+					},
+					BackendUUID: "backend-uuid1",
+					State:       storage.VolumeStateSubordinate,
+				})
+				addVolumePublicationsToCache(t, &models.VolumePublication{
+					Name: "subvol1.node2", VolumeName: "subvol1", NodeName: "node2",
+				})
+			},
+			wantPublished: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:      "two publications skip enforcement",
+			nodeState: models.NodeClean,
+			setup: func(t *testing.T) {
+				addVolumePublicationsToCache(t,
+					&models.VolumePublication{Name: "vol1.node1", VolumeName: "vol1", NodeName: "node1"},
+					&models.VolumePublication{Name: "vol1.node2", VolumeName: "vol1", NodeName: "node2"},
+				)
+			},
+			wantPublished: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:          "unsupported enforcement still publishes",
+			nodeState:     models.NodeClean,
+			enforceErr:    errors.UnsupportedError("not supported"),
+			wantEnforce:   1,
+			wantPublished: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:        "enforcement failure stops the publish",
+			nodeState:   models.NodeClean,
+			enforceErr:  failed,
+			wantEnforce: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the enforcement failure must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+			vol, mockBackend := publishEnforcementFixture(t, mockCtrl, tt.nodeState)
+			if tt.setup != nil {
+				tt.setup(t)
+			}
+			publishInfo := &models.VolumePublishInfo{HostName: "node1"}
+			mockBackend.EXPECT().EnablePublishEnforcement(gomock.Any(), vol).Return(tt.enforceErr).Times(tt.wantEnforce)
+			var stored *models.VolumePublication
+			if tt.wantPublished {
+				mockBackend.EXPECT().PublishVolume(gomock.Any(), vol.Config, publishInfo).Return(nil).Times(1)
+				mockStoreClient.EXPECT().AddVolumePublication(gomock.Any(), gomock.AssignableToTypeOf(stored)).DoAndReturn(
+					func(_ context.Context, vp *models.VolumePublication) error {
+						stored = vp
+						return nil
+					}).Times(1)
+				mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), vol).Return(nil).Times(1)
+			}
+
+			err := o.PublishVolume(testCtx, "vol1", publishInfo)
+
+			tt.assertErr(t, err, "unexpected publish result")
+			cached := getVolumePublicationByIDFromCache(t, "vol1", "node1")
+			if tt.wantPublished {
+				require.NotNil(t, stored, "the publication must be persisted")
+				assert.Equal(t, "node1", stored.NodeName, "the publication must name the requesting node")
+				assert.Equal(t, stored, cached, "the persisted publication must be cached")
+			}
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// SUSPECTED BUG: publishVolume enables publish enforcement when the volume's only existing publication is on another node.
+// Expected: enforcement is enabled only when there is no publication or the only one is this volume on this node, as in the serial core, which adds the current publication before it counts them.
+// Today: the publication list is read before the new one is added, so one publication on node2 counts as safe and EnablePublishEnforcement unmaps every igroup, cutting node2 off.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestPublishVolumeConcurrentCore_SuspectedBug_PublicationOnAnotherNodeSkipsEnforcement(t *testing.T) {
+// 	o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+// 	vol, mockBackend := publishEnforcementFixture(t, mockCtrl, models.NodeClean)
+// 	addVolumePublicationsToCache(t, &models.VolumePublication{
+// 		Name: "vol1.node2", VolumeName: "vol1", NodeName: "node2",
+// 	})
+// 	publishInfo := &models.VolumePublishInfo{HostName: "node1"}
+// 	enabled := 0
+// 	mockBackend.EXPECT().EnablePublishEnforcement(gomock.Any(), vol).DoAndReturn(
+// 		func(context.Context, *storage.Volume) error {
+// 			enabled++
+// 			return nil
+// 		}).MaxTimes(1)
+// 	mockBackend.EXPECT().PublishVolume(gomock.Any(), vol.Config, publishInfo).Return(nil).Times(1)
+// 	mockStoreClient.EXPECT().AddVolumePublication(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+// 	mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), vol).Return(nil).Times(1)
+//
+// 	err := o.PublishVolume(testCtx, "vol1", publishInfo)
+//
+// 	require.NoError(t, err, "the publish itself must succeed")
+// 	assert.Zero(t, enabled, "enforcement must not be enabled while node2 still holds a publication of the volume")
+// }
+
+// TestUnpublishVolumeConcurrentCore_FailuresKeepPublication pins the failure paths of an unpublish: a backend
+// error other than not-found and a failing store call keep the publication cached, a backend not-found error
+// still removes it, a missing node is reported, and a soft-deleted node left without publications is deleted.
+func TestUnpublishVolumeConcurrentCore_FailuresKeepPublication(t *testing.T) {
+	tests := []struct {
+		name           string
+		skipNode       bool
+		nodeDeleted    bool
+		unpublishErr   error
+		wantUnpublish  int
+		deleteVPErr    error
+		wantDeleteVP   int
+		updateVolErr   error
+		wantUpdateVol  int
+		deleteNodeErr  error
+		wantDeleteNode int
+		wantVPRemoved  bool
+		assertErr      assert.ErrorAssertionFunc
+	}{
+		{
+			name:          "backend unpublish fails",
+			unpublishErr:  failed,
+			wantUnpublish: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the backend error must be returned")
+			},
+		},
+		{
+			name:          "volume already gone from the backend",
+			unpublishErr:  errors.NotFoundError("volume not found"),
+			wantUnpublish: 1,
+			wantDeleteVP:  1,
+			wantUpdateVol: 1,
+			wantVPRemoved: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:          "publication cannot be deleted from the store",
+			wantUnpublish: 1,
+			deleteVPErr:   failed,
+			wantDeleteVP:  1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+		{
+			name:          "volume cannot be updated in the store",
+			wantUnpublish: 1,
+			wantDeleteVP:  1,
+			updateVolErr:  failed,
+			wantUpdateVol: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+		{
+			name:     "node is not cached",
+			skipNode: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing node must be reported as not found")
+			},
+		},
+		{
+			name:           "soft-deleted node is removed after its last unpublish",
+			nodeDeleted:    true,
+			wantUnpublish:  1,
+			wantDeleteVP:   1,
+			wantUpdateVol:  1,
+			wantDeleteNode: 1,
+			wantVPRemoved:  true,
+			assertErr:      assert.NoError,
+		},
+		{
+			name:           "soft-deleted node cannot be removed",
+			nodeDeleted:    true,
+			wantUnpublish:  1,
+			wantDeleteVP:   1,
+			wantUpdateVol:  1,
+			deleteNodeErr:  failed,
+			wantDeleteNode: 1,
+			wantVPRemoved:  true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the node deletion error must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restoreDriverContextOnCleanup(t)
+			config.CurrentDriverContext = config.ContextCSI
+			o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+			mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+			addBackendsToCache(t, mockBackend)
+			node := &models.Node{Name: "node1", NQN: "nqn.node1", IPs: []string{"10.0.0.1"}, Deleted: tt.nodeDeleted}
+			if !tt.skipNode {
+				addNodesToCache(t, node)
+			}
+			vol := &storage.Volume{
+				Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+				BackendUUID: "backend-uuid1",
+				State:       storage.VolumeStateOnline,
+			}
+			addVolumesToCache(t, vol)
+			vp := &models.VolumePublication{Name: "vol1.node1", VolumeName: "vol1", NodeName: "node1"}
+			addVolumePublicationsToCache(t, vp)
+
+			mockBackend.EXPECT().UnpublishVolume(gomock.Any(), vol.Config, gomock.AssignableToTypeOf(
+				&models.VolumePublishInfo{})).DoAndReturn(
+				func(_ context.Context, _ *storage.VolumeConfig, info *models.VolumePublishInfo) error {
+					assert.Equal(t, "node1", info.HostName, "the unpublish must name the node")
+					assert.Equal(t, node.NQN, info.HostNQN, "the unpublish must carry the node NQN")
+					assert.Empty(t, info.Nodes, "no other node may remain published")
+					return tt.unpublishErr
+				}).Times(tt.wantUnpublish)
+			mockStoreClient.EXPECT().DeleteVolumePublication(gomock.Any(), vp).Return(tt.deleteVPErr).
+				Times(tt.wantDeleteVP)
+			mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), vol).Return(tt.updateVolErr).Times(tt.wantUpdateVol)
+			mockStoreClient.EXPECT().DeleteNode(gomock.Any(), node).Return(tt.deleteNodeErr).Times(tt.wantDeleteNode)
+
+			err := o.UnpublishVolume(testCtx, "vol1", "node1")
+
+			tt.assertErr(t, err, "unexpected unpublish result")
+			cached := getVolumePublicationByIDFromCache(t, "vol1", "node1")
+			if tt.wantVPRemoved {
+				assert.Nil(t, cached, "the publication must be removed from the cache")
+			} else {
+				assert.Equal(t, vp, cached, "the publication must stay cached")
+			}
+			if tt.nodeDeleted {
+				cachedNode := getNodeByNameFromCache(t, "node1")
+				if tt.deleteNodeErr == nil {
+					assert.Nil(t, cachedNode, "the soft-deleted node must be removed from the cache")
+				} else {
+					assert.NotNil(t, cachedNode, "the node must stay cached when the store keeps it")
+				}
+			}
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestUnpublishVolumeConcurrentCore_SubordinateWithoutSource pins that unpublishing a subordinate volume that names
+// no source volume is reported as not found and touches neither the backend nor the store.
+func TestUnpublishVolumeConcurrentCore_SubordinateWithoutSource(t *testing.T) {
+	o, _, _ := newStrictConcurrentOrchestrator(t)
+	addSubordinateVolumesToCache(t, &storage.Volume{
+		Config:      &storage.VolumeConfig{Name: "subvol1", InternalName: "trident_subvol1"},
+		BackendUUID: "backend-uuid1",
+		State:       storage.VolumeStateSubordinate,
+	})
+
+	err := o.UnpublishVolume(testCtx, "subvol1", "node1")
+
+	assert.True(t, errors.IsNotFoundError(err), "a subordinate without a source must be reported as not found")
+	assert.ErrorContains(t, err, "has no source volume configured", "the error must say the source is missing")
+	requireCacheUnlocked(t)
+}
+
+// objectStoreWithErrors wraps a fake object store so tests can make Terminate, GrantBucketAccess and
+// RevokeBucketAccess fail and can count the grants that reached the driver.
+type objectStoreWithErrors struct {
+	object.Store
+	terminateErr error
+	grantErr     error
+	revokeErr    error
+	grants       int
+}
+
+func (s *objectStoreWithErrors) Terminate(ctx context.Context) error {
+	if s.terminateErr != nil {
+		return s.terminateErr
+	}
+	return s.Store.Terminate(ctx)
+}
+
+func (s *objectStoreWithErrors) GrantBucketAccess(
+	ctx context.Context, modes []object.BucketAccessMode, access *object.BucketAccess,
+) (*object.S3BucketAccessSecret, error) {
+	s.grants++
+	if s.grantErr != nil {
+		return nil, s.grantErr
+	}
+	return s.Store.GrantBucketAccess(ctx, modes, access)
+}
+
+func (s *objectStoreWithErrors) RevokeBucketAccess(ctx context.Context, access *object.BucketAccess) error {
+	if s.revokeErr != nil {
+		return s.revokeErr
+	}
+	return s.Store.RevokeBucketAccess(ctx, access)
+}
+
+// SmartCopy returns the wrapper itself so the cache hands the same injected errors back to the code under test.
+func (s *objectStoreWithErrors) SmartCopy() interface{} {
+	return s
+}
+
+// cacheObjectStoreWithErrors caches an online fake object store with the given name and UUID and returns it.
+func cacheObjectStoreWithErrors(t *testing.T, name, storeUUID string) *objectStoreWithErrors {
+	t.Helper()
+	store := &objectStoreWithErrors{Store: fakeNamedStores(t, name)[0]}
+	store.SetCommonConfig(object.CommonConfig{
+		StoreName: name, DriverName: "fake", UUID: storeUUID, State: object.StoreStateOnline,
+	})
+	_, results, unlocker, err := db.Lock(testCtx, db.Query(db.UpsertObjectStore("", "", name)))
+	require.NoError(t, err, "locking the object store for caching must succeed")
+	results[0].ObjectStore.Upsert(store)
+	unlocker()
+	return store
+}
+
+// cacheBucket caches a bucket record that is placed on the given store UUID.
+func cacheBucket(t *testing.T, bucket *object.Bucket) {
+	t.Helper()
+	_, results, unlocker, err := db.Lock(testCtx, db.Query(db.UpsertBucket(bucket.Name, bucket.StoreUUID)))
+	require.NoError(t, err, "locking the bucket for caching must succeed")
+	results[0].Bucket.Upsert(bucket)
+	unlocker()
+}
+
+// cacheBucketAccess caches a bucket access record that is scoped to the given store UUID.
+func cacheBucketAccess(t *testing.T, access *object.BucketAccess) {
+	t.Helper()
+	_, results, unlocker, err := db.Lock(testCtx,
+		db.Query(db.UpsertBucketAccess(access.Name, access.StoreUUID)))
+	require.NoError(t, err, "locking the bucket access for caching must succeed")
+	results[0].BucketAccess.Upsert(access)
+	unlocker()
+}
+
+// TestDeleteObjectStoreConcurrentCore_Paths pins that deleting an unknown store is a no-op, that a store still
+// holding buckets or bucket accesses is marked deleting and refused, and that a driver or store failure keeps the
+// store cached.
+func TestDeleteObjectStoreConcurrentCore_Paths(t *testing.T) {
+	const storeName, storeUUID = "store1", "store-uuid1"
+
+	tests := []struct {
+		name          string
+		cacheStore    bool
+		setup         func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient)
+		assertErr     assert.ErrorAssertionFunc
+		wantState     object.StoreState
+		wantStoreGone bool
+	}{
+		{
+			name:          "unknown store is a no-op",
+			assertErr:     assert.NoError,
+			wantStoreGone: true,
+		},
+		{
+			name:       "bucket accesses block the delete",
+			cacheStore: true,
+			setup: func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient) {
+				cacheBucketAccess(t, &object.BucketAccess{Name: "access1", StoreUUID: storeUUID})
+				m.EXPECT().UpdateObjectStore(gomock.Any(), store).Return(nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsConflictError(err), "a store with bucket accesses must not be deleted")
+			},
+			wantState: object.StoreStateDeleting,
+		},
+		{
+			name:       "bucket accesses block the delete and the state cannot be saved",
+			cacheStore: true,
+			setup: func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient) {
+				cacheBucketAccess(t, &object.BucketAccess{Name: "access1", StoreUUID: storeUUID})
+				m.EXPECT().UpdateObjectStore(gomock.Any(), store).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+			wantState: object.StoreStateDeleting,
+		},
+		{
+			name:       "buckets block the delete and the state cannot be saved",
+			cacheStore: true,
+			setup: func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient) {
+				cacheBucket(t, &object.Bucket{Name: "bucket1", StoreUUID: storeUUID})
+				m.EXPECT().UpdateObjectStore(gomock.Any(), store).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+			wantState: object.StoreStateDeleting,
+		},
+		{
+			name:       "driver terminate fails",
+			cacheStore: true,
+			setup: func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient) {
+				store.terminateErr = failed
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the driver error must be returned")
+			},
+			wantState: object.StoreStateOnline,
+		},
+		{
+			name:       "store record cannot be deleted",
+			cacheStore: true,
+			setup: func(t *testing.T, store *objectStoreWithErrors, m *mockpersistentstore.MockStoreClient) {
+				m.EXPECT().DeleteObjectStore(gomock.Any(), store).Return(failed).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+			wantState: object.StoreStateOnline,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			var store *objectStoreWithErrors
+			if tt.cacheStore {
+				store = cacheObjectStoreWithErrors(t, storeName, storeUUID)
+			}
+			if tt.setup != nil {
+				tt.setup(t, store, mockStoreClient)
+			}
+
+			err := o.DeleteObjectStore(testCtx, storeName)
+
+			tt.assertErr(t, err, "unexpected DeleteObjectStore result")
+			requireCacheUnlocked(t)
+			cached, getErr := o.GetObjectStore(testCtx, storeName)
+			if tt.wantStoreGone {
+				assert.Nil(t, cached, "no store may be cached")
+				return
+			}
+			require.NoError(t, getErr, "the store must stay cached")
+			assert.Equal(t, tt.wantState, cached.State(), "unexpected cached store state")
+		})
+	}
+}
+
+// TestDeleteBucketConcurrentCore_Failures pins that a bucket stays cached when its record cannot be deleted from the
+// store, both for a never-placed bucket and after the driver delete, and that a bucket whose store is gone is
+// reported as not found.
+func TestDeleteBucketConcurrentCore_Failures(t *testing.T) {
+	const storeUUID = "store-uuid1"
+
+	tests := []struct {
+		name       string
+		bucket     *object.Bucket
+		cacheStore bool
+		wantDelete int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "never placed bucket record cannot be deleted",
+			bucket:     &object.Bucket{Name: "bucket1"},
+			wantDelete: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+		{
+			name:   "store of the bucket is gone",
+			bucket: &object.Bucket{Name: "bucket1", StoreUUID: storeUUID},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing store must be reported as not found")
+			},
+		},
+		{
+			name:       "bucket record cannot be deleted after the driver delete",
+			bucket:     &object.Bucket{Name: "bucket1", StoreUUID: storeUUID},
+			cacheStore: true,
+			wantDelete: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			if tt.cacheStore {
+				cacheObjectStoreWithErrors(t, "store1", storeUUID)
+			}
+			cacheBucket(t, tt.bucket)
+			mockStoreClient.EXPECT().DeleteBucket(gomock.Any(), tt.bucket).Return(failed).Times(tt.wantDelete)
+
+			err := o.DeleteBucket(testCtx, tt.bucket.Name)
+
+			tt.assertErr(t, err, "unexpected DeleteBucket result")
+			assert.Equal(t, tt.bucket, getBucketByNameFromCache(t, tt.bucket.Name), "the bucket must stay cached")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestRevokeBucketAccessConcurrentCore_Failures pins that an access whose store is gone is reported as not found and
+// that a driver or store failure keeps the access cached.
+func TestRevokeBucketAccessConcurrentCore_Failures(t *testing.T) {
+	const storeUUID = "store-uuid1"
+	access := &object.BucketAccess{Name: "access1", StoreUUID: storeUUID}
+
+	tests := []struct {
+		name       string
+		cacheStore bool
+		revokeErr  error
+		wantDelete int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "store of the access is gone",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing store must be reported as not found")
+			},
+		},
+		{
+			name:       "driver revoke fails",
+			cacheStore: true,
+			revokeErr:  failed,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the driver error must be returned")
+			},
+		},
+		{
+			name:       "access record cannot be deleted",
+			cacheStore: true,
+			wantDelete: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			if tt.cacheStore {
+				store := cacheObjectStoreWithErrors(t, "store1", storeUUID)
+				store.revokeErr = tt.revokeErr
+			}
+			cacheBucketAccess(t, access)
+			mockStoreClient.EXPECT().DeleteBucketAccess(gomock.Any(), access).Return(failed).Times(tt.wantDelete)
+
+			err := o.RevokeBucketAccess(testCtx, access.Name)
+
+			tt.assertErr(t, err, "unexpected RevokeBucketAccess result")
+			assert.Equal(t, access, getBucketAccessByNameFromCache(t, access.Name), "the access must stay cached")
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestGrantBucketAccessConcurrentCore_Paths pins that a grant needs at least one bucket and a cached store, that a
+// driver or store failure is returned, and that re-granting an access already cached on the same store refreshes it.
+func TestGrantBucketAccessConcurrentCore_Paths(t *testing.T) {
+	const storeUUID = "store-uuid1"
+	modes := []object.BucketAccessMode{{BucketName: "bucket1", AccessMode: object.AccessModeRead}}
+
+	tests := []struct {
+		name       string
+		modes      []object.BucketAccessMode
+		cacheStore bool
+		grantErr   error
+		cached     *object.BucketAccess
+		upsertErr  error
+		wantUpsert int
+		wantGrants int
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "no buckets requested",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "no buckets specified", "an empty request must be refused")
+			},
+		},
+		{
+			name:  "store of the bucket is gone",
+			modes: modes,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing store must be reported as not found")
+			},
+		},
+		{
+			name:       "driver grant fails",
+			modes:      modes,
+			cacheStore: true,
+			grantErr:   failed,
+			wantGrants: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the driver error must be returned")
+			},
+		},
+		{
+			name:       "access record cannot be saved",
+			modes:      modes,
+			cacheStore: true,
+			wantGrants: 1,
+			upsertErr:  failed,
+			wantUpsert: 1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+		},
+		{
+			name:       "access already cached on the same store is refreshed",
+			modes:      modes,
+			cacheStore: true,
+			cached:     &object.BucketAccess{Name: "access1", StoreUUID: storeUUID, InternalID: "internal-1"},
+			wantGrants: 1,
+			wantUpsert: 1,
+			assertErr:  assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			var store *objectStoreWithErrors
+			if tt.cacheStore {
+				store = cacheObjectStoreWithErrors(t, "store1", storeUUID)
+				store.grantErr = tt.grantErr
+				require.NoError(t, store.CreateBucket(testCtx, &object.Bucket{Name: "bucket1"}),
+					"creating the bucket on the fake store must succeed")
+			}
+			cacheBucket(t, &object.Bucket{Name: "bucket1", StoreUUID: storeUUID})
+			if tt.cached != nil {
+				cacheBucketAccess(t, tt.cached)
+			}
+			var saved *object.BucketAccess
+			mockStoreClient.EXPECT().UpsertBucketAccess(gomock.Any(), gomock.AssignableToTypeOf(saved)).DoAndReturn(
+				func(_ context.Context, access *object.BucketAccess) error {
+					saved = access
+					return tt.upsertErr
+				}).Times(tt.wantUpsert)
+
+			access, _, err := o.GrantBucketAccess(testCtx, tt.modes, "access1")
+
+			tt.assertErr(t, err, "unexpected GrantBucketAccess result")
+			if store != nil {
+				assert.Equal(t, tt.wantGrants, store.grants, "unexpected number of driver grants")
+			}
+			if tt.wantUpsert > 0 {
+				require.NotNil(t, saved, "the access record must be saved")
+				assert.Equal(t, "access1", saved.Name, "the saved access must keep its name")
+				assert.Equal(t, storeUUID, saved.StoreUUID, "the saved access must be scoped to the store")
+			}
+			if err == nil {
+				assert.Equal(t, saved, access, "the saved access must be returned")
+			}
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// SUSPECTED BUG: GrantBucketAccess creates credentials on the store before it finds the access is already cached on another store.
+// Expected: the cross-store conflict is detected before store.GrantBucketAccess, or the new grant is revoked, so no unrecorded credentials are left; the code comment says leaked object store users must be prevented.
+// Today: the driver grant runs first, then a ConflictError is returned and the new credentials on the store are never recorded or revoked.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestGrantBucketAccessConcurrentCore_SuspectedBug_CrossStoreAccessIsRefusedBeforeGrant(t *testing.T) {
+// 	o, _, _ := newStrictConcurrentOrchestrator(t)
+// 	store := cacheObjectStoreWithErrors(t, "store1", "store-uuid1")
+// 	require.NoError(t, store.CreateBucket(testCtx, &object.Bucket{Name: "bucket1"}),
+// 		"creating the bucket on the fake store must succeed")
+// 	cacheBucket(t, &object.Bucket{Name: "bucket1", StoreUUID: "store-uuid1"})
+// 	cacheBucketAccess(t, &object.BucketAccess{Name: "access1", StoreUUID: "store-uuid-other"})
+//
+// 	_, _, err := o.GrantBucketAccess(testCtx,
+// 		[]object.BucketAccessMode{{BucketName: "bucket1", AccessMode: object.AccessModeRead}}, "access1")
+//
+// 	assert.True(t, errors.IsConflictError(err), "an access on another store must be refused")
+// 	assert.Zero(t, store.grants, "no credentials may be created on store1 for a refused access")
+// }
+
+// cacheAutogrowPolicyVolume caches an autogrow policy, a fake backend and a volume that requests no policy, and
+// returns the volume.
+func cacheAutogrowPolicyVolume(t *testing.T, policyName string) *storage.Volume {
+	t.Helper()
+	policy := storage.NewAutogrowPolicy(policyName, "90", "30", "2000Gi", storage.AutogrowPolicyStateSuccess)
+	_, results, unlocker, err := db.Lock(testCtx, db.Query(db.UpsertAutogrowPolicy(policyName)))
+	require.NoError(t, err, "locking the autogrow policy must succeed")
+	results[0].AutogrowPolicy.Upsert(policy)
+	unlocker()
+	addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+	vol := &storage.Volume{
+		Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1", StorageClass: "sc1"},
+		BackendUUID: "backend-uuid1",
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{
+			Reason: models.AutogrowPolicyReasonNotConfigured,
+		},
+	}
+	addVolumesToCache(t, vol)
+	return vol
+}
+
+// TestUpdateVolumeAutogrowPolicyConcurrentCore_PublicationSync pins that an unknown volume and a failed store write
+// leave the cache unchanged, and that the publications of the volume are brought in line with the new policy:
+// one out-of-date publication is written synchronously, several are written in the background, and publications
+// that are already current are not written.
+func TestUpdateVolumeAutogrowPolicyConcurrentCore_PublicationSync(t *testing.T) {
+	const policyName = "policy-new"
+	inSync := func(node string) *models.VolumePublication {
+		return &models.VolumePublication{
+			Name: "vol1." + node, VolumeName: "vol1", NodeName: node, StorageClass: "sc1",
+			BackendUUID: "backend-uuid1", AutogrowPolicy: policyName,
+			Labels: map[string]string{config.TridentNodeNameLabel: node},
+		}
+	}
+	stale := func(node string) *models.VolumePublication {
+		return &models.VolumePublication{Name: "vol1." + node, VolumeName: "vol1", NodeName: node}
+	}
+
+	tests := []struct {
+		name         string
+		skipVolume   bool
+		updateVolErr error
+		wantUpdate   int
+		vps          []*models.VolumePublication
+		updateVPErr  error
+		wantVPWrites int
+		assertErr    assert.ErrorAssertionFunc
+		wantPolicy   string
+	}{
+		{
+			name:       "volume not found",
+			skipVolume: true,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an unknown volume must be reported as not found")
+			},
+		},
+		{
+			name:         "volume cannot be saved",
+			updateVolErr: failed,
+			wantUpdate:   1,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, failed, "the store error must be returned")
+			},
+			wantPolicy: "",
+		},
+		{
+			name:       "publication already current is not written",
+			wantUpdate: 1,
+			vps:        []*models.VolumePublication{inSync("node1")},
+			assertErr:  assert.NoError,
+			wantPolicy: policyName,
+		},
+		{
+			name:         "one stale publication is written synchronously",
+			wantUpdate:   1,
+			vps:          []*models.VolumePublication{stale("node1")},
+			wantVPWrites: 1,
+			assertErr:    assert.NoError,
+			wantPolicy:   policyName,
+		},
+		{
+			name:         "failed publication write is not returned",
+			wantUpdate:   1,
+			vps:          []*models.VolumePublication{stale("node1")},
+			updateVPErr:  failed,
+			wantVPWrites: 1,
+			assertErr:    assert.NoError,
+			wantPolicy:   policyName,
+		},
+		{
+			name:         "several stale publications are written in the background",
+			wantUpdate:   1,
+			vps:          []*models.VolumePublication{stale("node1"), stale("node2")},
+			wantVPWrites: 2,
+			assertErr:    assert.NoError,
+			wantPolicy:   policyName,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prevLimiter := vpSyncRateLimiter
+			t.Cleanup(func() { vpSyncRateLimiter = prevLimiter })
+			vpSyncRateLimiter = rate.NewLimiter(rate.Inf, 1)
+			o, mockStoreClient, _ := newStrictConcurrentOrchestrator(t)
+			if tt.skipVolume {
+				addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+			} else {
+				cacheAutogrowPolicyVolume(t, policyName)
+			}
+			addVolumePublicationsToCache(t, tt.vps...)
+
+			mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), gomock.AssignableToTypeOf(&storage.Volume{})).DoAndReturn(
+				func(_ context.Context, v *storage.Volume) error {
+					assert.Equal(t, policyName, v.Config.RequestedAutogrowPolicy, "the requested policy must be saved")
+					return tt.updateVolErr
+				}).Times(tt.wantUpdate)
+			written := make(chan *models.VolumePublication, len(tt.vps))
+			mockStoreClient.EXPECT().UpdateVolumePublication(gomock.Any(),
+				gomock.AssignableToTypeOf(&models.VolumePublication{})).DoAndReturn(
+				func(_ context.Context, vp *models.VolumePublication) error {
+					written <- vp
+					return tt.updateVPErr
+				}).Times(tt.wantVPWrites)
+
+			err := o.UpdateVolumeAutogrowPolicy(testCtx, "vol1", policyName)
+
+			tt.assertErr(t, err, "unexpected UpdateVolumeAutogrowPolicy result")
+			for i := 0; i < tt.wantVPWrites; i++ {
+				select {
+				case vp := <-written:
+					assert.Equal(t, policyName, vp.AutogrowPolicy, "the written publication must carry the new policy")
+					assert.Equal(t, "sc1", vp.StorageClass, "the written publication must carry the storage class")
+				case <-time.After(cacheUnlockTimeout):
+					require.FailNow(t, "a stale publication was not written")
+				}
+			}
+			for _, vp := range tt.vps {
+				cached := getVolumePublicationByIDFromCache(t, vp.VolumeName, vp.NodeName)
+				require.NotNil(t, cached, "the publication must stay cached")
+				assert.Equal(t, policyName, cached.AutogrowPolicy, "the cached publication must carry the new policy")
+			}
+			if !tt.skipVolume {
+				vol := getVolumeByNameFromCache(t, "vol1")
+				require.NotNil(t, vol, "the volume must stay cached")
+				assert.Equal(t, tt.wantPolicy, vol.Config.RequestedAutogrowPolicy, "unexpected cached requested policy")
+			}
+			requireCacheUnlocked(t)
+		})
+	}
+}
+
+// TestSyncVolumePublicationsConcurrentCore_RateLimitedContextCancelled pins that a publication sync throttled by the
+// rate limiter gives up without writing when its context is cancelled, whether before or while it waits.
+func TestSyncVolumePublicationsConcurrentCore_RateLimitedContextCancelled(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "context already cancelled", ctx: cancelled},
+		{name: "context cancelled while waiting", ctx: &cancelAfterFirstCheckCtx{Context: cancelled}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prevLimiter := vpSyncRateLimiter
+			t.Cleanup(func() { vpSyncRateLimiter = prevLimiter })
+			vpSyncRateLimiter = rate.NewLimiter(0, 0)
+			o, _, _ := newStrictConcurrentOrchestrator(t)
+			vp := &models.VolumePublication{Name: "vol1.node1", VolumeName: "vol1", NodeName: "node1"}
+			addVolumePublicationsToCache(t, vp)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				o.SyncVolumePublications(tt.ctx, []*models.VolumePublication{vp})
+			}()
+			select {
+			case <-done:
+			case <-time.After(cacheUnlockTimeout):
+				require.FailNow(t, "a cancelled sync must not wait for the rate limiter")
+			}
+
+			assert.Equal(t, vp, getVolumePublicationByIDFromCache(t, "vol1", "node1"),
+				"the cached publication must be unchanged")
+		})
+	}
+}
+
+// TestConcurrentCore_BackgroundStepsExpiredContextChangeNothing pins that the clean-up and re-evaluation steps that
+// return no error give up at their first cache lock when the context has expired: they change no cached object,
+// make no store call, and leave no cache lock held.
+func TestConcurrentCore_BackgroundStepsExpiredContextChangeNothing(t *testing.T) {
+	policyVolume := func() *storage.Volume {
+		return &storage.Volume{
+			Config: &storage.VolumeConfig{
+				Name: "vol1", InternalName: "trident_vol1", RequestedAutogrowPolicy: "policy1",
+			},
+			BackendUUID:       "backend-uuid1",
+			EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "policy1"},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		setup  func(t *testing.T, mockCtrl *gomock.Controller)
+		step   func(o *ConcurrentTridentOrchestrator, ctx context.Context)
+		verify func(t *testing.T, o *ConcurrentTridentOrchestrator)
+	}{
+		{
+			name: "RebuildStorageClassPoolMap",
+			setup: func(t *testing.T, _ *gomock.Controller) {
+				addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+				addStorageClassesToCache(t, getFakeStorageClass("sc1"))
+			},
+			step: func(o *ConcurrentTridentOrchestrator, ctx context.Context) { o.RebuildStorageClassPoolMap(ctx) },
+			verify: func(t *testing.T, o *ConcurrentTridentOrchestrator) {
+				assert.Equal(t, storageclass.NewPoolMap(), o.GetStorageClassPoolMap(),
+					"the pool map must not be rebuilt without the cache lock")
+			},
+		},
+		{
+			name: "cleanupDeletingBackends",
+			setup: func(t *testing.T, _ *gomock.Controller) {
+				backend := getFakeBackend("backend1", "backend-uuid1", nil)
+				backend.SetState(storage.Deleting)
+				addBackendsToCache(t, backend)
+			},
+			step: func(o *ConcurrentTridentOrchestrator, ctx context.Context) { o.cleanupDeletingBackends(ctx) },
+			verify: func(t *testing.T, _ *ConcurrentTridentOrchestrator) {
+				assert.NotNil(t, getBackendByUuidFromCache(t, "backend-uuid1"), "the deleting backend must stay cached")
+			},
+		},
+		{
+			name:  "invalidateVolumesForPolicy",
+			setup: func(t *testing.T, _ *gomock.Controller) { addVolumesToCache(t, policyVolume()) },
+			step: func(o *ConcurrentTridentOrchestrator, ctx context.Context) {
+				o.invalidateVolumesForPolicy(ctx, "policy1")
+			},
+			verify: func(t *testing.T, _ *ConcurrentTridentOrchestrator) {
+				assert.Equal(t, policyVolume(), getVolumeByNameFromCache(t, "vol1"), "the volume must be unchanged")
+			},
+		},
+		{
+			name:  "reevaluateVolumesForPolicy",
+			setup: func(t *testing.T, _ *gomock.Controller) { addVolumesToCache(t, policyVolume()) },
+			step: func(o *ConcurrentTridentOrchestrator, ctx context.Context) {
+				o.reevaluateVolumesForPolicy(ctx, "policy1")
+			},
+			verify: func(t *testing.T, _ *ConcurrentTridentOrchestrator) {
+				assert.Equal(t, policyVolume(), getVolumeByNameFromCache(t, "vol1"), "the volume must be unchanged")
+			},
+		},
+		{
+			name: "deleteCloneSnapshots",
+			setup: func(t *testing.T, mockCtrl *gomock.Controller) {
+				addBackendsToCache(t, getMockBackend(mockCtrl, "backend1", "backend-uuid1"))
+			},
+			step: func(o *ConcurrentTridentOrchestrator, ctx context.Context) {
+				o.deleteCloneSnapshots(ctx, "backend-uuid1", "snap1", "snapshot-internal1")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, _, mockCtrl := newStrictConcurrentOrchestrator(t)
+			tt.setup(t, mockCtrl)
+
+			tt.step(o, expiredCtx)
+
+			requireCacheUnlocked(t)
+			if tt.verify != nil {
+				tt.verify(t, o)
+			}
+		})
+	}
+}
+
+// cancelAfterChecksCtx reports no error for its first allowed Err() calls and context.Canceled after that, so
+// the first allowed cache locks of a call succeed and every later one sees a cancelled request.
+type cancelAfterChecksCtx struct {
+	context.Context
+	allowed int32
+	checks  atomic.Int32
+}
+
+func (c *cancelAfterChecksCtx) Err() error {
+	if c.checks.Add(1) > c.allowed {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestConcurrentCore_ContextCancelledBetweenLocks pins that a request cancelled after its first cache locks stops
+// at the next lock with the cancellation (or, where the result is only informational, with an empty result),
+// makes no store or backend call after that point, and leaves no cache lock held.
+func TestConcurrentCore_ContextCancelledBetweenLocks(t *testing.T) {
+	canceledErr := func(t assert.TestingT, err error, _ ...interface{}) bool {
+		return assert.ErrorContains(t, err, context.Canceled.Error(), "the cancellation must be returned")
+	}
+	cacheVolume := func(t *testing.T) {
+		addVolumesToCache(t, &storage.Volume{
+			Config:      &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1", Size: "1073741824"},
+			BackendUUID: "backend-uuid1",
+			State:       storage.VolumeStateOnline,
+		})
+	}
+	cacheSubordinate := func(t *testing.T) {
+		addSubordinateVolumesToCache(t, &storage.Volume{
+			Config: &storage.VolumeConfig{
+				Name: "subvol1", InternalName: "trident_subvol1", ShareSourceVolume: "vol1", Size: "1073741824",
+			},
+			BackendUUID: "backend-uuid1",
+			State:       storage.VolumeStateSubordinate,
+		})
+	}
+	cachePolicy := func(t *testing.T) {
+		policy := storage.NewAutogrowPolicy("policy1", "90", "30", "2000Gi", storage.AutogrowPolicyStateSuccess)
+		_, results, unlocker, err := db.Lock(testCtx, db.Query(db.UpsertAutogrowPolicy("policy1")))
+		require.NoError(t, err, "locking the autogrow policy must succeed")
+		results[0].AutogrowPolicy.Upsert(policy)
+		unlocker()
+	}
+	deletingBackend := func(t *testing.T) {
+		backend := getFakeBackend("backend1", "backend-uuid1", nil)
+		backend.SetState(storage.Deleting)
+		addBackendsToCache(t, backend)
+	}
+
+	tests := []struct {
+		name      string
+		allowed   int32
+		csi       bool
+		setup     func(t *testing.T, mockCtrl *gomock.Controller, m *mockpersistentstore.MockStoreClient)
+		call      func(o *ConcurrentTridentOrchestrator, ctx context.Context) error
+		assertErr assert.ErrorAssertionFunc
+		verify    func(t *testing.T)
+	}{
+		{
+			name:    "GetSubordinateSourceVolume",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheSubordinate(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				_, err := o.GetSubordinateSourceVolume(ctx, "subvol1")
+				return err
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "ReadSnapshotsForVolume",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheVolume(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				_, err := o.ReadSnapshotsForVolume(ctx, "vol1")
+				return err
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "RestoreSnapshot",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheVolume(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.RestoreSnapshot(ctx, "vol1", "snap1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "GetCHAP",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheVolume(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				_, err := o.GetCHAP(ctx, "vol1", "node1")
+				return err
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "UpdateMirror",
+			allowed: 1,
+			setup: func(t *testing.T, mockCtrl *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+				mockBackend.EXPECT().CanMirror().Return(true).Times(1)
+				addBackendsToCache(t, mockBackend)
+				cacheVolume(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.UpdateMirror(ctx, "vol1", "snap1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "GetAutogrowPolicy lists no volumes",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				policy, err := o.GetAutogrowPolicy(ctx, "policy1")
+				if err == nil {
+					assert.Empty(t, policy.Volumes, "no volumes can be listed after the cancellation")
+				}
+				return err
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "ListAutogrowPolicies lists no volumes",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				policies, err := o.ListAutogrowPolicies(ctx)
+				if err == nil {
+					require.Len(t, policies, 1, "the cached policy must be listed")
+					assert.Empty(t, policies[0].Volumes, "no volumes can be listed after the cancellation")
+				}
+				return err
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "UpdateAutogrowPolicy lists no volumes",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				policy, err := o.UpdateAutogrowPolicy(ctx, &storage.AutogrowPolicyConfig{
+					Name: "policy1", UsedThreshold: "80", GrowthAmount: "20", State: storage.AutogrowPolicyStateSuccess,
+				})
+				if err == nil {
+					assert.Empty(t, policy.Volumes, "no volumes can be listed after the cancellation")
+				}
+				return err
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "AddAutogrowPolicy lists no volumes",
+			allowed: 1,
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				policy, err := o.AddAutogrowPolicy(ctx, &storage.AutogrowPolicyConfig{
+					Name: "policy1", UsedThreshold: "80", GrowthAmount: "20", State: storage.AutogrowPolicyStateSuccess,
+				})
+				if err == nil {
+					assert.Empty(t, policy.Volumes, "no volumes can be listed after the cancellation")
+				}
+				return err
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "DeleteAutogrowPolicy stops before listing volumes",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.DeleteAutogrowPolicy(ctx, "policy1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "DeleteAutogrowPolicy stops before marking a used policy deleting",
+			allowed: 2,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+				addVolumesToCache(t, &storage.Volume{
+					Config:            &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"},
+					BackendUUID:       "backend-uuid1",
+					EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "policy1"},
+				})
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.DeleteAutogrowPolicy(ctx, "policy1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "DeleteAutogrowPolicy stops before deleting an unused policy",
+			allowed: 2,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.DeleteAutogrowPolicy(ctx, "policy1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "UpdateVolumeAutogrowPolicy stops before locking the volume",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheVolume(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.UpdateVolumeAutogrowPolicy(ctx, "vol1", "policy1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "UpdateVolumeAutogrowPolicy stops before syncing publications",
+			allowed: 2,
+			setup: func(t *testing.T, _ *gomock.Controller, m *mockpersistentstore.MockStoreClient) {
+				cachePolicy(t)
+				cacheVolume(t)
+				m.EXPECT().UpdateVolume(gomock.Any(), gomock.AssignableToTypeOf(&storage.Volume{})).Return(nil).Times(1)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.UpdateVolumeAutogrowPolicy(ctx, "vol1", "policy1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "invalidateAllBackendNodeAccess",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.invalidateAllBackendNodeAccess(ctx)
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "reconcileNodeAccessOnAllBackends",
+			allowed: 1,
+			csi:     true,
+			setup: func(t *testing.T, mockCtrl *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				addBackendsToCache(t, getMockBackend(mockCtrl, "backend1", "backend-uuid1"))
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.reconcileNodeAccessOnAllBackends(ctx)
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "cleanupDeletingBackends keeps the backend",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				deletingBackend(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				o.cleanupDeletingBackends(ctx)
+				return nil
+			},
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				assert.NotNil(t, getBackendByUuidFromCache(t, "backend-uuid1"), "the backend must stay cached")
+			},
+		},
+		{
+			name:    "cleanupDeletingBackend keeps the backend",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				deletingBackend(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.cleanupDeletingBackend(ctx, "backend-uuid1")
+			},
+			assertErr: canceledErr,
+			verify: func(t *testing.T) {
+				assert.NotNil(t, getBackendByUuidFromCache(t, "backend-uuid1"), "the backend must stay cached")
+			},
+		},
+		{
+			name:    "resizeSubordinateVolume",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				cacheVolume(t)
+				cacheSubordinate(t)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.resizeSubordinateVolume(ctx, "subvol1", "2Gi")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "reconcileBackendState",
+			allowed: 1,
+			setup: func(t *testing.T, mockCtrl *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				mockBackend := getMockBackend(mockCtrl, "backend1", "backend-uuid1")
+				mockBackend.EXPECT().CanGetState().Return(true).Times(1)
+				mockBackend.EXPECT().GetBackendState(gomock.Any()).
+					Return("pools changed", roaring.BitmapOf(storage.BackendStatePoolsChange)).Times(1)
+				addBackendsToCache(t, mockBackend)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.reconcileBackendState(ctx, "backend-uuid1")
+			},
+			assertErr: canceledErr,
+		},
+		{
+			name:    "ReloadVolumes skips a backend it cannot lock",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, m *mockpersistentstore.MockStoreClient) {
+				restoreDriverContextOnCleanup(t)
+				config.CurrentDriverContext = config.ContextDocker
+				addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+				m.EXPECT().GetVolumes(gomock.Any()).Return(nil, nil).Times(1)
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				return o.ReloadVolumes(ctx)
+			},
+			assertErr: assert.NoError,
+			verify: func(t *testing.T) {
+				assert.NotNil(t, getBackendByUuidFromCache(t, "backend-uuid1"), "the backend must stay cached")
+			},
+		},
+		{
+			name:    "reloadVolumesCleanup cannot restore a volume",
+			allowed: 1,
+			setup: func(t *testing.T, _ *gomock.Controller, _ *mockpersistentstore.MockStoreClient) {
+				addBackendsToCache(t, getFakeBackend("backend1", "backend-uuid1", nil))
+			},
+			call: func(o *ConcurrentTridentOrchestrator, ctx context.Context) error {
+				saved := &sync.Map{}
+				saved.Store("vol1", &storage.Volume{
+					Config: &storage.VolumeConfig{Name: "vol1", InternalName: "trident_vol1"}, BackendUUID: "backend-uuid1",
+				})
+				backends := []storage.Backend{getBackendByUuidFromCache(t, "backend-uuid1")}
+				return o.reloadVolumesCleanup(ctx, failed, backends, map[string]*sync.Map{"backend1": saved})
+			},
+			assertErr: canceledErr,
+			verify: func(t *testing.T) {
+				assert.Nil(t, getVolumeByNameFromCache(t, "vol1"), "a volume that could not be locked is not restored")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.csi {
+				restoreDriverContextOnCleanup(t)
+				config.CurrentDriverContext = config.ContextCSI
+			}
+			o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+			if tt.setup != nil {
+				tt.setup(t, mockCtrl, mockStoreClient)
+			}
+			ctx := &cancelAfterChecksCtx{Context: testCtx, allowed: tt.allowed}
+
+			err := tt.call(o, ctx)
+
+			tt.assertErr(t, err, "unexpected result after the cancellation")
+			requireCacheUnlocked(t)
+			if tt.verify != nil {
+				tt.verify(t)
+			}
+		})
+	}
 }

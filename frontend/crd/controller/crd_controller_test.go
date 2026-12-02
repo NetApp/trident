@@ -17,7 +17,9 @@ import (
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -30,15 +32,19 @@ import (
 	. "github.com/netapp/trident/logging"
 	mockcore "github.com/netapp/trident/mocks/mock_core"
 	mockindexers "github.com/netapp/trident/mocks/mock_frontend/crd/controller/indexers"
+	mockindexer "github.com/netapp/trident/mocks/mock_frontend/crd/controller/indexers/indexer"
 	mockk8s "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_controller_helpers/mock_kubernetes_helper"
 	persistentstore "github.com/netapp/trident/persistent_store"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
+	tridentlisters "github.com/netapp/trident/persistent_store/crd/client/listers/netapp/v1"
+	"github.com/netapp/trident/pkg/collection"
 	"github.com/netapp/trident/storage"
 	fakeStorage "github.com/netapp/trident/storage/fake"
 	drivers "github.com/netapp/trident/storage_drivers"
 	"github.com/netapp/trident/storage_drivers/fake"
 	testutils2 "github.com/netapp/trident/storage_drivers/fake/test_utils"
 	"github.com/netapp/trident/utils/errors"
+	"github.com/netapp/trident/utils/models"
 )
 
 var (
@@ -3105,4 +3111,506 @@ func TestAddEventToWorkqueue_TAGRI_GoesToTagriWorkqueue(t *testing.T) {
 
 	assert.Equal(t, 1, controller.tagriWorkqueue.Len(), "TAGRI event should be in tagriWorkqueue")
 	assert.Equal(t, 0, controller.workqueue.Len(), "TAGRI event should not be in main workqueue")
+}
+
+// newRecordingWorkqueue swaps queue for a recording wrapper around it and returns the wrapper.
+func newRecordingWorkqueue(queue *workqueue.RateLimitingInterface) *fakeTagriQueue {
+	recorder := &fakeTagriQueue{inner: *queue}
+	*queue = recorder
+	return recorder
+}
+
+// TestProcessNextWorkItem_RequeuePolicyByHandlerError pins how processNextWorkItem treats each kind of handler
+// result: success and permanent errors are forgotten, deferred and incomplete errors are requeued as a retry
+// (rate limited, after a duration, or immediately), and any other error leaves the item out of the queue.
+func TestProcessNextWorkItem_RequeuePolicyByHandlerError(t *testing.T) {
+	nodeCR := &tridentv1.TridentNode{ObjectMeta: metav1.ObjectMeta{Name: "worker-2", Namespace: "trident"}}
+	reqCtx := GenerateRequestContext(context.Background(), "", ContextSourceCRD, WorkflowCRReconcile, LogLayerCRDFrontend)
+	item := KeyItem{key: "trident/worker-2", event: EventUpdate, ctx: reqCtx, objectType: ObjectTypeTridentNode}
+	retry := item
+	retry.isRetry = true
+
+	tests := []struct {
+		name            string
+		handlerErr      error
+		wantForget      []interface{}
+		wantAdd         []interface{}
+		wantRateLimited []interface{}
+		wantAddAfter    time.Duration
+		wantQueueLen    int
+	}{
+		{name: "success is forgotten", handlerErr: nil, wantForget: []interface{}{item}},
+		{
+			name:       "unsupported configuration is forgotten without a retry",
+			handlerErr: errors.UnsupportedConfigError("bad node config"),
+			wantForget: []interface{}{item},
+		},
+		{
+			name:       "unlicensed workflow is forgotten without a retry",
+			handlerErr: errors.UnlicensedError("requires a license"),
+			wantForget: []interface{}{item},
+		},
+		{
+			name:         "deferred with a duration is requeued after that duration",
+			handlerErr:   errors.ReconcileDeferredWithDuration(45*time.Second, "wait for node"),
+			wantAddAfter: 45 * time.Second,
+		},
+		{
+			name:         "deferred with a zero duration is requeued immediately",
+			handlerErr:   errors.ReconcileDeferredWithDuration(0, "wait for node"),
+			wantAdd:      []interface{}{retry},
+			wantQueueLen: 1,
+		},
+		{
+			name:            "deferred is requeued rate limited",
+			handlerErr:      errors.ReconcileDeferredError("node not ready"),
+			wantRateLimited: []interface{}{retry},
+		},
+		{
+			name:         "incomplete is requeued immediately",
+			handlerErr:   errors.ReconcileIncompleteError("more work to do"),
+			wantAdd:      []interface{}{retry},
+			wantQueueLen: 1,
+		},
+		{name: "other errors are neither forgotten nor requeued", handlerErr: fmt.Errorf("unexpected failure")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, orchestrator := setupBackendConfigTest(t)
+			controller.nodesLister = newTridentNodeLister(t, nodeCR)
+			reconciler := &fakeNodeReconcilerFrontend{reconcileErr: tt.handlerErr}
+			orchestrator.EXPECT().GetFrontend(reqCtx, controllerhelpers.KubernetesHelper).Return(reconciler, nil).Times(1)
+			queue := newRecordingWorkqueue(&controller.workqueue)
+			queue.inner.Add(item)
+
+			assert.True(t, controller.processNextWorkItem(), "the worker must keep running after any handler result")
+
+			assert.Len(t, reconciler.reconciled, 1, "the work item must reach its handler exactly once")
+			assert.Equal(t, tt.wantForget, queue.ForgetCalls, "only success and permanent errors may be forgotten")
+			assert.Equal(t, tt.wantAdd, queue.AddCalls, "only immediate retries may be added back")
+			assert.Equal(t, tt.wantRateLimited, queue.AddRateLimitedCalls, "only deferred errors may be rate limited")
+			if tt.wantAddAfter > 0 {
+				require.Len(t, queue.AddAfterCalls, 1, "a deferred duration must schedule one delayed retry")
+				assert.Equal(t, retry, queue.AddAfterCalls[0].Item, "the delayed retry must be marked as a retry")
+				assert.Equal(t, tt.wantAddAfter, queue.AddAfterCalls[0].D, "the retry must wait the deferred duration")
+			} else {
+				assert.Empty(t, queue.AddAfterCalls, "no delayed retry may be scheduled")
+			}
+			assert.Equal(t, tt.wantQueueLen, controller.workqueue.Len(), "the queue must hold only immediate retries")
+		})
+	}
+}
+
+// TestProcessNextWorkItem_DispatchesEveryObjectType pins that every CR kind the controller watches is routed to
+// its handler instead of being rejected as an unknown object type: a missing CR is forgotten by most handlers,
+// action CRs that are gone are dropped with an error, and a volume move waits for the attachment cache.
+func TestProcessNextWorkItem_DispatchesEveryObjectType(t *testing.T) {
+	reqCtx := GenerateRequestContext(context.Background(), "", ContextSourceCRD, WorkflowCRReconcile, LogLayerCRDFrontend)
+
+	type outcome int
+	const (
+		forgotten outcome = iota
+		dropped
+		rateLimited
+	)
+
+	waitForVACache := func(synced bool) func(*TridentCrdController, *gomock.Controller) {
+		return func(c *TridentCrdController, mockCtrl *gomock.Controller) {
+			mockIdxs := mockindexers.NewMockIndexers(mockCtrl)
+			mockVaIdx := mockindexer.NewMockVolumeAttachmentIndexer(mockCtrl)
+			mockIdxs.EXPECT().VolumeAttachmentIndexer().Return(mockVaIdx).Times(1)
+			mockVaIdx.EXPECT().WaitForCacheSync(reqCtx).Return(synced).Times(1)
+			c.indexers = mockIdxs
+		}
+	}
+
+	tests := []struct {
+		objectType ObjectType
+		setup      func(*TridentCrdController, *gomock.Controller)
+		want       outcome
+	}{
+		{objectType: ObjectTypeTridentBackend, want: forgotten},
+		{objectType: ObjectTypeSecret, want: forgotten},
+		{objectType: ObjectTypeTridentBackendConfig, want: forgotten},
+		{objectType: ObjectTypeTridentObjectStore, want: forgotten},
+		{objectType: ObjectTypeTridentMirrorRelationship, want: forgotten},
+		{objectType: ObjectTypeTridentActionMirrorUpdate, want: dropped},
+		{objectType: ObjectTypeTridentSnapshotInfo, want: forgotten},
+		{objectType: ObjectTypeTridentActionSnapshotRestore, want: dropped},
+		{objectType: ObjectTypeTridentNode, want: forgotten},
+		{objectType: ObjectTypeTridentNodeRemediation, setup: waitForVACache(true), want: dropped},
+		{objectType: ObjectTypeTridentAutogrowPolicy, want: forgotten},
+		{objectType: ObjectTypeTridentVolumeMove, setup: waitForVACache(false), want: rateLimited},
+		{objectType: ObjectTypeTridentVolume, want: forgotten},
+	}
+
+	for _, tt := range tests {
+		t.Run(string(tt.objectType), func(t *testing.T) {
+			controller, mockCtrl, _ := setupBackendConfigTest(t)
+			if tt.setup != nil {
+				tt.setup(controller, mockCtrl)
+			}
+			queue := newRecordingWorkqueue(&controller.workqueue)
+			item := KeyItem{key: "trident/missing-cr", event: EventAdd, ctx: reqCtx, objectType: tt.objectType}
+			queue.inner.Add(item)
+
+			assert.True(t, controller.processNextWorkItem(), "the worker must keep running")
+
+			switch tt.want {
+			case forgotten:
+				assert.Equal(t, []interface{}{item}, queue.ForgetCalls, "a known type whose CR is gone must be forgotten")
+				assert.Empty(t, queue.AddRateLimitedCalls, "a forgotten item must not be retried")
+			case dropped:
+				assert.Empty(t, queue.ForgetCalls, "a handler error must not be treated as success")
+				assert.Empty(t, queue.AddRateLimitedCalls, "a gone action CR must not be retried")
+			case rateLimited:
+				retry := item
+				retry.isRetry = true
+				assert.Empty(t, queue.ForgetCalls, "a deferred item must not be forgotten")
+				assert.Equal(t, []interface{}{retry}, queue.AddRateLimitedCalls, "a deferred item must be retried")
+			}
+			assert.Empty(t, queue.AddCalls, "no immediate retry may be queued")
+		})
+	}
+}
+
+// TestUpdateCRHandler_TypeChecksAndVolumeMoveStatus pins that updateCRHandler ignores objects that are not
+// Trident CRs, queues a TridentVolumeMove whose status changed without a generation bump, and ignores a
+// TridentVolumeMove whose status did not change.
+func TestUpdateCRHandler_TypeChecksAndVolumeMoveStatus(t *testing.T) {
+	tvm := func(state models.VolumeMoveState) *tridentv1.TridentVolumeMove {
+		return &tridentv1.TridentVolumeMove{
+			ObjectMeta: metav1.ObjectMeta{Name: "move-vol1", Namespace: "trident", Generation: 3},
+			Status:     tridentv1.TridentVolumeMoveStatus{State: state},
+		}
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "trident"}}
+
+	tests := []struct {
+		name      string
+		old, new  interface{}
+		wantQueue bool
+	}{
+		{name: "old object is not a Trident CR", old: pod, new: tvm(models.VolumeMoveStateNodeStaging)},
+		{name: "new object is not a Trident CR", old: tvm(models.VolumeMoveStatePending), new: pod},
+		{
+			name:      "volume move status changed at the same generation",
+			old:       tvm(models.VolumeMoveStateControllerStaging),
+			new:       tvm(models.VolumeMoveStateNodeStaging),
+			wantQueue: true,
+		},
+		{
+			name: "volume move status unchanged at the same generation",
+			old:  tvm(models.VolumeMoveStateNodeStaging),
+			new:  tvm(models.VolumeMoveStateNodeStaging),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+
+			controller.updateCRHandler(tt.old, tt.new)
+
+			if !tt.wantQueue {
+				assert.Equal(t, 0, controller.workqueue.Len(), "the update must not queue any work")
+				return
+			}
+			require.Equal(t, 1, controller.workqueue.Len(), "the status change must queue one work item")
+			obj, shutdown := controller.workqueue.Get()
+			require.False(t, shutdown, "the queue must not be shut down")
+			keyItem, ok := obj.(KeyItem)
+			require.True(t, ok, "the queued item must be a KeyItem")
+			assert.Equal(t, "trident/move-vol1", keyItem.key, "the key must name the volume move")
+			assert.Equal(t, EventUpdate, keyItem.event, "a status change must be queued as an update")
+			assert.Equal(t, ObjectTypeTridentVolumeMove, keyItem.objectType, "the key must carry the CR kind")
+		})
+	}
+}
+
+// finalizerCRKind describes one Trident CR kind whose finalizers removeFinalizers manages.
+type finalizerCRKind struct {
+	resource string
+	newCR    func(meta metav1.ObjectMeta) runtime.Object
+}
+
+func finalizerCRKinds() []finalizerCRKind {
+	return []finalizerCRKind{
+		{"tridentnodes", func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentNode{ObjectMeta: m} }},
+		{"tridentstorageclasses", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentStorageClass{ObjectMeta: m}
+		}},
+		{"tridenttransactions", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentTransaction{ObjectMeta: m}
+		}},
+		{"tridentversions", func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentVersion{ObjectMeta: m} }},
+		{"tridentvolumes", func(m metav1.ObjectMeta) runtime.Object { return &tridentv1.TridentVolume{ObjectMeta: m} }},
+		{"tridentvolumepublications", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentVolumePublication{ObjectMeta: m}
+		}},
+		{"tridentsnapshots", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentSnapshot{ObjectMeta: m}
+		}},
+		{"tridentmirrorrelationships", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentMirrorRelationship{ObjectMeta: m}
+		}},
+		{"tridentsnapshotinfos", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentSnapshotInfo{ObjectMeta: m}
+		}},
+		{"tridentnoderemediations", func(m metav1.ObjectMeta) runtime.Object {
+			return &tridentv1.TridentNodeRemediation{ObjectMeta: m}
+		}},
+	}
+}
+
+// countActions returns how many actions with verb on resource the fake clientset recorded.
+func countActions(client *Clientset, verb, resource string) int {
+	count := 0
+	for _, action := range client.Actions() {
+		if action.GetVerb() == verb && action.GetResource().Resource == resource {
+			count++
+		}
+	}
+	return count
+}
+
+// TestRemoveFinalizers_PerKind pins, for every Trident CR kind, that removeFinalizers drops the Trident finalizer
+// from a CR being deleted (so the API server can delete it) or when forced, leaves a live CR and a CR without
+// the finalizer untouched, and returns the error when the update fails.
+func TestRemoveFinalizers_PerKind(t *testing.T) {
+	const (
+		crNamespace = "trident"
+		crName      = "cr-with-finalizer"
+	)
+	updateFailed := fmt.Errorf("etcd unavailable")
+
+	type scenario struct {
+		name          string
+		deleting      bool
+		force         bool
+		finalizers    []string
+		failUpdate    bool
+		wantUpdates   int
+		wantGone      bool
+		wantFinalizer bool
+		assertErr     assert.ErrorAssertionFunc
+	}
+	scenarios := []scenario{
+		{
+			name: "deleting CR loses its finalizer and is deleted", deleting: true,
+			finalizers: []string{tridentv1.TridentFinalizerName}, wantUpdates: 1, wantGone: true, assertErr: assert.NoError,
+		},
+		{
+			name: "forced removal on a live CR drops the finalizer", force: true,
+			finalizers: []string{tridentv1.TridentFinalizerName}, wantUpdates: 1, assertErr: assert.NoError,
+		},
+		{
+			name:       "live CR keeps its finalizer",
+			finalizers: []string{tridentv1.TridentFinalizerName}, wantFinalizer: true, assertErr: assert.NoError,
+		},
+		{
+			name: "forced removal without a Trident finalizer makes no update", force: true,
+			finalizers: []string{"example.com/other"}, assertErr: assert.NoError,
+		},
+		{
+			name: "update failure is returned", deleting: true, failUpdate: true,
+			finalizers: []string{tridentv1.TridentFinalizerName}, wantUpdates: 1, wantFinalizer: true,
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorContains(t, err, updateFailed.Error(), msgAndArgs...)
+			},
+		},
+	}
+
+	for _, kind := range finalizerCRKinds() {
+		for _, sc := range scenarios {
+			t.Run(kind.resource+"/"+sc.name, func(t *testing.T) {
+				controller, _, _ := setupBackendConfigTest(t)
+				crdClient := controller.crdClientset.(*Clientset)
+				gvr := tridentv1.SchemeGroupVersion.WithResource(kind.resource)
+				require.NoError(t, crdClient.Tracker().Add(kind.newCR(metav1.ObjectMeta{
+					Name: crName, Namespace: crNamespace, Finalizers: sc.finalizers,
+				})), "the CR must be seeded")
+				if sc.deleting {
+					require.NoError(t, crdClient.Tracker().Delete(gvr, crNamespace, crName), "the CR must be marked deleted")
+				}
+				obj, err := crdClient.Tracker().Get(gvr, crNamespace, crName)
+				require.NoError(t, err, "the seeded CR must be readable")
+				if sc.failUpdate {
+					crdClient.PrependReactor("update", kind.resource, func(ktesting.Action) (bool, runtime.Object, error) {
+						return true, nil, updateFailed
+					})
+				}
+
+				err = controller.removeFinalizers(ctx(), obj, sc.force)
+
+				sc.assertErr(t, err, "removeFinalizers must report the update outcome")
+				assert.Equal(t, sc.wantUpdates, countActions(crdClient, "update", kind.resource),
+					"the CR must be updated only when it has a Trident finalizer to drop")
+				got, err := crdClient.Tracker().Get(gvr, crNamespace, crName)
+				if sc.wantGone {
+					assert.True(t, k8serrors.IsNotFound(err), "a deleting CR without finalizers must be deleted")
+					return
+				}
+				require.NoError(t, err, "the CR must still exist")
+				gotMeta, err := meta.Accessor(got)
+				require.NoError(t, err, "the CR must have object metadata")
+				assert.Equal(t, sc.wantFinalizer, collection.ContainsString(gotMeta.GetFinalizers(),
+					tridentv1.TridentFinalizerName), "the Trident finalizer must be present only when not removed")
+			})
+		}
+	}
+}
+
+// TestGetPVCGetter_NilOrchestratorAndNonHelperFrontend pins that getPVCGetter returns nil, without asking for a
+// frontend, when there is no orchestrator, and returns nil when the Kubernetes helper name resolves to a plugin
+// that is not the Kubernetes controller helper.
+func TestGetPVCGetter_NilOrchestratorAndNonHelperFrontend(t *testing.T) {
+	reqCtx := context.Background()
+
+	t.Run("nil orchestrator", func(t *testing.T) {
+		assert.Nil(t, getPVCGetter(reqCtx, nil), "no orchestrator must yield no PVC getter")
+	})
+
+	t.Run("frontend is not the Kubernetes helper", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		orchestrator := mockcore.NewMockOrchestrator(mockCtrl)
+		orchestrator.EXPECT().GetFrontend(reqCtx, controllerhelpers.KubernetesHelper).
+			Return(&fakeNodeReconcilerFrontend{}, nil).Times(1)
+
+		assert.Nil(t, getPVCGetter(reqCtx, orchestrator), "a plugin of another type must not be used as PVC getter")
+	})
+}
+
+// TestProcessNextTagriWorkItem_QueueEdgeCases pins that processNextTagriWorkItem stops on shutdown, forgets items
+// that are not KeyItems or are empty, and rate-limits a TAGRI whose lister lookup failed transiently.
+func TestProcessNextTagriWorkItem_QueueEdgeCases(t *testing.T) {
+	reqCtx := GenerateRequestContext(context.Background(), "", ContextSourceCRD, WorkflowCRReconcile, LogLayerCRDFrontend)
+	tagriItem := KeyItem{
+		key: tagriTestKey("tagri-1"), event: EventAdd, ctx: reqCtx, objectType: ObjectTypeTridentAutogrowRequestInternal,
+	}
+	tagriRetry := tagriItem
+	tagriRetry.isRetry = true
+
+	tests := []struct {
+		name            string
+		item            interface{}
+		shutdown        bool
+		listerErr       error
+		wantResult      bool
+		wantForget      []interface{}
+		wantRateLimited []interface{}
+	}{
+		{name: "shut down queue stops the worker", shutdown: true, wantResult: false},
+		{name: "item that is not a KeyItem is forgotten", item: "trident/tagri-1", wantResult: true,
+			wantForget: []interface{}{"trident/tagri-1"}},
+		{name: "empty KeyItem is forgotten", item: KeyItem{}, wantResult: true, wantForget: []interface{}{KeyItem{}}},
+		{
+			name: "transient lister error is rate limited", item: tagriItem, listerErr: fmt.Errorf("cache not ready"),
+			wantResult: true, wantRateLimited: []interface{}{tagriRetry},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+			if tt.listerErr != nil {
+				controller.autogrowRequestInternalLister = tridentlisters.NewTridentAutogrowRequestInternalLister(
+					newErrIndexer(tt.listerErr))
+			}
+			queue := newRecordingWorkqueue(&controller.tagriWorkqueue)
+			if tt.shutdown {
+				queue.ShutDown()
+			} else {
+				queue.inner.Add(tt.item)
+			}
+
+			assert.Equal(t, tt.wantResult, controller.processNextTagriWorkItem(),
+				"the worker must stop only when the queue is shut down")
+
+			assert.Equal(t, tt.wantForget, queue.ForgetCalls, "only invalid items may be forgotten")
+			assert.Equal(t, tt.wantRateLimited, queue.AddRateLimitedCalls, "a transient error must be rate limited")
+			assert.Empty(t, queue.AddCalls, "no immediate retry may be queued")
+			assert.Empty(t, queue.AddAfterCalls, "no delayed retry may be scheduled")
+		})
+	}
+}
+
+// errBackendLister is a TridentBackend lister whose namespaced List fails with err.
+type errBackendLister struct {
+	tridentlisters.TridentBackendLister
+	err error
+}
+
+func (l *errBackendLister) TridentBackends(string) tridentlisters.TridentBackendNamespaceLister {
+	return &errBackendNamespaceLister{err: l.err}
+}
+
+type errBackendNamespaceLister struct {
+	tridentlisters.TridentBackendNamespaceLister
+	err error
+}
+
+func (l *errBackendNamespaceLister) List(labels.Selector) ([]*tridentv1.TridentBackend, error) {
+	return nil, l.err
+}
+
+// TestProcessNextDataLIFWorkItem pins that processNextDataLIFWorkItem stops on shutdown, forgets items that are
+// not backend UUIDs, forgets a backend whose data LIFs reconciled, and rate-limits a backend whose reconcile was
+// deferred.
+func TestProcessNextDataLIFWorkItem(t *testing.T) {
+	const backendUUID = "9c1e-backend-uuid"
+
+	tests := []struct {
+		name            string
+		item            interface{}
+		shutdown        bool
+		backends        []*tridentv1.TridentBackend
+		backendErr      error
+		wantResult      bool
+		wantForget      []interface{}
+		wantRateLimited []interface{}
+	}{
+		{name: "shut down queue stops the worker", shutdown: true, wantResult: false},
+		{name: "non-string item is forgotten", item: 42, wantResult: true, wantForget: []interface{}{42}},
+		{name: "empty backend UUID is forgotten", item: "", wantResult: true, wantForget: []interface{}{""}},
+		{
+			name: "backend without published data LIFs is forgotten", item: backendUUID,
+			backends:   []*tridentv1.TridentBackend{createTestTridentBackend("tbe-1", "trident", backendUUID)},
+			wantResult: true, wantForget: []interface{}{backendUUID},
+		},
+		{
+			name: "deferred reconcile is rate limited", item: backendUUID, backendErr: fmt.Errorf("indexer unavailable"),
+			wantResult: true, wantRateLimited: []interface{}{backendUUID},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller, _, _ := setupBackendConfigTest(t)
+			if tt.backendErr != nil {
+				controller.backendsLister = &errBackendLister{err: tt.backendErr}
+			} else {
+				indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc,
+					cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+				for _, backend := range tt.backends {
+					require.NoError(t, indexer.Add(backend), "the backend must be cached")
+				}
+				controller.backendsLister = tridentlisters.NewTridentBackendLister(indexer)
+			}
+			queue := newRecordingWorkqueue(&controller.dataLIFWorkqueue)
+			if tt.shutdown {
+				queue.ShutDown()
+			} else {
+				queue.inner.Add(tt.item)
+			}
+
+			assert.Equal(t, tt.wantResult, controller.processNextDataLIFWorkItem(),
+				"the worker must stop only when the queue is shut down")
+
+			assert.Equal(t, tt.wantForget, queue.ForgetCalls, "only finished or invalid items may be forgotten")
+			assert.Equal(t, tt.wantRateLimited, queue.AddRateLimitedCalls, "a deferred backend must be rate limited")
+			assert.Empty(t, queue.AddCalls, "no immediate retry may be queued")
+		})
+	}
 }

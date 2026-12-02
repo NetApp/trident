@@ -4,6 +4,8 @@ package v1
 
 import (
 	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestIsValid(t *testing.T) {
@@ -150,4 +152,11 @@ func TestIsValid(t *testing.T) {
 	if actual {
 		t.Fatalf("TridentMirrorRelationship should be valid, %v", invalidMR)
 	}
+}
+
+// TestTridentMirrorRelationship_Finalizers pins the finalizer helpers of a mirror relationship CR.
+func TestTridentMirrorRelationship_Finalizers(t *testing.T) {
+	assertTridentFinalizers(t, func(finalizers []string) tridentFinalizerObject {
+		return &TridentMirrorRelationship{ObjectMeta: metav1.ObjectMeta{Finalizers: finalizers}}
+	})
 }

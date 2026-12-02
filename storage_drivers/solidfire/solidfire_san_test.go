@@ -6,17 +6,28 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	tridentconfig "github.com/netapp/trident/config"
+	"github.com/netapp/trident/mocks/mock_storage"
+	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	"github.com/netapp/trident/storage"
 	sa "github.com/netapp/trident/storage_attribute"
 	drivers "github.com/netapp/trident/storage_drivers"
 	"github.com/netapp/trident/storage_drivers/solidfire/api"
+	tridenterrors "github.com/netapp/trident/utils/errors"
+	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -536,6 +547,12 @@ func TestParseQOS(t *testing.T) {
 				BurstIOPS: 4000,
 			},
 			expectError: false,
+		},
+		{
+			name:        "invalid qos - non-numeric max",
+			qosOpt:      "1000,max,4000",
+			expectedQOS: api.QoS{},
+			expectError: true,
 		},
 	}
 
@@ -1528,6 +1545,27 @@ func TestGetStorageBackendSpecs(t *testing.T) {
 	assert.Equal(t, driver.BackendName(), backend.Name(), "backend name should be set")
 }
 
+// TestGetStorageBackendSpecs_VirtualPools pins that the backend takes the driver's backend name and that every
+// virtual pool is linked to and added to the backend.
+func TestGetStorageBackendSpecs_VirtualPools(t *testing.T) {
+	d := newTestSolidfireSANDriver()
+	require.NoError(t, d.initializeStoragePools(context.Background()), "the test driver's pools must initialize")
+	require.NotEmpty(t, d.virtualPools, "the test driver must have virtual pools")
+
+	mockBackend := mock_storage.NewMockBackend(gomock.NewController(t))
+	mockBackend.EXPECT().SetName(d.BackendName()).Times(1)
+	for _, pool := range d.virtualPools {
+		mockBackend.EXPECT().AddStoragePool(pool).Times(1)
+	}
+
+	err := d.GetStorageBackendSpecs(context.Background(), mockBackend)
+
+	assert.NoError(t, err, "GetStorageBackendSpecs must not fail")
+	for name, pool := range d.virtualPools {
+		assert.Equal(t, mockBackend, pool.Backend(), "pool %s must be linked to the backend", name)
+	}
+}
+
 func TestGetUpdateType(t *testing.T) {
 	tests := []struct {
 		name            string
@@ -1617,6 +1655,20 @@ func TestGetUpdateType(t *testing.T) {
 			},
 			expectedUpdates: []uint32{storage.InvalidVolumeAccessInfoChange, storage.PasswordChange},
 		},
+		{
+			name: "different credentials - credentials change",
+			setupOrigDriver: func() *SANStorageDriver {
+				driver := newTestSolidfireSANDriver()
+				driver.Config.Credentials = map[string]string{"name": "secret-a", "type": "secret"}
+				return driver
+			},
+			setupNewDriver: func() *SANStorageDriver {
+				driver := newTestSolidfireSANDriver()
+				driver.Config.Credentials = map[string]string{"name": "secret-b", "type": "secret"}
+				return driver
+			},
+			expectedUpdates: []uint32{storage.CredentialsChange},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1637,6 +1689,17 @@ func TestGetUpdateType(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGetUpdateType_NotSolidFireDriver pins that comparing against a driver of another type reports only an
+// invalid update.
+func TestGetUpdateType_NotSolidFireDriver(t *testing.T) {
+	other := mock_storage.NewMockDriver(gomock.NewController(t))
+
+	bitmap := newTestSolidfireSANDriver().GetUpdateType(context.Background(), other)
+
+	assert.True(t, bitmap.Contains(storage.InvalidUpdate), "another driver type must be an invalid update")
+	assert.Equal(t, uint64(1), bitmap.GetCardinality(), "no other update may be reported")
 }
 
 func TestGetVolumeExternal(t *testing.T) {
@@ -1918,6 +1981,12 @@ func TestGetEndpoint(t *testing.T) {
 			expectedResult: "https://admin:password@10.0.0.1/json-rpc/8.0",
 			expectError:    false,
 		},
+		{
+			name:          "invalid endpoint - unparseable version",
+			inputEndpoint: "https://admin:password@10.0.0.1/json-rpc/8..0",
+			expectError:   true,
+			errorMsg:      "invalid endpoint version in config file",
+		},
 	}
 
 	for _, tt := range tests {
@@ -2099,6 +2168,58 @@ func TestInitializeStoragePools(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInitializeStoragePools_RegionZoneSizeAndTopologies pins that per-type pools carry the backend region and zone,
+// and that a virtual pool's own size and supported topologies override the backend defaults.
+func TestInitializeStoragePools_RegionZoneSizeAndTopologies(t *testing.T) {
+	backendTopologies := []map[string]string{{"topology.kubernetes.io/zone": "backend-zone"}}
+	poolTopologies := []map[string]string{{"topology.kubernetes.io/zone": "pool-zone"}}
+
+	t.Run("per-type pools carry the backend region and zone", func(t *testing.T) {
+		d := newTestSolidfireSANDriver()
+		d.Config.Region = "us-east"
+		d.Config.Zone = "us-east-1a"
+		d.Config.Storage = nil
+
+		require.NoError(t, d.initializeStoragePools(context.Background()), "per-type pools must initialize")
+
+		require.Len(t, d.virtualPools, 2, "one pool must exist per QoS type")
+		for name, pool := range d.virtualPools {
+			assert.Equal(t, sa.NewStringOffer("us-east"), pool.Attributes()[sa.Region],
+				"pool %s must offer the backend region", name)
+			assert.Equal(t, sa.NewStringOffer("us-east-1a"), pool.Attributes()[sa.Zone],
+				"pool %s must offer the backend zone", name)
+		}
+	})
+
+	t.Run("virtual pool overrides size and topologies", func(t *testing.T) {
+		d := newTestSolidfireSANDriver()
+		d.Config.Size = "1Gi"
+		d.Config.SupportedTopologies = backendTopologies
+		d.Config.Storage = []drivers.SolidfireStorageDriverPool{
+			{
+				Type:                "Gold",
+				SupportedTopologies: poolTopologies,
+				SolidfireStorageDriverConfigDefaults: drivers.SolidfireStorageDriverConfigDefaults{
+					CommonStorageDriverConfigDefaults: drivers.CommonStorageDriverConfigDefaults{Size: "5Gi"},
+				},
+			},
+			{Type: "Bronze"},
+		}
+
+		require.NoError(t, d.initializeStoragePools(context.Background()), "virtual pools must initialize")
+
+		overridden := d.virtualPools[d.poolName("pool_0")]
+		inherited := d.virtualPools[d.poolName("pool_1")]
+		require.NotNil(t, overridden, "the first virtual pool must exist")
+		require.NotNil(t, inherited, "the second virtual pool must exist")
+		assert.Equal(t, "5Gi", overridden.InternalAttributes()[Size], "the pool's own size must win")
+		assert.Equal(t, poolTopologies, overridden.SupportedTopologies(), "the pool's own topologies must win")
+		assert.Equal(t, "1Gi", inherited.InternalAttributes()[Size], "a pool without a size must use the backend size")
+		assert.Equal(t, backendTopologies, inherited.SupportedTopologies(),
+			"a pool without topologies must use the backend topologies")
+	})
 }
 
 func TestSetProvisioningLabels(t *testing.T) {
@@ -2295,6 +2416,2025 @@ func TestPopulateConfigurationDefaults(t *testing.T) {
 
 				// Verify CHAP setting based on context
 				assert.Equal(t, tt.expectedCHAP, config.UseCHAP, "UseCHAP should match expected")
+			}
+		})
+	}
+}
+
+// sfTestServer is a fake SolidFire JSON-RPC endpoint. Each method is answered with the next body
+// from its response list; the last body is repeated once the list is exhausted. Methods without
+// any configured response get an API error. The params of every call are recorded per method.
+type sfTestServer struct {
+	*httptest.Server
+	t         *testing.T
+	mu        sync.Mutex
+	responses map[string][]string
+	calls     map[string]int
+	params    map[string][]json.RawMessage
+}
+
+func newSFTestServer(t *testing.T, responses map[string][]string) *sfTestServer {
+	t.Helper()
+	s := &sfTestServer{
+		t:         t,
+		responses: responses,
+		calls:     make(map[string]int),
+		params:    make(map[string][]json.RawMessage),
+	}
+	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	t.Cleanup(s.Close)
+	return s
+}
+
+func (s *sfTestServer) serve(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); !assert.NoError(s.t, err, "the driver must send valid JSON-RPC") {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := s.calls[req.Method]
+	s.calls[req.Method] = n + 1
+	s.params[req.Method] = append(s.params[req.Method], req.Params)
+
+	body := sfError("xUnknownAPIMethod")
+	if bodies := s.responses[req.Method]; len(bodies) > 0 {
+		body = bodies[min(n, len(bodies)-1)]
+	}
+	_, err := w.Write([]byte(body))
+	assert.NoError(s.t, err, "the fake server must be able to write its response")
+}
+
+func (s *sfTestServer) callCount(method string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls[method]
+}
+
+// lastParams decodes the params of the most recent call to method.
+func (s *sfTestServer) lastParams(t *testing.T, method string, into interface{}) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	calls := s.params[method]
+	require.NotEmpty(t, calls, "%s must have been called", method)
+	require.NoError(t, json.Unmarshal(calls[len(calls)-1], into), "the %s params must be valid JSON", method)
+}
+
+// allParams returns the raw params of every call to method, in call order.
+func (s *sfTestServer) allParams(method string) []json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]json.RawMessage(nil), s.params[method]...)
+}
+
+func sfResult(result string) string {
+	return `{"id":1,"result":` + result + `}`
+}
+
+func sfError(name string) string {
+	return `{"id":1,"error":{"code":500,"message":"injected failure","name":"` + name + `"}}`
+}
+
+func sfMarshalResult(t *testing.T, result map[string]interface{}) string {
+	t.Helper()
+	b, err := json.Marshal(result)
+	require.NoError(t, err, "the fake response must marshal")
+	return sfResult(string(b))
+}
+
+func sfVolumesResult(t *testing.T, vols ...api.Volume) string {
+	return sfMarshalResult(t, map[string]interface{}{"volumes": vols})
+}
+
+func sfSnapshotsResult(t *testing.T, snaps ...api.Snapshot) string {
+	return sfMarshalResult(t, map[string]interface{}{"snapshots": snaps})
+}
+
+func sfVAGsResult(t *testing.T, vags ...api.VolumeAccessGroup) string {
+	return sfMarshalResult(t, map[string]interface{}{"volumeAccessGroups": vags})
+}
+
+func sfAccountResult(t *testing.T, account api.Account) string {
+	return sfMarshalResult(t, map[string]interface{}{"account": account})
+}
+
+func sfTestVolume(id int64, name string) api.Volume {
+	return api.Volume{
+		VolumeID:   id,
+		Name:       name,
+		AccountID:  2222,
+		Status:     "active",
+		Iqn:        "iqn.2010-01.com.solidfire:" + name,
+		TotalSize:  2147483648,
+		BlockSize:  4096,
+		Attributes: map[string]interface{}{"docker-name": name, "fstype": "xfs"},
+	}
+}
+
+func newTestSolidfireSANDriverWithServer(
+	t *testing.T, responses map[string][]string,
+) (*SANStorageDriver, *sfTestServer) {
+	t.Helper()
+	server := newSFTestServer(t, responses)
+
+	d := newTestSolidfireSANDriver()
+	d.Config.StoragePrefix = new("")
+	d.Config.Size = "1Gi"
+	client, err := api.NewFromParameters(server.URL, d.Config.SVIP, *d.Client.Config)
+	require.NoError(t, err, "the fake server URL must yield a client")
+	client.AccountID = d.AccountID
+	d.Client = client
+	require.NoError(t, d.initializeStoragePools(context.Background()), "the test driver's pools must initialize")
+
+	return d, server
+}
+
+// TestSANStorageDriverInitialize pins that Initialize resolves (or creates) the tenant account, applies the
+// config overrides and default QoS, builds the virtual pools, and fails with the product's error on each bad input.
+func TestSANStorageDriverInitialize(t *testing.T) {
+	configJSON := func(endpoint, extra string) string {
+		return fmt.Sprintf(`{"version":1,"storageDriverName":"solidfire-san","tenantName":"tester",`+
+			`"endPoint":"%s","svip":"10.0.0.1:3260"%s}`, endpoint, extra)
+	}
+	existingAccount := sfAccountResult(t, api.Account{AccountID: 3333, Username: "tester"})
+	defaultQoS := sfResult(`{"minIOPS":500,"maxIOPS":5000,"burstIOPS":6000}`)
+	hwInfo := sfResult(`{"clusterHardwareInfo":{"nodes":{"1":{"serial":"SN1"}}}}`)
+
+	tests := []struct {
+		name             string
+		responses        map[string][]string
+		context          tridentconfig.DriverContext
+		extraJSON        string
+		badEndpoint      bool
+		backendSecret    map[string]string
+		wantErr          string
+		wantAccountID    int64
+		wantMaxIOPS      int64
+		wantMinIOPS      int64
+		wantPoolsCount   int
+		wantLegacyPrefix string
+		wantIFace        string
+		wantVolumeTypes  *[]api.VolType
+		wantBlockSize    int64
+	}{
+		{
+			name: "existing account",
+			responses: map[string][]string{
+				"GetAccountByName":       {existingAccount},
+				"GetDefaultQoS":          {defaultQoS},
+				"GetClusterHardwareInfo": {hwInfo},
+			},
+			context:          tridentconfig.ContextCSI,
+			wantAccountID:    3333,
+			wantMaxIOPS:      5000,
+			wantMinIOPS:      500,
+			wantPoolsCount:   1,
+			wantLegacyPrefix: "netappdvp-",
+			wantIFace:        "default",
+			wantBlockSize:    512,
+		},
+		{
+			name: "account created when missing",
+			responses: map[string][]string{
+				"GetAccountByName":       {sfError("xUnknownAccount")},
+				"AddAccount":             {sfResult(`{"accountID":4444}`)},
+				"GetDefaultQoS":          {defaultQoS},
+				"GetClusterHardwareInfo": {hwInfo},
+			},
+			context: tridentconfig.ContextCSI,
+			extraJSON: `,"legacyNamePrefix":"legacy-","initiatorIFace":"iface0","defaultBlockSize":4096,` +
+				`"types":[{"Type":"Gold","QOS":{"minIOPS":100,"maxIOPS":200,"burstIOPS":300}}]`,
+			wantAccountID:    4444,
+			wantMaxIOPS:      5000,
+			wantMinIOPS:      500,
+			wantPoolsCount:   1,
+			wantLegacyPrefix: "legacy-",
+			wantIFace:        "iface0",
+			wantVolumeTypes: &[]api.VolType{
+				{Type: "Gold", QOS: api.QoS{MinIOPS: 100, MaxIOPS: 200, BurstIOPS: 300}},
+			},
+			wantBlockSize: 4096,
+		},
+		{
+			name: "default QoS lookup failure falls back to constants",
+			responses: map[string][]string{
+				"GetAccountByName":       {existingAccount},
+				"GetClusterHardwareInfo": {hwInfo},
+			},
+			context:          tridentconfig.ContextCSI,
+			wantAccountID:    3333,
+			wantMaxIOPS:      sfDefaultMaxIOPS,
+			wantMinIOPS:      sfDefaultMinIOPS,
+			wantPoolsCount:   1,
+			wantLegacyPrefix: "netappdvp-",
+			wantIFace:        "default",
+			wantBlockSize:    512,
+		},
+		{
+			name: "virtual pools with backend secret",
+			responses: map[string][]string{
+				"GetAccountByName":       {existingAccount},
+				"GetDefaultQoS":          {defaultQoS},
+				"GetClusterHardwareInfo": {hwInfo},
+			},
+			context:          tridentconfig.ContextCSI,
+			extraJSON:        `,"storage":[{"region":"r1"},{"zone":"z1"}]`,
+			backendSecret:    map[string]string{"endpoint": "SERVER"},
+			wantAccountID:    3333,
+			wantMaxIOPS:      5000,
+			wantMinIOPS:      500,
+			wantPoolsCount:   2,
+			wantLegacyPrefix: "netappdvp-",
+			wantIFace:        "default",
+			wantBlockSize:    512,
+		},
+		{
+			name: "account creation failure",
+			responses: map[string][]string{
+				"GetAccountByName": {sfError("xUnknownAccount")},
+				"AddAccount":       {sfError("xDuplicateUsername")},
+			},
+			context: tridentconfig.ContextCSI,
+			wantErr: "device API error",
+		},
+		{
+			name:          "backend secret without endpoint",
+			context:       tridentconfig.ContextCSI,
+			backendSecret: map[string]string{"username": "admin"},
+			wantErr:       "could not inject backend secret",
+		},
+		{
+			name:        "invalid endpoint",
+			context:     tridentconfig.ContextCSI,
+			badEndpoint: true,
+			wantErr:     "invalid endpoint in config file",
+		},
+		{
+			name:      "invalid default size",
+			context:   tridentconfig.ContextCSI,
+			extraJSON: `,"defaults":{"size":"not-a-size"}`,
+			wantErr:   "could not populate configuration defaults",
+		},
+		{
+			name: "invalid pool QoS type",
+			responses: map[string][]string{
+				"GetAccountByName": {existingAccount},
+				"GetDefaultQoS":    {defaultQoS},
+			},
+			context:   tridentconfig.ContextCSI,
+			extraJSON: `,"storage":[{"type":"Platinum"}]`,
+			wantErr:   "could not configure storage pools",
+		},
+		{
+			name: "validation failure",
+			responses: map[string][]string{
+				"GetAccountByName": {existingAccount},
+				"GetDefaultQoS":    {defaultQoS},
+			},
+			extraJSON: `,"accessGroups":[1,2,3,4,5]`,
+			wantErr:   "error encountered validating SolidFire driver on init",
+		},
+		{
+			name:      "invalid config JSON",
+			extraJSON: `,"tenantName":`,
+			wantErr:   "could not decode JSON configuration",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newSFTestServer(t, tc.responses)
+			endpoint := server.URL + "/json-rpc/8.0"
+			if tc.badEndpoint {
+				endpoint = server.URL
+			}
+			secret := tc.backendSecret
+			if secret["endpoint"] == "SERVER" {
+				secret = map[string]string{"endpoint": endpoint}
+			}
+			commonConfig := &drivers.CommonStorageDriverConfig{
+				StorageDriverName: tridentconfig.SolidfireSANStorageDriverName,
+				DebugTraceFlags:   map[string]bool{"method": true},
+			}
+
+			d := &SANStorageDriver{}
+			err := d.Initialize(context.Background(), tc.context, configJSON(endpoint, tc.extraJSON),
+				commonConfig, secret, "backend-uuid")
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "Initialize must fail with the product's error for this input")
+				assert.False(t, d.Initialized(), "a failed Initialize must leave the driver uninitialized")
+				assert.Zero(t, server.callCount("GetClusterHardwareInfo"),
+					"the serial-number lookup must only start after a successful Initialize")
+				return
+			}
+			require.NoError(t, err, "Initialize must succeed for a valid config")
+			// Initialize looks up the serial numbers in a goroutine; wait for it to reach the server so
+			// it never calls the fake after the subtest has closed it.
+			require.Eventually(t, func() bool { return server.callCount("GetClusterHardwareInfo") == 1 },
+				10*time.Second, 10*time.Millisecond, "Initialize must look up the cluster serial numbers")
+			assert.True(t, d.Initialized(), "a successful Initialize must mark the driver initialized")
+			assert.Equal(t, tc.wantAccountID, d.AccountID, "the driver must use the resolved account ID")
+			assert.Equal(t, tc.wantAccountID, d.Client.AccountID, "the client must use the resolved account ID")
+			assert.Equal(t, tc.wantMaxIOPS, d.DefaultMaxIOPS, "the default max IOPS must come from the cluster")
+			assert.Equal(t, tc.wantMinIOPS, d.DefaultMinIOPS, "the default min IOPS must come from the cluster")
+			assert.Len(t, d.virtualPools, tc.wantPoolsCount, "one virtual pool must exist per storage entry")
+			assert.Equal(t, tc.wantLegacyPrefix, d.LegacyNamePrefix, "the legacy name prefix must be applied")
+			assert.Equal(t, tc.wantIFace, d.InitiatorIFace, "the initiator interface must be applied")
+			assert.Equal(t, tc.wantVolumeTypes, d.Client.VolumeTypes, "the configured QoS types must reach the client")
+			assert.Equal(t, tc.wantBlockSize, d.Client.DefaultBlockSize, "the default block size must reach the client")
+			assert.True(t, d.Config.UseCHAP, "CSI must force CHAP")
+			assert.NotEmpty(t, d.Config.BackendPools, "the backend pools must be encoded")
+			assert.Equal(t, "backend-uuid", d.telemetry.TridentBackendUUID, "telemetry must carry the backend UUID")
+		})
+	}
+}
+
+// TestSANStorageDriverGetNodeSerialNumbers pins that only non-empty node serial numbers are recorded and that
+// a malformed node list or an API error leaves an empty list.
+func TestSANStorageDriverGetNodeSerialNumbers(t *testing.T) {
+	tests := []struct {
+		name      string
+		response  string
+		wantSerNo []string
+	}{
+		{
+			name:      "serial numbers found",
+			response:  sfResult(`{"clusterHardwareInfo":{"nodes":{"1":{"serial":"SN1"},"2":{"serial":""}}}}`),
+			wantSerNo: []string{"SN1"},
+		},
+		{
+			name:      "nodes not a map",
+			response:  sfResult(`{"clusterHardwareInfo":{"nodes":[]}}`),
+			wantSerNo: []string{},
+		},
+		{
+			name:      "API error",
+			response:  sfError("xPermissionDenied"),
+			wantSerNo: []string{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, map[string][]string{
+				"GetClusterHardwareInfo": {tc.response},
+			})
+			commonConfig := &drivers.CommonStorageDriverConfig{}
+
+			d.getNodeSerialNumbers(context.Background(), commonConfig)
+
+			assert.Equal(t, tc.wantSerNo, commonConfig.SerialNumbers, "only non-empty node serials must be recorded")
+		})
+	}
+}
+
+// TestSANStorageDriverValidate_VolumeAccessGroups pins that validate discovers or verifies the VAGs against a fake
+// SolidFire endpoint, adds missing active volumes to the VAG, falls back to CHAP, and surfaces each failure.
+func TestSANStorageDriverValidate_VolumeAccessGroups(t *testing.T) {
+	tridentVAG := api.VolumeAccessGroup{
+		Name:       tridentconfig.DefaultSolidFireVAG,
+		VAGID:      7,
+		Initiators: []string{"iqn.1", "iqn.2"},
+		Volumes:    []int64{10},
+	}
+	deletedVolume := sfTestVolume(11, "deleted")
+	deletedVolume.Status = "deleted"
+	volumes := sfVolumesResult(t, sfTestVolume(10, "vol1"), sfTestVolume(12, "vol2"), deletedVolume)
+
+	tests := []struct {
+		name         string
+		accessGroups []int64
+		responses    map[string][]string
+		wantErr      string
+		wantCHAP     bool
+		wantGroups   []int64
+		wantAdded    []int64
+	}{
+		{
+			name: "default trident VAG discovered",
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {
+					sfVAGsResult(t, api.VolumeAccessGroup{Name: "other", VAGID: 1}, tridentVAG),
+					sfVAGsResult(t, tridentVAG),
+				},
+				"ListVolumesForAccount":         {volumes},
+				"AddVolumesToVolumeAccessGroup": {sfResult(`{}`)},
+			},
+			wantGroups: []int64{7},
+			wantAdded:  []int64{12},
+		},
+		{
+			name: "no VAG found falls back to CHAP",
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {sfVAGsResult(t, api.VolumeAccessGroup{Name: "other", VAGID: 1})},
+				"ListVolumesForAccount":  {volumes},
+			},
+			wantCHAP: true,
+		},
+		{
+			name: "listing VAGs fails",
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {sfError("xPermissionDenied")},
+			},
+			wantErr: "could not list VAGs",
+		},
+		{
+			name:         "too many access groups",
+			accessGroups: []int64{1, 2, 3, 4, 5},
+			wantErr:      "maximum number of allowed Volume Access Groups",
+		},
+		{
+			name:         "configured access groups exist",
+			accessGroups: []int64{7},
+			responses: map[string][]string{
+				"ListVolumeAccessGroups":        {sfVAGsResult(t, tridentVAG)},
+				"ListVolumesForAccount":         {volumes},
+				"AddVolumesToVolumeAccessGroup": {sfResult(`{}`)},
+			},
+			wantGroups: []int64{7},
+			wantAdded:  []int64{12},
+		},
+		{
+			name:         "verifying access groups fails",
+			accessGroups: []int64{7},
+			wantErr:      "failed to retrieve VAGs from SolidFire backend",
+		},
+		{
+			name:         "configured access group missing",
+			accessGroups: []int64{7, 8},
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {sfVAGsResult(t, tridentVAG)},
+			},
+			wantErr: "specified VAG ID's: [8]",
+		},
+		{
+			name:         "adding volumes to access group fails",
+			accessGroups: []int64{7},
+			responses: map[string][]string{
+				"ListVolumeAccessGroups":        {sfVAGsResult(t, tridentVAG)},
+				"ListVolumesForAccount":         {volumes},
+				"AddVolumesToVolumeAccessGroup": {sfError("xVolumeAccessGroupIDDoesNotExist")},
+			},
+			wantErr: "failed to update AccessGroup membership",
+		},
+		{
+			name:         "access group disappears before membership update",
+			accessGroups: []int64{7},
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {sfVAGsResult(t, tridentVAG), sfVAGsResult(t)},
+				"ListVolumesForAccount":  {volumes},
+			},
+			wantErr: "volume access group 7 not found",
+		},
+		{
+			name:         "listing access group for membership update fails",
+			accessGroups: []int64{7},
+			responses: map[string][]string{
+				"ListVolumeAccessGroups": {sfVAGsResult(t, tridentVAG), sfError("xPermissionDenied")},
+				"ListVolumesForAccount":  {volumes},
+			},
+			wantErr: "failed to list volume access groups",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			d.Config.UseCHAP = false
+			d.Config.AccessGroups = tc.accessGroups
+
+			err := d.validate(context.Background())
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			assert.Equal(t, tc.wantCHAP, d.Config.UseCHAP, "CHAP must be enabled only when no VAG is usable")
+			assert.Equal(t, tc.wantGroups, d.Config.AccessGroups, "the resolved VAGs must be stored in the config")
+			adds := server.allParams("AddVolumesToVolumeAccessGroup")
+			if tc.wantAdded == nil {
+				assert.Empty(t, adds, "no volumes must be added to a VAG")
+				return
+			}
+			require.Len(t, adds, 1, "the missing volumes must be added to the VAG in one call")
+			var req api.AddVolumesToVolumeAccessGroupRequest
+			require.NoError(t, json.Unmarshal(adds[0], &req), "the VAG params must be valid JSON")
+			assert.Equal(t, int64(7), req.VolumeAccessGroupID, "the volumes must be added to the Trident VAG")
+			assert.Equal(t, tc.wantAdded, req.Volumes, "only active volumes not yet in the VAG must be added")
+		})
+	}
+}
+
+// TestSANStorageDriverValidate_EnvironmentAndPools pins that validate checks host iSCSI support in Docker context and
+// rejects virtual pools with an invalid size or an oversized label.
+func TestSANStorageDriverValidate_EnvironmentAndPools(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(d *SANStorageDriver, mockISCSI *mock_iscsi.MockISCSI)
+		wantErr string
+	}{
+		{
+			name: "docker context with iSCSI support",
+			setup: func(d *SANStorageDriver, mockISCSI *mock_iscsi.MockISCSI) {
+				d.Config.DriverContext = tridentconfig.ContextDocker
+				mockISCSI.EXPECT().Supported(gomock.Any()).Return(true).Times(1)
+			},
+		},
+		{
+			name: "docker context without iSCSI support",
+			setup: func(d *SANStorageDriver, mockISCSI *mock_iscsi.MockISCSI) {
+				d.Config.DriverContext = tridentconfig.ContextDocker
+				mockISCSI.EXPECT().Supported(gomock.Any()).Return(false).Times(1)
+			},
+			wantErr: "no iSCSI support on this host",
+		},
+		{
+			name: "invalid pool size",
+			setup: func(d *SANStorageDriver, _ *mock_iscsi.MockISCSI) {
+				d.virtualPools["Gold"].InternalAttributes()[Size] = "not-a-size"
+			},
+			wantErr: "invalid value for default volume size in pool Gold",
+		},
+		{
+			name: "pool label too long",
+			setup: func(d *SANStorageDriver, _ *mock_iscsi.MockISCSI) {
+				d.virtualPools["Gold"].Attributes()[sa.Labels] = sa.NewLabelOffer(
+					map[string]string{"key": strings.Repeat("x", MaxLabelLength)})
+			},
+			wantErr: "invalid value for label in pool Gold",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockISCSI := mock_iscsi.NewMockISCSI(gomock.NewController(t))
+			d, _ := newTestSolidfireSANDriverWithServer(t, nil)
+			d.iscsi = mockISCSI
+			tc.setup(d, mockISCSI)
+
+			err := d.validate(context.Background())
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+			} else {
+				assert.NoError(t, err, "the call must succeed for this row")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverCreate pins the CreateVolume request (name, account, QoS, 512e, fstype) that
+// Create sends to a fake SolidFire endpoint, and the product error for each rejected input or API failure.
+func TestSANStorageDriverCreate(t *testing.T) {
+	created := sfVolumesResult(t, sfTestVolume(100, "newvol"))
+	successResponses := map[string][]string{
+		"ListVolumesForAccount": {sfVolumesResult(t)},
+		"CreateVolume":          {sfResult(`{"volumeID":100}`)},
+		"ListVolumes":           {created},
+	}
+
+	tests := []struct {
+		name        string
+		volConfig   *storage.VolumeConfig
+		responses   map[string][]string
+		setup       func(d *SANStorageDriver) storage.Pool
+		wantErr     string
+		wantErrType func(error) bool
+		wantSize    string
+		wantQoS     api.QoS
+		want512e    bool
+		wantFSType  string
+	}{
+		{
+			name:       "pool type QoS",
+			volConfig:  &storage.VolumeConfig{Size: "2Gi", FileSystem: "xfs"},
+			responses:  successResponses,
+			wantSize:   "2147483648",
+			wantQoS:    api.QoS{MinIOPS: 6000, MaxIOPS: 8000, BurstIOPS: 10000},
+			wantFSType: "xfs",
+		},
+		{
+			name:       "default size, explicit QoS and 512 block size",
+			volConfig:  &storage.VolumeConfig{Size: "0", Qos: "100,200,300", BlockSize: "512"},
+			responses:  successResponses,
+			wantSize:   "1073741824",
+			wantQoS:    api.QoS{MinIOPS: 100, MaxIOPS: 200, BurstIOPS: 300},
+			want512e:   true,
+			wantFSType: drivers.DefaultFileSystemType,
+		},
+		{
+			name:      "default type QoS overrides explicit QoS",
+			volConfig: &storage.VolumeConfig{Size: "2Gi", Qos: "100,200,300", QosType: sfDefaultVolTypeName},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) storage.Pool {
+				d.Client.DefaultBlockSize = 512
+				return d.virtualPools["Gold"]
+			},
+			wantSize:   "2147483648",
+			wantQoS:    api.QoS{MinIOPS: 1000, MaxIOPS: 20000},
+			want512e:   true,
+			wantFSType: drivers.DefaultFileSystemType,
+		},
+		{
+			name:       "4096 block size option",
+			volConfig:  &storage.VolumeConfig{Size: "2Gi", BlockSize: "4096", QosType: "bronze"},
+			responses:  successResponses,
+			wantSize:   "2147483648",
+			wantQoS:    api.QoS{MinIOPS: 1000, MaxIOPS: 2000, BurstIOPS: 4000},
+			wantFSType: drivers.DefaultFileSystemType,
+		},
+		{
+			name:      "volume already exists",
+			volConfig: &storage.VolumeConfig{Size: "2Gi"},
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(1, "newvol"))}},
+			wantErrType: func(err error) bool {
+				return drivers.IsVolumeExistsError(err)
+			},
+		},
+		{
+			name:      "volume lookup fails",
+			volConfig: &storage.VolumeConfig{Size: "2Gi"},
+			responses: map[string][]string{"ListVolumesForAccount": {sfError("xPermissionDenied")}},
+			wantErr:   "device reported API error",
+		},
+		{
+			name:      "invalid size",
+			volConfig: &storage.VolumeConfig{Size: "huge"},
+			responses: successResponses,
+			wantErr:   "could not convert volume size",
+		},
+		{
+			name:      "below minimum size",
+			volConfig: &storage.VolumeConfig{Size: "1000"},
+			responses: successResponses,
+			wantErrType: func(err error) bool {
+				ok, _ := tridenterrors.HasUnsupportedCapacityRangeError(err)
+				return ok
+			},
+			wantErr: "is too small",
+		},
+		{
+			name:      "above size limit",
+			volConfig: &storage.VolumeConfig{Size: "5Gi"},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) storage.Pool {
+				d.Config.LimitVolumeSize = "2Gi"
+				return d.virtualPools["Gold"]
+			},
+			wantErr: "the size limit",
+		},
+		{
+			name:      "invalid QoS option",
+			volConfig: &storage.VolumeConfig{Size: "2Gi", Qos: "100,200"},
+			responses: successResponses,
+			wantErr:   "qos parameter must have 3 constituents",
+		},
+		{
+			name:      "unknown QoS type",
+			volConfig: &storage.VolumeConfig{Size: "2Gi", QosType: "Platinum"},
+			responses: successResponses,
+			wantErr:   "specified type not found",
+		},
+		{
+			name:      "QoS type without configured types",
+			volConfig: &storage.VolumeConfig{Size: "2Gi", QosType: "Gold"},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) storage.Pool {
+				d.Client.VolumeTypes = nil
+				return d.virtualPools["Gold"]
+			},
+			wantErr: "unsupported type option: Gold",
+		},
+		{
+			name:      "unsupported filesystem",
+			volConfig: &storage.VolumeConfig{Size: "2Gi", FileSystem: "zfs"},
+			responses: successResponses,
+			wantErr:   "unsupported fileSystemType option",
+		},
+		{
+			name:      "pool label too long",
+			volConfig: &storage.VolumeConfig{Size: "2Gi"},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) storage.Pool {
+				pool := storage.NewStoragePool(nil, "Gold")
+				pool.Attributes()[sa.Labels] = sa.NewLabelOffer(
+					map[string]string{"key": strings.Repeat("x", MaxLabelLength)})
+				return pool
+			},
+			wantErr: "exceeds the character limit",
+		},
+		{
+			name:      "create API failure",
+			volConfig: &storage.VolumeConfig{Size: "2Gi"},
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t)},
+				"CreateVolume":          {sfError("xInvalidParameter")},
+			},
+			wantErr: "device API error",
+		},
+		{
+			name:      "negative size",
+			volConfig: &storage.VolumeConfig{Size: "-1Gi"},
+			responses: successResponses,
+			wantErr:   "-1Gi is an invalid volume size",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			pool := d.virtualPools["Gold"]
+			if tc.setup != nil {
+				pool = tc.setup(d)
+			}
+			tc.volConfig.InternalName = "newvol"
+
+			err := d.Create(context.Background(), tc.volConfig, pool, nil)
+
+			if tc.wantErrType != nil {
+				require.Error(t, err, "Create must fail for this row")
+				assert.True(t, tc.wantErrType(err), "Create must return the typed error, got: %v", err)
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "Create must fail with the product's error for this row")
+			}
+			if tc.wantErrType != nil || tc.wantErr != "" {
+				return
+			}
+			require.NoError(t, err, "Create must succeed for this row")
+			assert.Equal(t, tc.wantSize, tc.volConfig.Size, "Create must write the resolved size back")
+			assert.Equal(t, tc.wantFSType, tc.volConfig.FileSystem, "Create must write the resolved fstype back")
+
+			var req api.CreateVolumeRequest
+			server.lastParams(t, "CreateVolume", &req)
+			assert.Equal(t, "newvol", req.Name, "the volume must be created with the internal name")
+			assert.Equal(t, int64(2222), req.AccountID, "the volume must be created in the driver's account")
+			assert.Equal(t, tc.wantQoS, req.Qos, "the resolved QoS must be sent")
+			assert.Equal(t, tc.want512e, req.Enable512e, "512e must follow the resolved block size")
+			attrs, ok := req.Attributes.(map[string]interface{})
+			require.True(t, ok, "the volume attributes must be a map")
+			assert.Equal(t, tc.wantFSType, attrs["fstype"], "the resolved fstype must be stored in the attributes")
+		})
+	}
+}
+
+// TestSANStorageDriverCreateClone pins the CloneVolume and QoS ModifyVolume requests that CreateClone
+// sends, including the copied fstype and labels, and the product error for each failure.
+func TestSANStorageDriverCreateClone(t *testing.T) {
+	source := sfTestVolume(10, "source")
+	source.Attributes = map[string]interface{}{
+		"docker-name":                "source",
+		"fstype":                     "xfs",
+		storage.ProvisioningLabelTag: `{"provisioning":{"app":"db"}}`,
+	}
+	sourceOnly := sfVolumesResult(t, source)
+	snapshots := sfSnapshotsResult(t, api.Snapshot{SnapshotID: 20, VolumeID: 10, Name: "snap1"})
+	clone := sfVolumesResult(t, sfTestVolume(30, "clone"))
+	successResponses := map[string][]string{
+		"ListVolumesForAccount": {sourceOnly},
+		"ListSnapshots":         {snapshots},
+		"CloneVolume":           {sfResult(`{"cloneID":1,"volumeID":30}`)},
+		"ListVolumes":           {clone},
+		"ModifyVolume":          {sfResult(`{}`)},
+	}
+
+	tests := []struct {
+		name       string
+		volConfig  storage.VolumeConfig
+		responses  map[string][]string
+		pool       func(d *SANStorageDriver) storage.Pool
+		setup      func(d *SANStorageDriver)
+		wantErr    string
+		wantModify bool
+		wantQoS    api.QoS
+		wantSnapID int64
+		wantLabel  string
+	}{
+		{
+			name:       "from snapshot with explicit QoS into unset pool",
+			volConfig:  storage.VolumeConfig{CloneSourceSnapshotInternal: "snap1", Qos: "100,200,300"},
+			responses:  successResponses,
+			wantModify: true,
+			wantQoS:    api.QoS{MinIOPS: 100, MaxIOPS: 200, BurstIOPS: 300},
+			wantSnapID: 20,
+			wantLabel:  "",
+		},
+		{
+			name:      "from volume into named pool keeps source labels",
+			volConfig: storage.VolumeConfig{},
+			responses: successResponses,
+			pool: func(d *SANStorageDriver) storage.Pool {
+				return d.virtualPools["Gold"]
+			},
+			wantLabel: `{"provisioning":{"app":"db"}}`,
+		},
+		{
+			name:       "default QoS type",
+			volConfig:  storage.VolumeConfig{QosType: sfDefaultVolTypeName, Qos: "100,200,300"},
+			responses:  successResponses,
+			wantModify: true,
+			wantQoS:    api.QoS{MinIOPS: 1000, MaxIOPS: 20000},
+			wantLabel:  "",
+		},
+		{
+			name:       "configured QoS type",
+			volConfig:  storage.VolumeConfig{QosType: "Gold"},
+			responses:  successResponses,
+			wantModify: true,
+			wantQoS:    api.QoS{MinIOPS: 6000, MaxIOPS: 8000, BurstIOPS: 10000},
+			wantLabel:  "",
+		},
+		{
+			name:      "unknown QoS type",
+			volConfig: storage.VolumeConfig{QosType: "Platinum"},
+			responses: successResponses,
+			wantErr:   "specified type not found",
+		},
+		{
+			name:      "QoS type without configured types",
+			volConfig: storage.VolumeConfig{QosType: "Gold"},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) {
+				d.Client.VolumeTypes = nil
+			},
+			wantErr: "unsupported type option: Gold",
+		},
+		{
+			name:      "clone already exists",
+			volConfig: storage.VolumeConfig{},
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, source, sfTestVolume(30, "clone"))},
+			},
+			wantErr: "volume with requested name already exists",
+		},
+		{
+			name:      "volume lookup fails",
+			volConfig: storage.VolumeConfig{},
+			responses: map[string][]string{"ListVolumesForAccount": {sfError("xPermissionDenied")}},
+			wantErr:   "device reported API error",
+		},
+		{
+			name:      "source volume missing",
+			volConfig: storage.VolumeConfig{},
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "source volume not found",
+		},
+		{
+			name:      "source snapshot missing",
+			volConfig: storage.VolumeConfig{CloneSourceSnapshotInternal: "snap2"},
+			responses: successResponses,
+			wantErr:   "source snapshot not found",
+		},
+		{
+			name:      "pool label too long",
+			volConfig: storage.VolumeConfig{},
+			responses: successResponses,
+			pool: func(d *SANStorageDriver) storage.Pool {
+				pool := storage.NewStoragePool(nil, "Gold")
+				pool.Attributes()[sa.Labels] = sa.NewLabelOffer(
+					map[string]string{"key": strings.Repeat("x", MaxLabelLength)})
+				return pool
+			},
+			wantErr: "exceeds the character limit",
+		},
+		{
+			name:      "backend label too long",
+			volConfig: storage.VolumeConfig{},
+			responses: successResponses,
+			setup: func(d *SANStorageDriver) {
+				d.Config.Labels = map[string]string{"key": strings.Repeat("x", MaxLabelLength)}
+			},
+			wantErr: "exceeds the character limit",
+		},
+		{
+			name:      "clone API failure",
+			volConfig: storage.VolumeConfig{},
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sourceOnly},
+				"CloneVolume":           {sfError("xVolumeIDDoesNotExist")},
+			},
+			wantErr: "error performing clone operation",
+		},
+		{
+			name:      "QoS update failure",
+			volConfig: storage.VolumeConfig{Qos: "100,200,300"},
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sourceOnly},
+				"CloneVolume":           {sfResult(`{"cloneID":1,"volumeID":30}`)},
+				"ListVolumes":           {clone},
+				"ModifyVolume":          {sfError("xInvalidParameter")},
+			},
+			wantErr: "error performing clone operation",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			if tc.setup != nil {
+				tc.setup(d)
+			}
+			var pool storage.Pool = storage.NewStoragePool(nil, drivers.UnsetPool)
+			if tc.pool != nil {
+				pool = tc.pool(d)
+			}
+			cloneConfig := tc.volConfig
+			cloneConfig.InternalName = "clone"
+			cloneConfig.CloneSourceVolumeInternal = "source"
+
+			err := d.CreateClone(context.Background(), nil, &cloneConfig, pool)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+
+			var req api.CloneVolumeRequest
+			server.lastParams(t, "CloneVolume", &req)
+			assert.Equal(t, int64(10), req.VolumeID, "the clone must be made from the source volume ID")
+			assert.Equal(t, tc.wantSnapID, req.SnapshotID, "the clone must be made from the resolved snapshot ID")
+			attrs, ok := req.Attributes.(map[string]interface{})
+			require.True(t, ok, "the clone attributes must be a map")
+			assert.Equal(t, "xfs", attrs["fstype"], "the clone must copy the source's fstype")
+			assert.Equal(t, tc.wantLabel, attrs[storage.ProvisioningLabelTag], "the clone must carry the labels")
+
+			if tc.wantModify {
+				var modifyReq api.ModifyVolumeRequest
+				server.lastParams(t, "ModifyVolume", &modifyReq)
+				assert.Equal(t, int64(30), modifyReq.VolumeID, "the QoS update must target the clone")
+				assert.Equal(t, tc.wantQoS, modifyReq.Qos, "the clone must get the resolved QoS")
+			} else {
+				assert.Zero(t, server.callCount("ModifyVolume"), "the clone QoS must not change without a request")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverImport pins that a managed Import rewrites the volume attributes (dropping only
+// Trident labels), an unmanaged Import leaves the volume untouched, and each failure surfaces.
+func TestSANStorageDriverImport(t *testing.T) {
+	labeled := sfTestVolume(10, "orig")
+	labeled.Attributes = map[string]interface{}{
+		"docker-name": "orig", storage.ProvisioningLabelTag: `{"provisioning":{"app":"db"}}`,
+	}
+	foreignLabel := sfTestVolume(10, "orig")
+	foreignLabel.Attributes = map[string]interface{}{"docker-name": "orig", storage.ProvisioningLabelTag: "other"}
+	noAttrs := sfTestVolume(10, "orig")
+	noAttrs.Attributes = nil
+
+	tests := []struct {
+		name       string
+		notManaged bool
+		responses  map[string][]string
+		wantErr    string
+		wantModify bool
+		wantLabel  string
+	}{
+		{
+			name: "managed import clears trident labels",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, labeled)},
+				"ModifyVolume":          {sfResult(`{}`)},
+			},
+			wantModify: true,
+		},
+		{
+			name: "managed import keeps foreign labels",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, foreignLabel)},
+				"ModifyVolume":          {sfResult(`{}`)},
+			},
+			wantModify: true,
+			wantLabel:  "other",
+		},
+		{
+			name:       "unmanaged import leaves volume untouched",
+			notManaged: true,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, labeled)},
+			},
+		},
+		{
+			name:      "volume not found",
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "volume not found",
+		},
+		{
+			name: "volume attributes unreadable",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, noAttrs)},
+			},
+			wantErr: "could not read volume attributes",
+		},
+		{
+			name: "modify fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, labeled)},
+				"ModifyVolume":          {sfError("xInvalidParameter")},
+			},
+			wantErr: "device API error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			volConfig := &storage.VolumeConfig{FileSystem: "EXT4", ImportNotManaged: tc.notManaged}
+
+			err := d.Import(context.Background(), volConfig, "orig")
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			assert.Equal(t, "orig", volConfig.InternalName, "Import must keep the original name as the internal name")
+			assert.Equal(t, "2147483648", volConfig.Size, "Import must report the volume's size")
+			if tc.wantModify {
+				var req api.ModifyVolumeRequest
+				server.lastParams(t, "ModifyVolume", &req)
+				attrs, ok := req.Attributes.(map[string]interface{})
+				require.True(t, ok, "the import attributes must be a map")
+				assert.Equal(t, "ext4", attrs["fstype"], "a managed import must store the lowercased fstype")
+				assert.Equal(t, "orig", attrs["docker-name"], "a managed import must keep the docker name")
+				assert.Equal(t, tc.wantLabel, attrs[storage.ProvisioningLabelTag],
+					"a managed import must drop only Trident's own labels")
+			} else {
+				assert.Zero(t, server.callCount("ModifyVolume"), "an unmanaged import must not modify the volume")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverDestroy pins that Destroy deletes and purges the looked-up volume ID, treats a
+// missing volume as success, and surfaces lookup and delete failures.
+func TestSANStorageDriverDestroy(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+
+	tests := []struct {
+		name       string
+		responses  map[string][]string
+		wantErr    string
+		wantDelete bool
+	}{
+		{
+			name: "delete volume",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"DeleteVolume":          {sfResult(`{}`)},
+				"PurgeDeletedVolume":    {sfResult(`{}`)},
+			},
+			wantDelete: true,
+		},
+		{
+			name:      "volume already gone",
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+		},
+		{
+			name:      "volume lookup fails",
+			responses: map[string][]string{"ListVolumesForAccount": {sfError("xPermissionDenied")}},
+			wantErr:   "device reported API error",
+		},
+		{
+			name: "delete fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"DeleteVolume":          {sfError("xVolumeIDDoesNotExist")},
+			},
+			wantErr: "device API error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+
+			err := d.Destroy(context.Background(), &storage.VolumeConfig{InternalName: "vol1"})
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			if tc.wantDelete {
+				deletes := server.allParams("DeleteVolume")
+				require.Len(t, deletes, 1, "Destroy must delete the volume exactly once")
+				var req api.DeleteVolumeRequest
+				require.NoError(t, json.Unmarshal(deletes[0], &req), "the DeleteVolume params must be valid JSON")
+				assert.Equal(t, int64(10), req.VolumeID, "Destroy must delete the looked-up volume ID")
+				assert.Equal(t, 1, server.callCount("PurgeDeletedVolume"), "Destroy must purge the deleted volume")
+			} else {
+				assert.Zero(t, server.callCount("DeleteVolume"), "a missing volume must not be deleted")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverDestroy_DockerContext pins that in Docker context Destroy logs out of the volume's iSCSI
+// target on the SVIP before deleting, and still deletes the volume when the logout fails or the SVIP is not set.
+func TestSANStorageDriverDestroy_DockerContext(t *testing.T) {
+	const volumeIQN = "iqn.2010-01.com.solidfire:vol1"
+	responses := map[string][]string{
+		"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"))},
+		"DeleteVolume":          {sfResult(`{}`)},
+		"PurgeDeletedVolume":    {sfResult(`{}`)},
+	}
+
+	tests := []struct {
+		name        string
+		svip        string
+		logoutTimes int
+		logoutErr   error
+	}{
+		{name: "logout succeeds", svip: "10.0.0.1:1000", logoutTimes: 1},
+		{name: "logout fails", svip: "10.0.0.1:1000", logoutTimes: 1, logoutErr: errors.New("logout failed")},
+		{name: "SVIP not set skips logout", svip: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mockCtrl := gomock.NewController(t)
+			// Keep the device-removal step away from the host's real iSCSI sessions: report none.
+			mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
+			previousUtils := iscsi.IscsiUtils
+			t.Cleanup(func() { iscsi.IscsiUtils = previousUtils })
+			iscsi.IscsiUtils = mockReconcile
+			mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, volumeIQN).Return(nil).MaxTimes(1)
+			d, server := newTestSolidfireSANDriverWithServer(t, responses)
+			mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
+			d.iscsi = mockISCSI
+			d.Config.DriverContext = tridentconfig.ContextDocker
+			d.Client.SVIP = tc.svip
+			mockISCSI.EXPECT().Logout(ctx, volumeIQN, tc.svip).Return(tc.logoutErr).Times(tc.logoutTimes)
+
+			err := d.Destroy(ctx, &storage.VolumeConfig{InternalName: "vol1"})
+
+			require.NoError(t, err, "a failed or skipped logout must not fail Destroy")
+			deletes := server.allParams("DeleteVolume")
+			require.Len(t, deletes, 1, "Destroy must delete the volume exactly once")
+			var req api.DeleteVolumeRequest
+			require.NoError(t, json.Unmarshal(deletes[0], &req), "the DeleteVolume params must be valid JSON")
+			assert.Equal(t, int64(10), req.VolumeID, "Destroy must delete the looked-up volume ID")
+			assert.Equal(t, 1, server.callCount("PurgeDeletedVolume"), "Destroy must purge the deleted volume")
+		})
+	}
+}
+
+// SUSPECTED BUG: Destroy in Docker context builds its publish info without SANType.
+// Expected: SANType is iSCSI, so RemoveSCSIDeviceByPublishInfo removes the device before the logout.
+// Today: RemoveSCSIDeviceByPublishInfo matches neither iSCSI nor FCP and returns without removing anything.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestSANStorageDriverDestroy_SuspectedBug_DockerRemovesSCSIDevice(t *testing.T) {
+// 	const volumeIQN = "iqn.2010-01.com.solidfire:vol1"
+// 	ctx := context.Background()
+// 	responses := map[string][]string{
+// 		"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"))},
+// 		"DeleteVolume":          {sfResult(`{}`)},
+// 		"PurgeDeletedVolume":    {sfResult(`{}`)},
+// 	}
+// 	mockCtrl := gomock.NewController(t)
+// 	mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
+// 	previousUtils := iscsi.IscsiUtils
+// 	t.Cleanup(func() { iscsi.IscsiUtils = previousUtils })
+// 	iscsi.IscsiUtils = mockReconcile
+//
+// 	d, _ := newTestSolidfireSANDriverWithServer(t, responses)
+// 	mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
+// 	d.iscsi = mockISCSI
+// 	d.Config.DriverContext = tridentconfig.ContextDocker
+// 	hostSessions := map[int]int{3: 7}
+// 	device := &models.ScsiDeviceInfo{MultipathDevice: "dm-3"}
+// 	forVolumeIQN := gomock.Cond(func(info *models.VolumePublishInfo) bool {
+// 		return info.IscsiTargetIQN == volumeIQN
+// 	})
+// 	gomock.InOrder(
+// 		mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, volumeIQN).Return(hostSessions).Times(1),
+// 		mockISCSI.EXPECT().GetDeviceInfoForLUN(ctx, hostSessions, 0, volumeIQN, false).Return(device, nil).Times(1),
+// 		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, forVolumeIQN, nil, true, false).
+// 			Return("", nil).Times(1),
+// 		mockISCSI.EXPECT().Logout(ctx, volumeIQN, d.Client.SVIP).Return(nil).Times(1),
+// 	)
+//
+// 	err := d.Destroy(ctx, &storage.VolumeConfig{InternalName: "vol1"})
+//
+// 	assert.NoError(t, err, "Destroy must succeed")
+// }
+
+// TestSANStorageDriverPublish pins the iSCSI publish info (portal, IQN, interface, CHAP, fstype and
+// nouuid for xfs) that Publish fills in, and the product error when the volume or account lookup fails.
+func TestSANStorageDriverPublish(t *testing.T) {
+	ext4Volume := sfTestVolume(10, "vol1")
+	ext4Volume.Attributes = map[string]interface{}{"docker-name": "vol1", "fstype": "ext4"}
+	account := sfAccountResult(t, api.Account{AccountID: 2222, Username: "tester", InitiatorSecret: "secret"})
+
+	tests := []struct {
+		name          string
+		responses     map[string][]string
+		wantErr       string
+		wantFSType    string
+		wantMountOpts string
+	}{
+		{
+			name: "xfs volume gets nouuid",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"))},
+				"GetAccountByID":        {account},
+			},
+			wantFSType:    "xfs",
+			wantMountOpts: drivers.MountOptionNoUUID,
+		},
+		{
+			name: "ext4 volume",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, ext4Volume)},
+				"GetAccountByID":        {account},
+			},
+			wantFSType: "ext4",
+		},
+		{
+			name:      "volume not found",
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "volume not found",
+		},
+		{
+			name: "account lookup fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, ext4Volume)},
+				"GetAccountByID":        {sfError("xUnknownAccount")},
+			},
+			wantErr: "volume attach failure",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			d.InitiatorIFace = "iface-publish"
+			publishInfo := &models.VolumePublishInfo{}
+
+			err := d.Publish(context.Background(), &storage.VolumeConfig{InternalName: "vol1"}, publishInfo)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			assert.Equal(t, tc.wantFSType, publishInfo.FilesystemType, "the fstype must come from the attributes")
+			assert.Equal(t, tc.wantMountOpts, publishInfo.MountOptions, "only xfs volumes must get nouuid")
+			assert.Equal(t, d.Config.SVIP, publishInfo.IscsiTargetPortal, "the target portal must be the SVIP")
+			assert.Equal(t, "iqn.2010-01.com.solidfire:vol1", publishInfo.IscsiTargetIQN,
+				"the target IQN must be the volume's IQN")
+			assert.Equal(t, "iface-publish", publishInfo.IscsiInterface, "the driver's iface must be used")
+			assert.Equal(t, "tester", publishInfo.IscsiUsername, "the CHAP user must be the account name")
+			assert.Equal(t, "secret", publishInfo.IscsiInitiatorSecret, "the CHAP secret must be the account's")
+			assert.True(t, publishInfo.UseCHAP, "Publish must use CHAP")
+			assert.Equal(t, sa.ISCSI, publishInfo.SANType, "Publish must report iSCSI")
+		})
+	}
+}
+
+// TestSANStorageDriverGetSnapshot pins that GetSnapshot returns the named snapshot with the backend
+// create time and parent size, nil for a missing snapshot, and a NotFound error only for a missing parent.
+func TestSANStorageDriverGetSnapshot(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+	snapshots := sfSnapshotsResult(t,
+		api.Snapshot{SnapshotID: 1, Name: "other"},
+		api.Snapshot{SnapshotID: 2, Name: "snap1", CreateTime: "2026-01-01T00:00:00Z"},
+	)
+
+	tests := []struct {
+		name         string
+		responses    map[string][]string
+		wantErr      string
+		wantNotFound bool
+		wantSnapshot bool
+	}{
+		{
+			name: "snapshot found",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {snapshots},
+			},
+			wantSnapshot: true,
+		},
+		{
+			name: "snapshot missing",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {sfSnapshotsResult(t, api.Snapshot{SnapshotID: 1, Name: "other"})},
+			},
+		},
+		{
+			name:         "parent volume missing",
+			responses:    map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:      "volume not found",
+			wantNotFound: true,
+		},
+		{
+			name: "parent volume ambiguous",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"), sfTestVolume(11, "vol1"))},
+			},
+			wantErr: "volume not found",
+		},
+		{
+			name: "listing snapshots fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {sfError("xPermissionDenied")},
+			},
+			wantErr: "snapshot not found",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			snapConfig := &storage.SnapshotConfig{InternalName: "snap1", VolumeInternalName: "vol1"}
+
+			snapshot, err := d.GetSnapshot(context.Background(), snapConfig, nil)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				assert.Equal(t, tc.wantNotFound, tridenterrors.IsNotFoundError(err),
+					"only a missing parent volume must be a NotFound error")
+				assert.Nil(t, snapshot, "a failed lookup must not return a snapshot")
+				return
+			}
+			require.NoError(t, err, "GetSnapshot must succeed for this row")
+			if !tc.wantSnapshot {
+				assert.Nil(t, snapshot, "a missing snapshot must be reported as nil without error")
+				return
+			}
+			require.NotNil(t, snapshot, "the named snapshot must be returned")
+			assert.Equal(t, snapConfig, snapshot.Config, "the snapshot must carry the requested config")
+			assert.Equal(t, "2026-01-01T00:00:00Z", snapshot.Created, "Created must be the backend create time")
+			assert.Equal(t, int64(2147483648), snapshot.SizeBytes, "SizeBytes must be the parent volume size")
+			assert.Equal(t, storage.SnapshotStateOnline, snapshot.State, "a listed snapshot must be online")
+		})
+	}
+}
+
+// TestSANStorageDriverGetSnapshots pins that GetSnapshots returns one snapshot per backend snapshot with
+// the volume names filled in, and surfaces parent lookup and listing failures.
+func TestSANStorageDriverGetSnapshots(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+
+	tests := []struct {
+		name      string
+		responses map[string][]string
+		wantErr   string
+		wantNames []string
+	}{
+		{
+			name: "snapshots listed",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots": {sfSnapshotsResult(t,
+					api.Snapshot{SnapshotID: 1, Name: "snap1"}, api.Snapshot{SnapshotID: 2, Name: "snap2"})},
+			},
+			wantNames: []string{"snap1", "snap2"},
+		},
+		{
+			name: "no snapshots",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {sfSnapshotsResult(t)},
+			},
+			wantNames: nil,
+		},
+		{
+			name:      "parent volume missing",
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "volume not found",
+		},
+		{
+			name: "listing snapshots fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {sfError("xPermissionDenied")},
+			},
+			wantErr: "no snapshots found",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			volConfig := &storage.VolumeConfig{Name: "pvc-1", InternalName: "vol1"}
+
+			snapshots, err := d.GetSnapshots(context.Background(), volConfig)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			require.Len(t, snapshots, len(tc.wantNames), "one snapshot must be returned per backend snapshot")
+			for i, name := range tc.wantNames {
+				assert.Equal(t, name, snapshots[i].Config.InternalName, "the snapshot name must be the backend name")
+				assert.Equal(t, "pvc-1", snapshots[i].Config.VolumeName, "the snapshot must name its volume")
+				assert.Equal(t, "vol1", snapshots[i].Config.VolumeInternalName,
+					"the snapshot must name its volume's internal name")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverCreateSnapshot pins the CreateSnapshot request and the returned snapshot, and that
+// only the per-volume limit is a MaxLimitReached error.
+func TestSANStorageDriverCreateSnapshot(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+
+	tests := []struct {
+		name         string
+		responses    map[string][]string
+		wantErr      string
+		wantMaxLimit bool
+	}{
+		{
+			name: "snapshot created",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"CreateSnapshot":        {sfResult(`{"snapshotID":5,"checksum":"abc"}`)},
+				"ListSnapshots": {sfSnapshotsResult(t,
+					api.Snapshot{SnapshotID: 5, Name: "snap1", CreateTime: "2026-01-01T00:00:00Z"})},
+			},
+		},
+		{
+			name:      "parent volume missing",
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "volume vol1 does not exist",
+		},
+		{
+			name: "snapshot limit reached",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"CreateSnapshot":        {sfError("xMaxSnapshotsPerVolumeExceeded")},
+			},
+			wantErr:      "could not create snapshot",
+			wantMaxLimit: true,
+		},
+		{
+			name: "create fails",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"CreateSnapshot":        {sfError("xInvalidParameter")},
+			},
+			wantErr: "could not create snapshot",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			snapConfig := &storage.SnapshotConfig{InternalName: "snap1", VolumeInternalName: "vol1"}
+
+			snapshot, err := d.CreateSnapshot(context.Background(), snapConfig, nil)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				assert.Equal(t, tc.wantMaxLimit, tridenterrors.IsMaxLimitReachedError(err),
+					"only the per-volume snapshot limit must be a MaxLimitReached error")
+				assert.Nil(t, snapshot, "a failed create must not return a snapshot")
+				return
+			}
+			require.NoError(t, err, "CreateSnapshot must succeed for this row")
+			require.NotNil(t, snapshot, "the created snapshot must be returned")
+			assert.Equal(t, "2026-01-01T00:00:00Z", snapshot.Created, "Created must be the backend create time")
+			assert.Equal(t, int64(2147483648), snapshot.SizeBytes, "SizeBytes must be the parent volume size")
+
+			var req api.CreateSnapshotRequest
+			server.lastParams(t, "CreateSnapshot", &req)
+			assert.Equal(t, int64(10), req.VolumeID, "the snapshot must be taken of the parent volume ID")
+			assert.Equal(t, "snap1", req.Name, "the snapshot must get the internal name")
+		})
+	}
+}
+
+// TestSANStorageDriverRestoreAndDeleteSnapshot pins the RollbackToSnapshot and DeleteSnapshot requests
+// and the product error for each lookup or API failure.
+func TestSANStorageDriverRestoreAndDeleteSnapshot(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+	snapshots := sfSnapshotsResult(t, api.Snapshot{SnapshotID: 5, Name: "snap1"})
+
+	type snapshotOpTest struct {
+		name      string
+		operation string
+		responses map[string][]string
+		wantErr   string
+	}
+	tests := []snapshotOpTest{
+		{
+			name:      "restore succeeds",
+			operation: "restore",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {snapshots},
+				"RollbackToSnapshot":    {sfResult(`{"snapshotID":6}`)},
+			},
+		},
+		{
+			name:      "restore rollback fails",
+			operation: "restore",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {snapshots},
+				"RollbackToSnapshot":    {sfError("xSnapshotIDDoesNotExist")},
+			},
+			wantErr: "unable to rollback to snapshot",
+		},
+		{
+			name:      "delete succeeds",
+			operation: "delete",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {snapshots},
+				"DeleteSnapshot":        {sfResult(`{}`)},
+			},
+		},
+		{
+			name:      "delete fails",
+			operation: "delete",
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"ListSnapshots":         {snapshots},
+				"DeleteSnapshot":        {sfError("xSnapshotIDDoesNotExist")},
+			},
+			wantErr: "failed to delete snapshot",
+		},
+	}
+	for _, operation := range []string{"restore", "delete"} {
+		tests = append(tests,
+			snapshotOpTest{
+				name:      operation + " parent volume missing",
+				operation: operation,
+				responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+				wantErr:   "volume not found",
+			},
+			snapshotOpTest{
+				name:      operation + " listing snapshots fails",
+				operation: operation,
+				responses: map[string][]string{
+					"ListVolumesForAccount": {existing},
+					"ListSnapshots":         {sfError("xPermissionDenied")},
+				},
+				wantErr: "failed to perform ListSnapshots",
+			},
+			snapshotOpTest{
+				name:      operation + " snapshot missing",
+				operation: operation,
+				responses: map[string][]string{
+					"ListVolumesForAccount": {existing},
+					"ListSnapshots":         {sfSnapshotsResult(t, api.Snapshot{SnapshotID: 1, Name: "other"})},
+				},
+				wantErr: "unable to find snapshot snap1",
+			},
+		)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			snapConfig := &storage.SnapshotConfig{InternalName: "snap1", VolumeInternalName: "vol1"}
+
+			var err error
+			if tc.operation == "restore" {
+				err = d.RestoreSnapshot(context.Background(), snapConfig, nil)
+			} else {
+				err = d.DeleteSnapshot(context.Background(), snapConfig, nil)
+			}
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			if tc.operation == "restore" {
+				var req api.RollbackToSnapshotRequest
+				server.lastParams(t, "RollbackToSnapshot", &req)
+				assert.Equal(t, int64(10), req.VolumeID, "the rollback must target the parent volume ID")
+				assert.Equal(t, int64(5), req.SnapshotID, "the rollback must use the named snapshot's ID")
+			} else {
+				var req api.DeleteSnapshotRequest
+				server.lastParams(t, "DeleteSnapshot", &req)
+				assert.Equal(t, int64(5), req.SnapshotID, "the delete must use the named snapshot's ID")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverGet pins that Get succeeds only when the volume exists and surfaces lookup
+// failures.
+func TestSANStorageDriverGet(t *testing.T) {
+	tests := []struct {
+		name     string
+		response string
+		wantErr  string
+	}{
+		{
+			name:     "volume exists",
+			response: sfVolumesResult(t, sfTestVolume(10, "vol1")),
+		},
+		{
+			name:     "volume missing",
+			response: sfVolumesResult(t, sfTestVolume(10, "vol2")),
+			wantErr:  "could not locate volume vol1",
+		},
+		{
+			name:     "lookup fails",
+			response: sfError("xPermissionDenied"),
+			wantErr:  "device reported API error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, map[string][]string{
+				"ListVolumesForAccount": {tc.response},
+			})
+
+			err := d.Get(context.Background(), &storage.VolumeConfig{InternalName: "vol1"})
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "Get must fail with the product's error for this row")
+			} else {
+				assert.NoError(t, err, "Get must succeed when the volume exists")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverGetVolume_LegacyNames pins that GetVolume matches a legacy-prefixed active volume
+// and skips a deleted volume with the same name.
+func TestSANStorageDriverGetVolume_LegacyNames(t *testing.T) {
+	legacy := sfTestVolume(10, "oldtest-vol1")
+	legacy.Attributes = nil
+	inactive := sfTestVolume(11, "vol1")
+	inactive.Status = "deleted"
+
+	d, _ := newTestSolidfireSANDriverWithServer(t, map[string][]string{
+		"ListVolumesForAccount": {sfVolumesResult(t, legacy, inactive, sfTestVolume(12, "vol2"))},
+	})
+
+	volume, err := d.GetVolume(context.Background(), "vol1")
+
+	require.NoError(t, err, "GetVolume must find the legacy-named volume")
+	assert.Equal(t, int64(10), volume.VolumeID, "the active legacy-named volume must win over the deleted one")
+}
+
+// TestSANStorageDriverGetVolumeForImport pins that GetVolumeForImport returns a uniquely named volume and
+// fails for an ambiguous name, a missing volume (NotFound) and a listing failure.
+func TestSANStorageDriverGetVolumeForImport(t *testing.T) {
+	tests := []struct {
+		name         string
+		response     string
+		wantErr      string
+		wantNotFound bool
+	}{
+		{
+			name:     "volume found",
+			response: sfVolumesResult(t, sfTestVolume(10, "vol1")),
+		},
+		{
+			name:     "volume ambiguous",
+			response: sfVolumesResult(t, sfTestVolume(10, "vol1"), sfTestVolume(11, "vol1")),
+			wantErr:  "ambiguous volume name",
+		},
+		{
+			name:         "volume not found",
+			response:     sfVolumesResult(t, sfTestVolume(10, "vol2")),
+			wantErr:      "volume not found",
+			wantNotFound: true,
+		},
+		{
+			name:     "lookup fails",
+			response: sfError("xPermissionDenied"),
+			wantErr:  "device reported API error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, map[string][]string{
+				"ListVolumesForAccount": {tc.response},
+			})
+
+			volume, err := d.GetVolumeForImport(context.Background(), "vol1")
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "GetVolumeForImport must fail with the product's error")
+				assert.Equal(t, tc.wantNotFound, tridenterrors.IsNotFoundError(err),
+					"only a missing volume must be a NotFound error")
+				assert.Nil(t, volume, "a failed lookup must not return a volume")
+				return
+			}
+			require.NoError(t, err, "GetVolumeForImport must find a uniquely named volume")
+			assert.Equal(t, "vol1", volume.Config.Name, "the external volume must carry the backend name")
+			assert.Equal(t, "2147483648", volume.Config.Size, "the external volume must carry the backend size")
+			assert.Equal(t, drivers.UnsetPool, volume.Pool, "an imported volume must not belong to a pool")
+		})
+	}
+}
+
+// TestSANStorageDriverGetVolumeExternalWrappers pins that every non-deleted volume is sent with its
+// prefix trimmed, and that a listing failure is sent as exactly one error wrapper without a volume.
+func TestSANStorageDriverGetVolumeExternalWrappers(t *testing.T) {
+	legacy := sfTestVolume(10, "oldtest_vol1")
+	legacy.Attributes = nil
+	deleted := sfTestVolume(11, "gone")
+	deleted.Status = "deleted"
+
+	tests := []struct {
+		name      string
+		response  string
+		wantNames []string
+		wantErr   string
+	}{
+		{
+			name:      "volumes listed",
+			response:  sfVolumesResult(t, legacy, deleted, sfTestVolume(12, "oldtest_vol2")),
+			wantNames: []string{"vol1", "vol2"},
+		},
+		{
+			name:     "listing fails",
+			response: sfError("xPermissionDenied"),
+			wantErr:  "device API error",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := newTestSolidfireSANDriverWithServer(t, map[string][]string{
+				"ListVolumesForAccount": {tc.response},
+			})
+			channel := make(chan *storage.VolumeExternalWrapper, 10)
+
+			d.GetVolumeExternalWrappers(context.Background(), channel)
+
+			var wrappers []*storage.VolumeExternalWrapper
+			for wrapper := range channel {
+				wrappers = append(wrappers, wrapper)
+			}
+
+			if tc.wantErr != "" {
+				require.Len(t, wrappers, 1, "a listing failure must be reported as exactly one wrapper")
+				assert.ErrorContains(t, wrappers[0].Error, tc.wantErr, "the wrapper must carry the listing error")
+				assert.Nil(t, wrappers[0].Volume, "the error wrapper must not carry a volume")
+				return
+			}
+			var names []string
+			for _, wrapper := range wrappers {
+				require.NoError(t, wrapper.Error, "a listed volume must not carry an error")
+				names = append(names, wrapper.Volume.Config.Name)
+			}
+			assert.ElementsMatch(t, tc.wantNames, names, "only non-deleted volumes must be sent, unprefixed")
+		})
+	}
+}
+
+// TestSANStorageDriverCreateFollowup pins the access info that CreateFollowup records (CHAP secrets or
+// the VAG IDs each volume is added to) and the product error for each failure.
+func TestSANStorageDriverCreateFollowup(t *testing.T) {
+	existing := sfVolumesResult(t, sfTestVolume(10, "vol1"))
+	account := sfAccountResult(t, api.Account{
+		AccountID: 2222, Username: "tester", InitiatorSecret: "isecret", TargetSecret: "tsecret",
+	})
+
+	tests := []struct {
+		name         string
+		useCHAP      bool
+		accessGroups []int64
+		context      tridentconfig.DriverContext
+		responses    map[string][]string
+		wantErr      string
+	}{
+		{
+			name:    "docker context is a no-op",
+			context: tridentconfig.ContextDocker,
+		},
+		{
+			name:    "CHAP credentials recorded",
+			useCHAP: true,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"GetAccountByID":        {account},
+			},
+		},
+		{
+			name:    "CHAP account lookup fails",
+			useCHAP: true,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {existing},
+				"GetAccountByID":        {sfError("xUnknownAccount")},
+			},
+			wantErr: "could not lookup SolidFire account ID 2222",
+		},
+		{
+			name:         "volume added to access groups",
+			accessGroups: []int64{7, 8},
+			responses: map[string][]string{
+				"ListVolumesForAccount":         {existing},
+				"AddVolumesToVolumeAccessGroup": {sfResult(`{}`), sfError("xAlreadyInVolumeAccessGroup")},
+			},
+		},
+		{
+			name:         "adding to access group fails",
+			accessGroups: []int64{7},
+			responses: map[string][]string{
+				"ListVolumesForAccount":         {existing},
+				"AddVolumesToVolumeAccessGroup": {sfError("xVolumeAccessGroupIDDoesNotExist")},
+			},
+			wantErr: "could not map SolidFire volume vol1 to the VAG",
+		},
+		{
+			name:      "volume missing",
+			useCHAP:   true,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t)}},
+			wantErr:   "could not find SolidFire volume vol1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			d.Config.DriverContext = tc.context
+			d.Config.UseCHAP = tc.useCHAP
+			d.Config.AccessGroups = tc.accessGroups
+			volConfig := &storage.VolumeConfig{Name: "pvc-1", InternalName: "vol1"}
+
+			err := d.CreateFollowup(context.Background(), volConfig)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "the call must fail with the product's error for this row")
+				return
+			}
+			require.NoError(t, err, "the call must succeed for this row")
+			if tc.context == tridentconfig.ContextDocker {
+				assert.Zero(t, server.callCount("ListVolumesForAccount"), "Docker must skip the backend")
+				return
+			}
+			assert.Equal(t, d.Config.SVIP, volConfig.AccessInfo.IscsiTargetPortal, "the target portal must be the SVIP")
+			assert.Equal(t, "iqn.2010-01.com.solidfire:vol1", volConfig.AccessInfo.IscsiTargetIQN,
+				"the target IQN must be the volume's IQN")
+			if tc.useCHAP {
+				assert.Equal(t, "tester", volConfig.AccessInfo.IscsiUsername, "the CHAP user must be the account name")
+				assert.Equal(t, "isecret", volConfig.AccessInfo.IscsiInitiatorSecret,
+					"the initiator secret must be the account's")
+				assert.Equal(t, "tsecret", volConfig.AccessInfo.IscsiTargetSecret, "the target secret must match")
+			} else {
+				assert.Equal(t, tc.accessGroups, volConfig.AccessInfo.IscsiVAGs, "the VAGs must be recorded")
+				var gotGroups []int64
+				for _, raw := range server.allParams("AddVolumesToVolumeAccessGroup") {
+					var req api.AddVolumesToVolumeAccessGroupRequest
+					require.NoError(t, json.Unmarshal(raw, &req), "the VAG params must be valid JSON")
+					assert.Equal(t, []int64{10}, req.Volumes, "only the new volume must be added to the VAG")
+					gotGroups = append(gotGroups, req.VolumeAccessGroupID)
+				}
+				assert.Equal(t, tc.accessGroups, gotGroups, "the volume must be added to every configured VAG in order")
+			}
+		})
+	}
+}
+
+// TestSANStorageDriverResize pins the ModifyVolume request (volume ID, the volume's own account,
+// new size) that Resize sends, the reported size, and the error for each rejected size or API failure.
+func TestSANStorageDriverResize(t *testing.T) {
+	const oneGiB = 1073741824
+	current := sfTestVolume(10, "vol1")
+	resized := sfTestVolume(10, "vol1")
+	resized.TotalSize = 4 * oneGiB
+	invalidSize := sfTestVolume(10, "vol1")
+	invalidSize.TotalSize = -1
+	zeroID := sfTestVolume(0, "vol1")
+	// The volume's own account differs from the driver's (2222) so the ModifyVolume account is a distinct witness.
+	current.AccountID = 5555
+	resized.AccountID = 5555
+
+	tests := []struct {
+		name       string
+		sizeBytes  uint64
+		responses  map[string][]string
+		setup      func(d *SANStorageDriver)
+		wantErr    string
+		wantRange  bool
+		wantSize   string
+		wantModify bool
+	}{
+		{
+			name:      "volume grown",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, current), sfVolumesResult(t, resized)},
+				"ModifyVolume":          {sfResult(`{}`)},
+			},
+			wantSize:   "4294967296",
+			wantModify: true,
+		},
+		{
+			name:      "same size is a no-op",
+			sizeBytes: 2 * oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, current)}},
+			wantSize:  "2147483648",
+		},
+		{
+			name:      "shrinking rejected",
+			sizeBytes: oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, current)}},
+			wantErr:   "is less than existing volume size",
+			wantRange: true,
+		},
+		{
+			name:      "size above MaxInt64 rejected",
+			sizeBytes: math.MaxInt64 + 1,
+			wantErr:   "invalid volume size",
+		},
+		{
+			name:      "volume lookup fails",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfError("xPermissionDenied")}},
+			wantErr:   "error occurred checking for existing volume",
+		},
+		{
+			name:      "volume without ID",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, zeroID)}},
+			wantErr:   "volume vol1 does not exist",
+		},
+		{
+			name:      "volume with invalid size",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, invalidSize)}},
+			wantErr:   "volume vol1 has invalid size",
+		},
+		{
+			name:      "above size limit",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{"ListVolumesForAccount": {sfVolumesResult(t, current)}},
+			setup: func(d *SANStorageDriver) {
+				d.Config.LimitVolumeSize = "3Gi"
+			},
+			wantErr:   "the size limit",
+			wantRange: true,
+		},
+		{
+			name:      "modify fails",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, current)},
+				"ModifyVolume":          {sfError("xInvalidParameter")},
+			},
+			wantErr: "device API error",
+		},
+		{
+			name:      "lookup after resize fails",
+			sizeBytes: 4 * oneGiB,
+			responses: map[string][]string{
+				"ListVolumesForAccount": {sfVolumesResult(t, current), sfError("xPermissionDenied")},
+				"ModifyVolume":          {sfResult(`{}`)},
+			},
+			wantErr: "error occurred checking volume after resize",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d, server := newTestSolidfireSANDriverWithServer(t, tc.responses)
+			if tc.setup != nil {
+				tc.setup(d)
+			}
+			volConfig := &storage.VolumeConfig{InternalName: "vol1"}
+
+			err := d.Resize(context.Background(), volConfig, tc.sizeBytes)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, "Resize must fail with the product's error for this row")
+				isRange, _ := tridenterrors.HasUnsupportedCapacityRangeError(err)
+				assert.Equal(t, tc.wantRange, isRange, "only out-of-range sizes are range errors")
+				return
+			}
+			require.NoError(t, err, "Resize must succeed for this row")
+			assert.Equal(t, tc.wantSize, volConfig.Size, "Resize must report the backend size after the resize")
+			if tc.wantModify {
+				var req api.ModifyVolumeRequest
+				server.lastParams(t, "ModifyVolume", &req)
+				assert.Equal(t, int64(10), req.VolumeID, "the resize must target the looked-up volume ID")
+				assert.Equal(t, int64(5555), req.AccountID, "the resize must use the volume's own account ID")
+				assert.Equal(t, int64(tc.sizeBytes), req.TotalSize, "the resize must request the new size")
+			} else {
+				assert.Zero(t, server.callCount("ModifyVolume"), "a same-size resize must not modify the volume")
 			}
 		})
 	}

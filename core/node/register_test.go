@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	"github.com/netapp/trident/frontend/csi/tridentcontroller"
@@ -372,4 +373,231 @@ func expectHost(mocks *testMocks, host *fakeHost) {
 	}
 	mocks.NVMeHost.hostNQN = func(context.Context) (string, error) { return host.nqn, nil }
 	expectNodeInfoDiscovery(mocks)
+}
+
+// TestDiscoverIPAddresses_CancelledContextEndsRetryWait pins that a cancelled context ends the wait
+// between IP discovery attempts at once and returns the last result, without another attempt.
+func TestDiscoverIPAddresses_CancelledContextEndsRetryWait(t *testing.T) {
+	setIPDiscoveryRetries(t)
+	ipDiscoveryRetryInterval = time.Hour
+	core, mocks := newTestCore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	discoveryErr := errors.New("netlink interrupted")
+	mocks.OsUtils.EXPECT().GetIPAddresses(ctx).Return(nil, discoveryErr).Times(1)
+
+	ips, err := core.discoverIPAddresses(ctx, true)
+
+	assert.ErrorIs(t, err, discoveryErr, "the last discovery error must be returned")
+	assert.Nil(t, ips, "no addresses were discovered")
+}
+
+// TestBuildNodeInfo_DiscoveryProblemsAreReportedNotFatal pins that IP, iSCSI and NVMe host NQN
+// discovery problems still produce a node: a failed iSCSI probe makes iSCSI an unknown service,
+// and an unreadable host NQN keeps NVMe as a service with an empty NQN.
+func TestBuildNodeInfo_DiscoveryProblemsAreReportedNotFatal(t *testing.T) {
+	tests := []struct {
+		name            string
+		ips             []string
+		ipErr           error
+		iscsiErr        error
+		nvmeActive      bool
+		nqnErr          error
+		wantIPs         []string
+		wantServices    []string
+		wantUnknown     []string
+		wantNQNDiscover bool
+	}{
+		{name: "IP discovery fails", ipErr: errors.New("netlink failed"), wantIPs: nil},
+		{name: "no usable IP addresses", ips: []string{}, wantIPs: []string{}},
+		{
+			name: "iSCSI probe fails", ips: []string{"192.0.2.10"}, iscsiErr: errors.New("iscsiadm not found"),
+			wantIPs: []string{"192.0.2.10"}, wantUnknown: []string{"iSCSI"},
+		},
+		{
+			name: "host NQN unreadable", ips: []string{"192.0.2.10"}, nvmeActive: true,
+			nqnErr: errors.New("hostnqn file missing"), wantIPs: []string{"192.0.2.10"},
+			wantServices: []string{"nvme"}, wantNQNDiscover: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setIPDiscoveryRetries(t)
+			ipDiscoveryAttempts = 1
+			core, mocks := newTestCore(t)
+			ctx := context.Background()
+			mocks.OsUtils.EXPECT().GetHostSystemInfo(ctx).Return(&models.HostSystem{}, nil).Times(1)
+			mocks.OsUtils.EXPECT().GetIPAddresses(ctx).Return(tt.ips, tt.ipErr).Times(1)
+			mocks.OsUtils.EXPECT().NFSActiveOnHost(ctx).Return(false, nil).Times(1)
+			mocks.ISCSI.EXPECT().ISCSIActiveOnHost(ctx, models.HostSystem{}).Return(false, tt.iscsiErr).Times(1)
+			mocks.NVMeHost.preChecks = func(context.Context) error {
+				if tt.nvmeActive {
+					return nil
+				}
+				return storage.ErrTransportNotLoaded
+			}
+			mocks.NVMeHost.hostNQN = func(context.Context) (string, error) { return "", tt.nqnErr }
+
+			node, unknown := core.buildNodeInfo(ctx, true)
+
+			require.NotNil(t, node, "discovery problems must still produce a node")
+			assert.Equal(t, tt.wantIPs, node.IPs, "the node must carry what IP discovery found")
+			assert.Equal(t, tt.wantServices, node.HostInfo.Services, "only services found active may be listed")
+			assert.Equal(t, tt.wantUnknown, unknown, "only services whose probe failed may be unknown")
+			assert.Empty(t, node.NQN, "an unreadable host NQN must leave the NQN empty")
+		})
+	}
+}
+
+// fakeLogSetter records the log settings applied to it and returns err from each setter.
+type fakeLogSetter struct {
+	err                    error
+	level, flows, layers   string
+	levelCalls, flowsCalls int
+	layersCalls            int
+}
+
+func (f *fakeLogSetter) SetLogLevel(_ context.Context, level string) error {
+	f.levelCalls++
+	f.level = level
+	return f.err
+}
+
+func (f *fakeLogSetter) SetLoggingWorkflows(_ context.Context, flows string) error {
+	f.flowsCalls++
+	f.flows = flows
+	return f.err
+}
+
+func (f *fakeLogSetter) SetLogLayers(_ context.Context, layers string) error {
+	f.layersCalls++
+	f.layers = layers
+	return f.err
+}
+
+// TestRegister_AppliesControllerLogSettings pins that a successful registration applies each log
+// setting the controller returned to the configured LogSetter, skips the empty ones, and still
+// succeeds when applying a setting fails.
+func TestRegister_AppliesControllerLogSettings(t *testing.T) {
+	tests := []struct {
+		name       string
+		info       *tridentcontroller.RegistrationInfo
+		setterErr  error
+		wantCalls  int
+		wantLevel  string
+		wantFlows  string
+		wantLayers string
+	}{
+		{
+			name:      "every setting applied",
+			info:      &tridentcontroller.RegistrationInfo{LogLevel: "debug", LogWorkflows: "core=attach", LogLayers: "core"},
+			wantCalls: 1, wantLevel: "debug", wantFlows: "core=attach", wantLayers: "core",
+		},
+		{
+			name:      "setter failures are only logged",
+			info:      &tridentcontroller.RegistrationInfo{LogLevel: "trace", LogWorkflows: "all", LogLayers: "all"},
+			setterErr: errors.New("unknown log level"),
+			wantCalls: 1, wantLevel: "trace", wantFlows: "all", wantLayers: "all",
+		},
+		{name: "empty settings are skipped", info: &tridentcontroller.RegistrationInfo{}, wantCalls: 0},
+		{name: "no registration info", info: nil, wantCalls: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setter := &fakeLogSetter{err: tt.setterErr}
+			core, mocks := newTestCore(t, WithLogSetter(setter))
+			expectNodeInfoDiscovery(mocks)
+			ctx := context.Background()
+			mocks.Controller.MockClient.EXPECT().RegisterNode(ctx, gomock.Any(), time.Minute).
+				Return(tt.info, nil).Times(1)
+
+			err := core.register(ctx, time.Minute, true)
+
+			require.NoError(t, err, "a log setting that cannot be applied must not fail registration")
+			assert.Equal(t, tt.wantCalls, setter.levelCalls, "the log level must be applied when set")
+			assert.Equal(t, tt.wantCalls, setter.flowsCalls, "the log workflows must be applied when set")
+			assert.Equal(t, tt.wantCalls, setter.layersCalls, "the log layers must be applied when set")
+			assert.Equal(t, tt.wantLevel, setter.level, "the controller's log level must be applied")
+			assert.Equal(t, tt.wantFlows, setter.flows, "the controller's log workflows must be applied")
+			assert.Equal(t, tt.wantLayers, setter.layers, "the controller's log layers must be applied")
+		})
+	}
+}
+
+// TestRegister_NilControllerIsAnError pins that registering without a controller fails before any
+// host discovery (the strict mocks have no expectations).
+func TestRegister_NilControllerIsAnError(t *testing.T) {
+	core, _ := newTestCore(t)
+	core.controller = nil
+
+	err := core.register(context.Background(), time.Minute, true)
+
+	assert.ErrorContains(t, err, "controller is not configured", "a missing controller must be reported")
+	assert.Nil(t, core.registeredNode, "nothing may be recorded as registered")
+}
+
+// TestNewController_CHAPInfoUsesChapClient pins that the composed controller answers CHAP lookups
+// from the CHAP client, for the volume and node it was asked about.
+func TestNewController_CHAPInfoUsesChapClient(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	mockChap := mockNode.NewMockChapClient(ctrl)
+	ctx := context.Background()
+	want := &models.IscsiChapInfo{UseCHAP: true, IscsiUsername: "chap-user"}
+	mockChap.EXPECT().GetChap(ctx, "vol1", "node-a").Return(want, nil).Times(1)
+
+	controller := NewController(mockTridentController.NewMockClient(ctrl), mockChap)
+	got, err := controller.CHAPInfo(ctx, "vol1", "node-a")
+
+	require.NoError(t, err, "a CHAP lookup that succeeds must not fail")
+	assert.Same(t, want, got, "the CHAP client's answer must be returned as is")
+}
+
+// TestMergeHostWWPNMap pins that discovered FC initiators and targets are added to the registered
+// map without duplicates or loss, that an empty side yields the other side, and that the registered
+// map is not modified.
+func TestMergeHostWWPNMap(t *testing.T) {
+	const initiatorA, initiatorB = "0x1000000000000001", "0x1000000000000002"
+	const target1, target2 = "0x2000000000000001", "0x2000000000000002"
+	tests := []struct {
+		name       string
+		registered map[string][]string
+		discovered map[string][]string
+		want       map[string][]string
+	}{
+		{
+			name:       "nothing discovered keeps the registered map",
+			registered: map[string][]string{initiatorA: {target1}},
+			want:       map[string][]string{initiatorA: {target1}},
+		},
+		{
+			name:       "nothing registered takes the discovered map",
+			discovered: map[string][]string{initiatorB: {target2}},
+			want:       map[string][]string{initiatorB: {target2}},
+		},
+		{
+			name:       "both are merged without duplicates",
+			registered: map[string][]string{initiatorA: {target1}},
+			discovered: map[string][]string{initiatorA: {target1, target2}, initiatorB: {target2}},
+			want:       map[string][]string{initiatorA: {target1, target2}, initiatorB: {target2}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var before map[string][]string
+			if tt.registered != nil {
+				before = map[string][]string{}
+				for k, v := range tt.registered {
+					before[k] = append([]string(nil), v...)
+				}
+			}
+
+			got := mergeHostWWPNMap(tt.registered, tt.discovered)
+
+			assert.Equal(t, tt.want, got, "the merged map must hold every registered and discovered target once")
+			assert.Equal(t, before, tt.registered, "the registered map must not be modified")
+		})
+	}
 }

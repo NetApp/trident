@@ -388,3 +388,131 @@ func TestPruneISCSIAttachment_Success(t *testing.T) {
 	assert.Equal(t, tridentconfig.Block, resp.Protocol)
 	assert.Equal(t, req.VolumeAccessInfo, resp.VolumeAccessInfo)
 }
+
+// TestCore_Prune_UnreadableTrackingInfoContinuesWithRequest pins that a prune whose tracking file
+// cannot be read still prunes the iSCSI attachment described by the request, so obsolete paths are
+// removed even though stale self-healing sessions may remain.
+func TestCore_Prune_UnreadableTrackingInfoContinuesWithRequest(t *testing.T) {
+	ctx := context.Background()
+	core, mocks := newTestCore(t)
+	resetISCSISessionGlobals(t)
+	req := samplePruneRequest("vol1")
+	attachInfo := &models.AttachmentInfo{VolumePublishInfo: &models.VolumePublishInfo{
+		VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+			IscsiTargetIQN: req.IscsiTargetIQN, IscsiPortals: []string{"192.0.2.9:3260"},
+		}},
+	}}
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(ctx, "vol1").Return(nil, errors.New("tracking file is corrupt")).Times(1)
+	mocks.ISCSI.EXPECT().PruneAttachmentRetry(ctx, &models.VolumePublishInfo{VolumeAccessInfo: req.VolumeAccessInfo},
+		PruneAttachmentTimeoutShort).Return(attachInfo, nil).Times(1)
+	mocks.ISCSI.EXPECT().RemovePortalsFromSession(ctx, attachInfo.VolumePublishInfo, publishedISCSISessions).Times(1)
+
+	resp, err := core.Prune(ctx, "vol1", req)
+
+	require.NoError(t, err, "an unreadable tracking file must not fail the prune")
+	require.NotNil(t, resp, "a successful prune must return a response")
+	assert.Equal(t, req.VolumeAccessInfo, resp.VolumeAccessInfo, "the response must echo the retained access info")
+}
+
+// TestCore_Prune_NVMeErrorPaths pins that an NVMe prune rejects a request that names an NVMe identity
+// but has no tracked NVMe attachment as terminal, and that a failed driver prune or a failed
+// tracking update is returned unchanged without returning a response.
+func TestCore_Prune_NVMeErrorPaths(t *testing.T) {
+	pruneErr := errors.New("nvme disconnect failed")
+	updateErr := errors.New("tracking file is read-only")
+	tests := []struct {
+		name         string
+		trackingInfo func() *models.VolumeTrackingInfo
+		trackingErr  error
+		setupMocks   func(mocks *testMocks)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			name:         "no tracked attachment for an identified request",
+			trackingInfo: func() *models.VolumeTrackingInfo { return nil },
+			trackingErr:  errors.NotFoundError("not found"),
+			setupMocks:   func(*testMocks) {},
+			assertErr:    assertTerminalReconciliationError("NVMe tracking info not found"),
+		},
+		{
+			name:         "tracked attachment is not NVMe",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(ISCSI) },
+			setupMocks:   func(*testMocks) {},
+			assertErr:    assertTerminalReconciliationError("NVMe tracking info not found"),
+		},
+		{
+			name:         "driver prune fails",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(NVMe) },
+			setupMocks: func(mocks *testMocks) {
+				mocks.NVMeDriver.EXPECT().Prune(gomock.Any(), gomock.Any(), gomock.Any()).Return(pruneErr).Times(1)
+			},
+			assertErr: errorIs(pruneErr),
+		},
+		{
+			name:         "tracking update fails",
+			trackingInfo: func() *models.VolumeTrackingInfo { return sampleTrackingInfo(NVMe) },
+			setupMocks: func(mocks *testMocks) {
+				mocks.NVMeDriver.EXPECT().Prune(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).Return(updateErr).Times(1)
+			},
+			assertErr: errorIs(updateErr),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			req := PruneRequest{Protocol: tridentconfig.Block, VolumeAccessInfo: samplePublishInfo(NVMe).VolumeAccessInfo}
+			req.NVMeTargetIPs = []string{"192.0.2.11"}
+			mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(tt.trackingInfo(), tt.trackingErr).Times(1)
+			tt.setupMocks(mocks)
+
+			resp, err := core.Prune(context.Background(), "vol1", req)
+
+			tt.assertErr(t, err, "the NVMe prune must fail with the documented error")
+			assert.Nil(t, resp, "a failed prune must not return a response")
+		})
+	}
+}
+
+// TestPruneISCSIAttachment_StopsOnLimiterOrSessionLockWait pins that an iSCSI prune returns the
+// limiter's rejection, or MaxWaitExceeded when the session lock wait is exceeded, before pruning
+// any path.
+func TestPruneISCSIAttachment_StopsOnLimiterOrSessionLockWait(t *testing.T) {
+	admissionErr := errors.New("prune limiter rejected the request")
+	tests := []struct {
+		name      string
+		setup     func(ctx context.Context, t *testing.T, core *Core)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "limiter rejects the prune",
+			setup: func(ctx context.Context, t *testing.T, core *Core) {
+				withRejectingLimiter(t, core, ctx, pruneISCSIAttachmentKey, admissionErr)
+			},
+			assertErr: errorIs(admissionErr),
+		},
+		{
+			name:  "session lock wait exceeded",
+			setup: func(_ context.Context, t *testing.T, _ *Core) { withExpiredSharedLockTimeout(t) },
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsMaxWaitExceededError(err), "the lock wait must be a MaxWaitExceeded error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, _ := newTestCore(t)
+			tt.setup(ctx, t, core)
+
+			resp, err := core.pruneISCSIAttachment(ctx, "vol1", samplePruneRequest("vol1"), samplePublishInfo(ISCSI))
+
+			tt.assertErr(t, err, "the iSCSI prune must fail with the documented error")
+			assert.Nil(t, resp, "a failed prune must not return a response")
+			assertSharedLockReleased(t, iSCSISelfHealingSessionLock)
+		})
+	}
+}

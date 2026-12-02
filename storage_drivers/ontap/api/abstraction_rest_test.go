@@ -14,11 +14,13 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	mockapi "github.com/netapp/trident/mocks/mock_storage_drivers/mock_ontap"
 	sa "github.com/netapp/trident/storage_attribute"
 	"github.com/netapp/trident/storage_drivers/ontap/api"
+	"github.com/netapp/trident/storage_drivers/ontap/api/rest/client/cluster"
 	nas "github.com/netapp/trident/storage_drivers/ontap/api/rest/client/n_a_s"
 	nvme "github.com/netapp/trident/storage_drivers/ontap/api/rest/client/n_v_me"
 	"github.com/netapp/trident/storage_drivers/ontap/api/rest/client/networking"
@@ -6494,6 +6496,2102 @@ func TestOntapAPIREST_VolumeMove(t *testing.T) {
 	jobID, err = oapi.VolumeMove(ctx, "vol1", "aggr1", true)
 	assert.NoError(t, err)
 	assert.Empty(t, jobID, "dry-run returns empty job ID")
+}
+
+// The field lists the REST abstraction asks ONTAP for, so expectations match the exact request.
+var (
+	restVolumeInfoFields = []string{
+		"type", "size", "comment", "aggregates", "nas", "guarantee",
+		"snapshot_policy", "snapshot_directory_access_enabled",
+		"space.snapshot.used", "space.snapshot.reserve_percent",
+		"nas.export_policy.name", "autosize.mode",
+		"nas.security_style", "nas.unix_permissions", "nas.gid",
+		"encryption.enabled", "tiering.policy", "qos.policy.name",
+	}
+	restFlexgroupInfoFields = []string{
+		"type", "size", "comment", "aggregates", "nas", "guarantee", "snapshot_policy",
+		"snapshot_directory_access_enabled", "space.snapshot.used", "space.snapshot.reserve_percent",
+		"nas.export_policy.name", "nas.security_style", "nas.unix_permissions", "nas.gid",
+		"encryption.enabled", "tiering.policy", "qos.policy.name", "state",
+	}
+	restLunGetFields = []string{
+		"lun_maps.igroup.name", "lun_maps.logical_unit_number", "space.size", "comment", "qos_policy.name",
+		"status.mapped", "location.volume.name", "create_time", "enabled", "serial_number", "status.state", "os_type",
+	}
+	restNamespaceGetFields = []string{
+		"os_type", "location.volume.name", "space.size", "space.block_size", "status.state", "comment",
+	}
+	restVolumeListByAttrsFields = []string{
+		"aggregates", "snapshot_directory_access_enabled", "encryption.enabled", "guarantee.type",
+		"snapshot_policy.name", "nas.path",
+	}
+)
+
+// newSnapshotDeleteRestError builds the RestError PollJobStatus returns when ONTAP fails a snapshot delete job.
+func newSnapshotDeleteRestError(code int64) api.RestError {
+	return api.NewRestErrorFromPayload(&models.Job{
+		State:   new("failure"),
+		Message: new("snapshot delete failed"),
+		Code:    new(code),
+	})
+}
+
+// expectRESTVolumeSnapshotDelete sets up one VolumeSnapshotDelete attempt whose delete job ends with pollErr.
+func expectRESTVolumeSnapshotDelete(rsi *mockapi.MockRestClientInterface, pollErr error) {
+	volume := getVolumeInfo()
+	volume.UUID = new("fake-volumeUUID")
+	snapshot := getSnapshot()
+	jobLink := models.JobLink{UUID: new(strfmt.UUID("1234"))}
+	snapResponse := storage.SnapshotDeleteAccepted{Payload: &models.SnapshotJobLinkResponse{Job: &jobLink}}
+
+	rsi.EXPECT().VolumeGetByName(ctx, "fake-volume", restVolumeInfoFields).Return(volume, nil).Times(1)
+	rsi.EXPECT().SnapshotGetByName(ctx, "fake-volumeUUID", "fake-snapshot").Return(snapshot, nil).Times(1)
+	rsi.EXPECT().SnapshotDelete(ctx, "fake-volumeUUID", *snapshot.UUID).Return(&snapResponse, nil).Times(1)
+	rsi.EXPECT().PollJobStatus(ctx, &models.JobLinkResponse{Job: &jobLink}).Return(pollErr).Times(1)
+}
+
+// TestOntapAPIREST_VolumeSnapshotDeleteWithRetry pins that a snapshot delete is retried while the snapshot is busy,
+// stops when the retry budget or timeout is spent, and rejects a retry count that does not fit in uint64.
+func TestOntapAPIREST_VolumeSnapshotDeleteWithRetry(t *testing.T) {
+	tests := []struct {
+		name       string
+		maxRetries int
+		timeout    time.Duration
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "deleted on the first attempt",
+			maxRetries: 3,
+			timeout:    time.Minute,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTVolumeSnapshotDelete(rsi, nil)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:       "busy once, then deleted on the retry",
+			maxRetries: 1,
+			timeout:    time.Minute,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTVolumeSnapshotDelete(rsi, newSnapshotDeleteRestError(1638555))
+				expectRESTVolumeSnapshotDelete(rsi, nil)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:       "busy with no retries left",
+			maxRetries: 0,
+			timeout:    time.Minute,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTVolumeSnapshotDelete(rsi, newSnapshotDeleteRestError(1638555))
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "snapshot fake-snapshot was not deleted after 60.00 seconds",
+					"a busy snapshot with no retries left must report that it was not deleted")
+			},
+		},
+		{
+			name:       "timeout spent after the first attempt",
+			maxRetries: 5,
+			timeout:    time.Nanosecond,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTVolumeSnapshotDelete(rsi, errors.New("delete job failed"))
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "was not deleted after",
+					"a delete that fails once the timeout is spent must not be retried")
+			},
+		},
+		{
+			name:       "negative retry count",
+			maxRetries: -1,
+			timeout:    time.Minute,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "maxRetries -1 overflows uint64",
+					"a negative retry count must be rejected before any delete is sent")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.VolumeSnapshotDeleteWithRetry(ctx, "fake-snapshot", "fake-volume", tt.maxRetries, tt.timeout)
+
+			tt.assertErr(t, err, "unexpected VolumeSnapshotDeleteWithRetry result")
+		})
+	}
+}
+
+// TestOntapAPIREST_JobGet pins how a REST job is mapped to the driver's Job: every ONTAP state, the optional
+// message, error and times, and the errors for a missing or unknown state.
+func TestOntapAPIREST_JobGet(t *testing.T) {
+	const jobID = "f1e2d3c4-job"
+	start := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	end := start.Add(90 * time.Second)
+
+	tests := []struct {
+		name      string
+		result    *cluster.JobGetOK
+		apiErr    error
+		expected  *api.Job
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "client error",
+			apiErr: errors.New("connection refused"),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error getting job f1e2d3c4-job: connection refused",
+					"the client error must be returned with the job ID")
+			},
+		},
+		{
+			name: "nil result",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected nil job result", "a nil result must be an error")
+			},
+		},
+		{
+			name:   "nil payload",
+			result: &cluster.JobGetOK{},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected nil job result", "a nil payload must be an error")
+			},
+		},
+		{
+			name:   "nil state",
+			result: &cluster.JobGetOK{Payload: &models.Job{Message: new("no state")}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected nil job state",
+					"a job without a state must be an error")
+			},
+		},
+		{
+			name: "success with message, error and times",
+			result: &cluster.JobGetOK{Payload: &models.Job{
+				State:     new(models.JobStateSuccess),
+				Message:   new("volume moved"),
+				Error:     &models.JobInlineError{Message: new("warning only")},
+				StartTime: new(strfmt.DateTime(start)),
+				EndTime:   new(strfmt.DateTime(end)),
+			}},
+			expected: &api.Job{
+				State: api.JobStateSuccess, Message: "volume moved", Error: "warning only",
+				StartTime: &start, EndTime: &end,
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "failure with an error that has no message",
+			result: &cluster.JobGetOK{Payload: &models.Job{
+				State: new(models.JobStateFailure),
+				Error: &models.JobInlineError{Code: new("917")},
+			}},
+			expected:  &api.Job{State: api.JobStateFailure},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "running with zero times",
+			result: &cluster.JobGetOK{Payload: &models.Job{
+				State:     new(models.JobStateRunning),
+				StartTime: new(strfmt.DateTime(time.Time{})),
+				EndTime:   new(strfmt.DateTime(time.Time{})),
+			}},
+			expected:  &api.Job{State: api.JobStateRunning},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "queued is reported as running",
+			result:    &cluster.JobGetOK{Payload: &models.Job{State: new(models.JobStateQueued)}},
+			expected:  &api.Job{State: api.JobStateRunning},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "paused is reported as running",
+			result:    &cluster.JobGetOK{Payload: &models.Job{State: new(models.JobStatePaused)}},
+			expected:  &api.Job{State: api.JobStateRunning},
+			assertErr: assert.NoError,
+		},
+		{
+			name:   "unknown state",
+			result: &cluster.JobGetOK{Payload: &models.Job{State: new("exploded")}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected job state exploded for job f1e2d3c4-job",
+					"an unknown state must be an error naming the state and the job")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().JobGet(ctx, jobID, []string{"**"}).Return(tt.result, tt.apiErr).Times(1)
+
+			job, err := oapi.JobGet(ctx, jobID)
+
+			tt.assertErr(t, err, "unexpected JobGet error")
+			assert.Equal(t, tt.expected, job, "the job must carry the mapped state, message, error and times")
+		})
+	}
+}
+
+// TestOntapAPIREST_GetNodeForAggregate pins that the owning node of the named aggregate is returned, records for
+// other or unnamed aggregates are skipped, and missing node data is an error.
+func TestOntapAPIREST_GetNodeForAggregate(t *testing.T) {
+	const aggrName = "aggr1"
+	fields := []string{"node.uuid", "node.name"}
+	listOf := func(aggrs ...*models.Aggregate) *storage.AggregateCollectionGetOK {
+		return &storage.AggregateCollectionGetOK{
+			Payload: &models.AggregateResponse{AggregateResponseInlineRecords: aggrs},
+		}
+	}
+	apiErr := errors.New("aggregate list failed")
+
+	tests := []struct {
+		name      string
+		response  *storage.AggregateCollectionGetOK
+		apiErr    error
+		expected  *api.Node
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "list fails",
+			apiErr: apiErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, apiErr, "the list error must be returned unchanged")
+			},
+		},
+		{
+			name: "nil response",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error looking up aggregate: aggr1", "a nil response is an error")
+			},
+		},
+		{
+			name:     "nil payload",
+			response: &storage.AggregateCollectionGetOK{},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error looking up aggregate: aggr1", "a nil payload is an error")
+			},
+		},
+		{
+			name:     "only other aggregates",
+			response: listOf(nil, &models.Aggregate{}, &models.Aggregate{Name: new("aggr2")}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "aggregate aggr1 not found",
+					"an aggregate missing from the list must be reported as not found")
+			},
+		},
+		{
+			name:     "node missing",
+			response: listOf(&models.Aggregate{Name: new(aggrName)}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "node information for aggregate aggr1 is missing",
+					"an aggregate without node data must be an error")
+			},
+		},
+		{
+			name: "node name missing",
+			response: listOf(&models.Aggregate{
+				Name: new(aggrName), Node: &models.AggregateInlineNode{UUID: new("node-uuid-1")},
+			}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "is incomplete", "a node without a name must be an error")
+			},
+		},
+		{
+			name: "node UUID missing",
+			response: listOf(&models.Aggregate{
+				Name: new(aggrName), Node: &models.AggregateInlineNode{Name: new("node-a")},
+			}),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "is incomplete", "a node without a UUID must be an error")
+			},
+		},
+		{
+			name: "node found after skipping other records",
+			response: listOf(
+				nil,
+				&models.Aggregate{Name: new("aggr2"), Node: &models.AggregateInlineNode{
+					Name: new("node-b"), UUID: new("node-uuid-2"),
+				}},
+				&models.Aggregate{Name: new(aggrName), Node: &models.AggregateInlineNode{
+					Name: new("node-a"), UUID: new("node-uuid-1"),
+				}},
+			),
+			expected:  &api.Node{Name: "node-a", UUID: "node-uuid-1"},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().AggregateList(ctx, aggrName, fields).Return(tt.response, tt.apiErr).Times(1)
+
+			node, err := oapi.GetNodeForAggregate(ctx, aggrName)
+
+			tt.assertErr(t, err, "unexpected GetNodeForAggregate error")
+			assert.Equal(t, tt.expected, node, "the node must be the one that owns the named aggregate")
+		})
+	}
+}
+
+const (
+	restSUName     = "su-vol1"
+	restSUUUID     = "7f3c-su-uuid"
+	restSUSnap     = "snap-daily"
+	restSUSnapUUID = "9a8b-snap-uuid"
+	restSUClone    = "su-vol1-clone"
+	restSUSnapTime = "2026-01-02T03:04:05.000Z"
+)
+
+// expectRESTStorageUnitLookup sets up the StorageUnitGetByName call that resolves restSUName to restSUUUID.
+func expectRESTStorageUnitLookup(rsi *mockapi.MockRestClientInterface) {
+	rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(&models.StorageUnit{
+		Name: new(restSUName), UUID: new(restSUUUID),
+	}, nil).Times(1)
+}
+
+// newRESTSUSnapshot returns a storage unit snapshot record with the given name and the fixed creation time.
+func newRESTSUSnapshot(t *testing.T, name string) *models.StorageUnitSnapshot {
+	t.Helper()
+	created, err := strfmt.ParseDateTime(restSUSnapTime)
+	require.NoError(t, err, "the fixed snapshot create time must parse")
+	return &models.StorageUnitSnapshot{Name: new(name), CreateTime: &created}
+}
+
+// TestOntapAPIREST_StorageUnitSnapshotInfo pins that exactly one matching snapshot is returned, that a missing
+// storage unit or snapshot is a NotFoundError, and that duplicate or incomplete records are errors.
+func TestOntapAPIREST_StorageUnitSnapshotInfo(t *testing.T) {
+	listErr := errors.New("snapshot list failed")
+	responseOf := func(records ...*models.StorageUnitSnapshot) *s_a_n.StorageUnitSnapshotCollectionGetOK {
+		return &s_a_n.StorageUnitSnapshotCollectionGetOK{
+			Payload: &models.StorageUnitSnapshotResponse{StorageUnitSnapshotResponseInlineRecords: records},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		setupMocks func(t *testing.T, rsi *mockapi.MockRestClientInterface)
+		expected   *api.Snapshot
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "storage unit not found",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(nil,
+					api.NotFoundError("storage unit su-vol1 not found")).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing storage unit must be a NotFoundError")
+			},
+		},
+		{
+			name: "storage unit without a UUID",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(&models.StorageUnit{
+					Name: new(restSUName),
+				}, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err),
+					"a storage unit without a UUID must be a NotFoundError")
+			},
+		},
+		{
+			name: "snapshot list fails",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(nil,
+					listErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, listErr, "the list error must be wrapped")
+			},
+		},
+		{
+			name: "nil response",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(nil, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a nil response must be a NotFoundError")
+			},
+		},
+		{
+			name: "no records",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(responseOf(),
+					nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "an empty record list must be a NotFoundError")
+			},
+		},
+		{
+			name: "two records",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(
+					responseOf(newRESTSUSnapshot(t, restSUSnap), newRESTSUSnapshot(t, restSUSnap)), nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "should have exactly 1 record, not: 2",
+					"duplicate snapshots must be an error")
+			},
+		},
+		{
+			name: "record without a creation time",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(
+					responseOf(&models.StorageUnitSnapshot{Name: new(restSUSnap)}), nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error getting snapshot snap-daily for volume su-vol1",
+					"an incomplete record must be an error")
+			},
+		},
+		{
+			name: "snapshot found",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotListByName(ctx, restSUUUID, restSUSnap).Return(
+					responseOf(newRESTSUSnapshot(t, restSUSnap)), nil).Times(1)
+			},
+			expected:  &api.Snapshot{Name: restSUSnap, CreateTime: restSUSnapTime},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(t, rsi)
+
+			snap, err := oapi.StorageUnitSnapshotInfo(ctx, restSUSnap, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitSnapshotInfo error")
+			assert.Equal(t, tt.expected, snap, "the snapshot must carry the record's name and creation time")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitSnapshotList pins that every complete snapshot record of the storage unit is
+// returned, incomplete records are skipped, and lookup or list failures are errors.
+func TestOntapAPIREST_StorageUnitSnapshotList(t *testing.T) {
+	suErr := errors.New("storage unit lookup failed")
+	listErr := errors.New("snapshot list failed")
+
+	tests := []struct {
+		name       string
+		setupMocks func(t *testing.T, rsi *mockapi.MockRestClientInterface)
+		expected   *api.Snapshots
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "storage unit lookup fails",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(nil, suErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, suErr, "the lookup error must be returned")
+			},
+		},
+		{
+			name: "list fails",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotList(ctx, restSUUUID).Return(nil, listErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, listErr, "the list error must be wrapped")
+			},
+		},
+		{
+			name: "nil payload",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotList(ctx, restSUUUID).Return(
+					&s_a_n.StorageUnitSnapshotCollectionGetOK{}, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error enumerating snapshots", "a nil payload must be an error")
+			},
+		},
+		{
+			name: "incomplete records are skipped",
+			setupMocks: func(t *testing.T, rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotList(ctx, restSUUUID).Return(
+					&s_a_n.StorageUnitSnapshotCollectionGetOK{Payload: &models.StorageUnitSnapshotResponse{
+						StorageUnitSnapshotResponseInlineRecords: []*models.StorageUnitSnapshot{
+							newRESTSUSnapshot(t, "snap-a"),
+							{Name: new("no-create-time")},
+							{CreateTime: newRESTSUSnapshot(t, "x").CreateTime},
+							newRESTSUSnapshot(t, "snap-b"),
+						},
+					}}, nil).Times(1)
+			},
+			expected: &api.Snapshots{
+				{Name: "snap-a", CreateTime: restSUSnapTime},
+				{Name: "snap-b", CreateTime: restSUSnapTime},
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(t, rsi)
+
+			snaps, err := oapi.StorageUnitSnapshotList(ctx, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitSnapshotList error")
+			assert.Equal(t, tt.expected, snaps, "only complete snapshot records must be listed, in order")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitSnapshotRestore pins that the restore is sent for the resolved storage unit UUID
+// and that lookup and restore failures are returned.
+func TestOntapAPIREST_StorageUnitSnapshotRestore(t *testing.T) {
+	restoreErr := errors.New("restore rejected")
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "storage unit not found",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(nil, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing storage unit must be a NotFoundError")
+			},
+		},
+		{
+			name: "restore fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotRestore(ctx, restSUSnap, restSUUUID).Return(restoreErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, restoreErr, "the restore error must be wrapped")
+			},
+		},
+		{
+			name: "restored",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotRestore(ctx, restSUSnap, restSUUUID).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.StorageUnitSnapshotRestore(ctx, restSUSnap, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitSnapshotRestore result")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitCloneCreate pins that the clone is created from the resolved source UUID with the
+// clone name and snapshot, and that lookup and create failures are returned.
+func TestOntapAPIREST_StorageUnitCloneCreate(t *testing.T) {
+	suErr := errors.New("storage unit lookup failed")
+	cloneErr := errors.New("clone rejected")
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "source lookup fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(nil, suErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, suErr, "the lookup error must be returned unchanged")
+			},
+		},
+		{
+			name: "clone fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitCloneCreate(ctx, restSUUUID, restSUClone, restSUSnap).Return(
+					cloneErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, cloneErr, "the clone error must be wrapped")
+			},
+		},
+		{
+			name: "clone created",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitCloneCreate(ctx, restSUUUID, restSUClone, restSUSnap).Return(
+					nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.StorageUnitCloneCreate(ctx, restSUClone, restSUName, restSUSnap)
+
+			tt.assertErr(t, err, "unexpected StorageUnitCloneCreate result")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitCloneSplitStart pins that the split is started for the resolved clone UUID and that
+// lookup and split failures are returned.
+func TestOntapAPIREST_StorageUnitCloneSplitStart(t *testing.T) {
+	splitErr := errors.New("split rejected")
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "clone not found",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().StorageUnitGetByName(ctx, restSUName).Return(nil,
+					api.NotFoundError("storage unit su-vol1 not found")).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing clone must be a NotFoundError")
+			},
+		},
+		{
+			name: "split fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitCloneSplitStart(ctx, restSUUUID).Return(splitErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, splitErr, "the split error must be wrapped")
+			},
+		},
+		{
+			name: "split started",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitCloneSplitStart(ctx, restSUUUID).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.StorageUnitCloneSplitStart(ctx, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitCloneSplitStart result")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitListBySnapshotParent pins that the children of a snapshot are returned sorted by
+// name, no children gives nil, and a list failure is returned.
+func TestOntapAPIREST_StorageUnitListBySnapshotParent(t *testing.T) {
+	listErr := errors.New("list failed")
+
+	tests := []struct {
+		name      string
+		children  []string
+		apiErr    error
+		expected  api.VolumeNameList
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "list fails",
+			apiErr: listErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, listErr, "the list error must be returned unchanged")
+			},
+		},
+		{
+			name:      "no children",
+			children:  []string{},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "children sorted by name",
+			children:  []string{"clone-c", "clone-a", "clone-b"},
+			expected:  api.VolumeNameList{"clone-a", "clone-b", "clone-c"},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().StorageUnitListAllBackedBySnapshot(ctx, restSUName, restSUSnap).Return(tt.children,
+				tt.apiErr).Times(1)
+
+			children, err := oapi.StorageUnitListBySnapshotParent(ctx, restSUSnap, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitListBySnapshotParent error")
+			assert.Equal(t, tt.expected, children, "the children must be returned sorted by name")
+		})
+	}
+}
+
+// TestOntapAPIREST_StorageUnitSnapshotDelete_Errors pins how each failure of a storage unit snapshot delete is
+// reported: lookup errors, a missing snapshot or UUID, a failed delete call, and a failed delete job.
+func TestOntapAPIREST_StorageUnitSnapshotDelete_Errors(t *testing.T) {
+	jobResponse := &models.JobLinkResponse{Job: &models.JobLink{UUID: new(strfmt.UUID("5678"))}}
+	snapshot := &models.StorageUnitSnapshot{UUID: new(restSUSnapUUID), Name: new(restSUSnap)}
+	getErr := errors.New("snapshot lookup failed")
+	deleteErr := errors.New("delete rejected")
+	pollErr := errors.New("job lost")
+	otherRestErr := newSnapshotDeleteRestError(917)
+
+	expectDeleteJob := func(rsi *mockapi.MockRestClientInterface, pollResult error) {
+		expectRESTStorageUnitLookup(rsi)
+		rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(snapshot, nil).Times(1)
+		rsi.EXPECT().StorageUnitSnapshotDelete(ctx, restSUUUID, restSUSnapUUID).Return(jobResponse, nil).Times(1)
+		rsi.EXPECT().PollJobStatus(ctx, jobResponse).Return(pollResult).Times(1)
+	}
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "snapshot lookup fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(nil,
+					getErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, getErr, "a lookup failure must be wrapped") &&
+					assert.False(t, errors.IsNotFoundError(err), "a lookup failure must not look like NotFound")
+			},
+		},
+		{
+			name: "snapshot missing",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(nil, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsNotFoundError(err), "a missing snapshot must be a NotFoundError")
+			},
+		},
+		{
+			name: "snapshot without a UUID",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(
+					&models.StorageUnitSnapshot{Name: new(restSUSnap)}, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error looking up snapshot: snap-daily",
+					"a snapshot without a UUID cannot be deleted")
+			},
+		},
+		{
+			name: "delete call fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(
+					snapshot, nil).Times(1)
+				rsi.EXPECT().StorageUnitSnapshotDelete(ctx, restSUUUID, restSUSnapUUID).Return(nil,
+					deleteErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, deleteErr, "the delete error must be wrapped")
+			},
+		},
+		{
+			name: "delete returns no job",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectRESTStorageUnitLookup(rsi)
+				rsi.EXPECT().StorageUnitSnapshotGetByName(ctx, restSUSnap, restSUUUID).Return(
+					snapshot, nil).Times(1)
+				rsi.EXPECT().StorageUnitSnapshotDelete(ctx, restSUUUID, restSUSnapUUID).Return(nil, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "no job link found", "a delete without a job must be an error")
+			},
+		},
+		{
+			name: "delete job reports the snapshot busy",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectDeleteJob(rsi, newSnapshotDeleteRestError(1638555))
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, api.IsSnapshotBusyError(err), "a busy snapshot must be a SnapshotBusyError")
+			},
+		},
+		{
+			name: "delete job reports a SnapMirror reference",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectDeleteJob(rsi, newSnapshotDeleteRestError(1638483))
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, api.IsSnapshotReferencedByMirrorError(err),
+					"a snapshot held by SnapMirror must be a SnapshotReferencedByMirrorError")
+			},
+		},
+		{
+			name: "delete job fails with another ONTAP code",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectDeleteJob(rsi, otherRestErr)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherRestErr), err, "any other job error must be returned unchanged")
+			},
+		},
+		{
+			name: "delete job fails without a REST error",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				expectDeleteJob(rsi, pollErr)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, pollErr, "a non-REST job error must be returned unchanged")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.StorageUnitSnapshotDelete(ctx, restSUSnap, restSUName)
+
+			tt.assertErr(t, err, "unexpected StorageUnitSnapshotDelete result")
+		})
+	}
+}
+
+// restMethodTraceConfig is the client config the abstraction layer reads for its entry and exit trace logs.
+var restMethodTraceConfig = api.ClientConfig{DebugTraceFlags: map[string]bool{"method": true}}
+
+// newRESTErrorResponse returns the ErrorResponse payload ONTAP sends with a failed REST call.
+func newRESTErrorResponse(code string, message *string) *models.ErrorResponse {
+	return &models.ErrorResponse{Error: &models.ReturnedError{Code: new(code), Message: message}}
+}
+
+// TestOntapAPIREST_FcpNodeGetNameRequest pins that the SVM's FCP target name is returned and that every missing
+// part of the response is an error.
+func TestOntapAPIREST_FcpNodeGetNameRequest(t *testing.T) {
+	apiErr := errors.New("fcp service lookup failed")
+
+	tests := []struct {
+		name      string
+		result    *s_a_n.FcpServiceGetOK
+		apiErr    error
+		expected  string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "lookup fails",
+			apiErr: apiErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, apiErr, "the lookup error must be returned unchanged")
+			},
+		},
+		{
+			name: "nil response",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "response is empty", "a nil response must be an error")
+			},
+		},
+		{
+			name:   "nil payload",
+			result: &s_a_n.FcpServiceGetOK{},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "payload is empty", "a nil payload must be an error")
+			},
+		},
+		{
+			name:   "no target",
+			result: &s_a_n.FcpServiceGetOK{Payload: &models.FcpService{}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "could not get FCP node name target",
+					"a missing target is an error")
+			},
+		},
+		{
+			name:   "target without a name",
+			result: &s_a_n.FcpServiceGetOK{Payload: &models.FcpService{Target: &models.FcpServiceInlineTarget{}}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "could not get FCP node name target",
+					"an unnamed target is an error")
+			},
+		},
+		{
+			name: "target name returned",
+			result: &s_a_n.FcpServiceGetOK{Payload: &models.FcpService{
+				Target: &models.FcpServiceInlineTarget{Name: new("20:00:00:50:56:bb:aa:01")},
+			}},
+			expected:  "20:00:00:50:56:bb:aa:01",
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().FcpNodeGetName(ctx, []string{"target.name"}).Return(tt.result, tt.apiErr).Times(1)
+
+			name, err := oapi.FcpNodeGetNameRequest(ctx)
+
+			tt.assertErr(t, err, "unexpected FcpNodeGetNameRequest error")
+			assert.Equal(t, tt.expected, name, "the FCP node name must be the target name")
+		})
+	}
+}
+
+// TestOntapAPIREST_NVMeNamespaceRename pins that the rename is sent with the namespace UUID and new name, and that
+// the client's result is returned.
+func TestOntapAPIREST_NVMeNamespaceRename(t *testing.T) {
+	renameErr := errors.New("rename rejected")
+
+	tests := []struct {
+		name      string
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "renamed", assertErr: assert.NoError},
+		{
+			name:   "rename fails",
+			apiErr: renameErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, renameErr, "the rename error must be returned unchanged")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+			rsi.EXPECT().NVMeNamespaceRename(ctx, "4e5f-ns-uuid", "ns-renamed").Return(tt.apiErr).Times(1)
+
+			err := oapi.NVMeNamespaceRename(ctx, "4e5f-ns-uuid", "ns-renamed")
+
+			tt.assertErr(t, err, "unexpected NVMeNamespaceRename result")
+		})
+	}
+}
+
+// TestOntapAPIREST_ExportRuleCreate_ErrorResponse pins how an ONTAP error response to an export rule create is
+// classified: the rule-exists code becomes an AlreadyExistsError, any other code is a wrapped error.
+func TestOntapAPIREST_ExportRuleCreate_ErrorResponse(t *testing.T) {
+	tests := []struct {
+		name      string
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "rule exists with ONTAP message",
+			apiErr: &nas.ExportRuleCreateDefault{
+				Payload: newRESTErrorResponse(api.EXPORT_POLICY_RULE_EXISTS, new("duplicate rule 10.0.0.1")),
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsAlreadyExistsError(err), "a rule-exists code must be AlreadyExists") &&
+					assert.ErrorContains(t, err, "duplicate rule 10.0.0.1", "the ONTAP message must be kept")
+			},
+		},
+		{
+			name:   "rule exists without a message",
+			apiErr: &nas.ExportRuleCreateDefault{Payload: newRESTErrorResponse(api.EXPORT_POLICY_RULE_EXISTS, nil)},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.True(t, errors.IsAlreadyExistsError(err), "a rule-exists code must be AlreadyExists") &&
+					assert.ErrorContains(t, err, "export rule already exists", "the default message must be used")
+			},
+		},
+		{
+			name:   "another ONTAP code",
+			apiErr: &nas.ExportRuleCreateDefault{Payload: newRESTErrorResponse("1703954", new("invalid clientmatch"))},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.False(t, errors.IsAlreadyExistsError(err), "other codes must not be AlreadyExists") &&
+					assert.ErrorContains(t, err, "error creating export rule", "other codes must be wrapped")
+			},
+		},
+		{
+			name:   "error response without an error body",
+			apiErr: &nas.ExportRuleCreateDefault{Payload: &models.ErrorResponse{}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "error creating export rule", "an empty body must be wrapped")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+			rsi.EXPECT().ExportRuleCreate(ctx, "policy1", "10.0.0.1", []string{"nfs"}, []string{"any"},
+				[]string{"any"}, []string{"any"}).Return(nil, tt.apiErr).Times(1)
+
+			err := oapi.ExportRuleCreate(ctx, "policy1", "10.0.0.1,10.0.0.2", sa.NFS)
+
+			tt.assertErr(t, err, "unexpected ExportRuleCreate result")
+		})
+	}
+}
+
+// TestOntapAPIREST_LunSetAttribute_Failures pins which attribute failures stop LunSetAttribute: the fstype, format
+// options and pool name are required, while the context and LUKS attributes are best effort.
+func TestOntapAPIREST_LunSetAttribute_Failures(t *testing.T) {
+	const lunPath = "/vol/vol1/lun0"
+	setErr := errors.New("attribute rejected")
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "fstype fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "ext4").Return(setErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, setErr, "an fstype failure must stop before any other attribute")
+			},
+		},
+		{
+			name: "context and LUKS fail but the rest is saved",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "ext4").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "context", "csi").Return(setErr).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "LUKS", "true").Return(setErr).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "formatOptions", "-F").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "poolName", "pool1").Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "format options fail",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "ext4").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "context", "csi").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "LUKS", "true").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "formatOptions", "-F").Return(setErr).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, setErr, "a format options failure must be returned") &&
+					assert.ErrorContains(t, err, "formatOptions", "the error must name the attribute")
+			},
+		},
+		{
+			name: "pool name fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "ext4").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "context", "csi").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "LUKS", "true").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "formatOptions", "-F").Return(nil).Times(1),
+					rsi.EXPECT().LunSetAttribute(ctx, lunPath, "poolName", "pool1").Return(setErr).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, setErr, "a pool name failure must be returned") &&
+					assert.ErrorContains(t, err, "pool name", "the error must name the attribute")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.LunSetAttribute(ctx, lunPath, "com.netapp.ndvp.fstype", "ext4", "csi", "true", "-F", "pool1")
+
+			tt.assertErr(t, err, "unexpected LunSetAttribute result")
+		})
+	}
+}
+
+// TestFlexVolInfoFromRestAttrsHelper_AllAttributes pins that every optional attribute ONTAP returns is copied:
+// named aggregates, snapshot directory access, tiering policy, encryption, guarantee and snapshot policy.
+func TestFlexVolInfoFromRestAttrsHelper_AllAttributes(t *testing.T) {
+	volume := &models.Volume{
+		Name: new("vol1"),
+		VolumeInlineAggregates: []*models.VolumeInlineAggregatesInlineArrayItem{
+			{Name: new("aggr1")}, {}, {Name: new("aggr2")},
+		},
+		SnapshotDirectoryAccessEnabled: new(true),
+		Movement:                       &models.VolumeInlineMovement{TieringPolicy: new("snapshot-only")},
+		Encryption:                     &models.VolumeInlineEncryption{Enabled: new(true)},
+		Nas:                            &models.VolumeInlineNas{Path: new("/vol1")},
+		Guarantee:                      &models.VolumeInlineGuarantee{Type: new("volume")},
+		SnapshotPolicy:                 &models.VolumeInlineSnapshotPolicy{Name: new("default")},
+	}
+
+	result, err := api.FlexVolInfoFromRestAttrsHelper(volume)
+
+	assert.NoError(t, err, "a complete volume must convert without error")
+	assert.Equal(t, &api.Volume{
+		Name:           "vol1",
+		Aggregates:     []string{"aggr1", "aggr2"},
+		SnapshotDir:    new(true),
+		TieringPolicy:  "snapshot-only",
+		Encrypt:        new(true),
+		JunctionPath:   "/vol1",
+		SpaceReserve:   "volume",
+		SnapshotPolicy: "default",
+	}, result, "every attribute ONTAP returned must be copied, and unnamed aggregates skipped")
+}
+
+// TestOntapAPIREST_VolumeListByAttrs_GuaranteeFilter pins that volumes whose guarantee differs from the requested
+// one are dropped, that the guarantee is left out of the ONTAP query, and that the caller's value is restored.
+func TestOntapAPIREST_VolumeListByAttrs_GuaranteeFilter(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	attrs := &api.Volume{Name: "vol*", SpaceReserve: "none"}
+	rsi.EXPECT().VolumeListByAttrs(ctx, attrs, restVolumeListByAttrsFields).DoAndReturn(
+		func(_ context.Context, query *api.Volume, _ []string) (*storage.VolumeCollectionGetOK, error) {
+			assert.Empty(t, query.SpaceReserve, "the guarantee must not be sent in the ONTAP query")
+			return &storage.VolumeCollectionGetOK{Payload: &models.VolumeResponse{
+				VolumeResponseInlineRecords: []*models.Volume{
+					{Name: new("vol-thick"), Guarantee: &models.VolumeInlineGuarantee{Type: new("volume")}},
+					{Name: new("vol-thin"), Guarantee: &models.VolumeInlineGuarantee{Type: new("none")}},
+				},
+			}}, nil
+		}).Times(1)
+
+	volumes, err := oapi.VolumeListByAttrs(ctx, attrs)
+
+	assert.NoError(t, err, "listing volumes must succeed")
+	if assert.Len(t, volumes, 1, "only the volume with the requested guarantee must be listed") {
+		assert.Equal(t, "vol-thin", volumes[0].Name, "the matching volume must be kept")
+	}
+	assert.Equal(t, "none", attrs.SpaceReserve, "the caller's guarantee must be restored after the query")
+}
+
+// TestOntapAPIREST_NVMeSubsystemCreate_Conflicts pins the error paths of NVMeSubsystemCreate around an existing or
+// concurrently created subsystem: a failed re-read, a re-read with missing fields, another ONTAP code, and an
+// existing subsystem with missing fields.
+func TestOntapAPIREST_NVMeSubsystemCreate_Conflicts(t *testing.T) {
+	const name, comment = "subsys-host1", "created by tests"
+	fields := []string{"target_nqn"}
+	alreadyExists := &nvme.NvmeSubsystemCreateDefault{
+		Payload: newRESTErrorResponse(api.NVME_SUBSYSTEM_ALREADY_EXISTS, new("already exists")),
+	}
+	otherCode := &nvme.NvmeSubsystemCreateDefault{Payload: newRESTErrorResponse("72089705", new("bad name"))}
+	getErr := errors.New("subsystem lookup failed")
+
+	tests := []struct {
+		name       string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "re-read after a conflict fails",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(nil, nil).Times(1),
+					rsi.EXPECT().NVMeSubsystemCreate(ctx, name, comment).Return(nil, alreadyExists).Times(1),
+					rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(nil, getErr).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, getErr, "the re-read error must be returned")
+			},
+		},
+		{
+			name: "re-read after a conflict misses fields",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(nil, nil).Times(1),
+					rsi.EXPECT().NVMeSubsystemCreate(ctx, name, comment).Return(nil, alreadyExists).Times(1),
+					rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(
+						&models.NvmeSubsystem{Name: new(name), UUID: new("ss-uuid")}, nil).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "returned with missing fields",
+					"a subsystem without an NQN is an error")
+			},
+		},
+		{
+			name: "create fails with another ONTAP code",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				gomock.InOrder(
+					rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(nil, nil).Times(1),
+					rsi.EXPECT().NVMeSubsystemCreate(ctx, name, comment).Return(nil, otherCode).Times(1),
+				)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherCode), err, "another ONTAP code must be returned unchanged")
+			},
+		},
+		{
+			name: "existing subsystem misses fields",
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				rsi.EXPECT().NVMeSubsystemGetByName(ctx, name, fields).Return(
+					&models.NvmeSubsystem{Name: new(name), TargetNqn: new("nqn.1992-08.com.netapp:sn.1")}, nil).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "returned with missing fields",
+					"a subsystem without a UUID is an error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+			tt.setupMocks(rsi)
+
+			subsystem, err := oapi.NVMeSubsystemCreate(ctx, name, comment)
+
+			tt.assertErr(t, err, "unexpected NVMeSubsystemCreate error")
+			assert.Nil(t, subsystem, "no subsystem may be returned with an error")
+		})
+	}
+}
+
+// newSnapmirrorRestError builds the RestError the REST client returns when a SnapMirror job fails with code.
+func newSnapmirrorRestError(code int64) api.RestError {
+	return api.NewRestErrorFromPayload(&models.Job{
+		State:   new("failure"),
+		Message: new("Another transfer is in progress"),
+		Code:    new(code),
+	})
+}
+
+// TestOntapAPIREST_SnapmirrorInitialize_ErrorResponse pins that an initialize rejected because a transfer is
+// already running is treated as success, while any other ONTAP error is returned.
+func TestOntapAPIREST_SnapmirrorInitialize_ErrorResponse(t *testing.T) {
+	inProgress := &snapmirror.SnapmirrorRelationshipTransferCreateDefault{
+		Payload: newRESTErrorResponse(api.SNAPMIRROR_TRANSFER_IN_PROGRESS, new("transfer in progress")),
+	}
+	otherCode := &snapmirror.SnapmirrorRelationshipTransferCreateDefault{
+		Payload: newRESTErrorResponse("13303825", new("relationship not found")),
+	}
+
+	tests := []struct {
+		name      string
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "transfer already in progress", apiErr: inProgress, assertErr: assert.NoError},
+		{
+			name:   "another ONTAP code",
+			apiErr: otherCode,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherCode), err, "another ONTAP code must be returned unchanged")
+			},
+		},
+		{
+			name:   "error response without an error body",
+			apiErr: &snapmirror.SnapmirrorRelationshipTransferCreateDefault{Payload: &models.ErrorResponse{}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Error(t, err, "an error response without a body must be returned")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().SnapmirrorInitialize(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src").Return(tt.apiErr).Times(1)
+
+			err := oapi.SnapmirrorInitialize(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src")
+
+			tt.assertErr(t, err, "unexpected SnapmirrorInitialize result")
+		})
+	}
+}
+
+// TestOntapAPIREST_SnapmirrorTransferInProgress pins that quiesce, abort and break turn both transfer-in-progress
+// codes into a NotReadyError, so the caller retries, and return any other error unchanged.
+func TestOntapAPIREST_SnapmirrorTransferInProgress(t *testing.T) {
+	type call func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface, apiErr error) error
+	quiesce := func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface, apiErr error) error {
+		rsi.EXPECT().SnapmirrorQuiesce(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src").Return(apiErr).Times(1)
+		return oapi.SnapmirrorQuiesce(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src")
+	}
+	abort := func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface, apiErr error) error {
+		rsi.EXPECT().SnapmirrorAbort(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src").Return(apiErr).Times(1)
+		return oapi.SnapmirrorAbort(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src")
+	}
+	breakMirror := func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface, apiErr error) error {
+		rsi.EXPECT().SnapmirrorBreak(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src", "snap1").Return(apiErr).Times(1)
+		return oapi.SnapmirrorBreak(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src", "snap1")
+	}
+	otherErr := newSnapmirrorRestError(13303825)
+
+	tests := []struct {
+		name      string
+		call      call
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "quiesce, transfer in progress", call: quiesce, apiErr: newSnapmirrorRestError(13303812)},
+		{
+			name: "quiesce, transfer in progress while breaking off",
+			call: quiesce, apiErr: newSnapmirrorRestError(13303808),
+		},
+		{name: "abort, transfer in progress", call: abort, apiErr: newSnapmirrorRestError(13303812)},
+		{name: "abort, transfer in progress while breaking off", call: abort, apiErr: newSnapmirrorRestError(13303808)},
+		{name: "break, transfer in progress", call: breakMirror, apiErr: newSnapmirrorRestError(13303812)},
+		{
+			name: "break, transfer in progress while breaking off",
+			call: breakMirror, apiErr: newSnapmirrorRestError(13303808),
+		},
+		{
+			name: "quiesce, another ONTAP code", call: quiesce, apiErr: otherErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherErr), err, "another ONTAP code must be returned unchanged")
+			},
+		},
+		{
+			name: "abort, another ONTAP code", call: abort, apiErr: otherErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherErr), err, "another ONTAP code must be returned unchanged")
+			},
+		},
+		{
+			name: "break, another ONTAP code", call: breakMirror, apiErr: otherErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.Equal(t, error(otherErr), err, "another ONTAP code must be returned unchanged")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+
+			err := tt.call(oapi, rsi, tt.apiErr)
+
+			if tt.assertErr == nil {
+				assert.True(t, api.IsNotReadyError(err), "a transfer in progress must be a NotReadyError")
+				return
+			}
+			tt.assertErr(t, err, "unexpected SnapMirror result")
+			assert.False(t, api.IsNotReadyError(err), "another ONTAP code must not be a NotReadyError")
+		})
+	}
+}
+
+// TestOntapAPIREST_SnapmirrorUpdate_ErrorResponse pins that the ONTAP message of a failed update is returned as
+// the error, and that the original error is kept when there is no message.
+func TestOntapAPIREST_SnapmirrorUpdate_ErrorResponse(t *testing.T) {
+	noMessage := &snapmirror.SnapmirrorRelationshipTransferCreateDefault{
+		Payload: newRESTErrorResponse("13303825", nil),
+	}
+
+	tests := []struct {
+		name     string
+		apiErr   error
+		expected error
+	}{
+		{
+			name: "ONTAP message returned",
+			apiErr: &snapmirror.SnapmirrorRelationshipTransferCreateDefault{
+				Payload: newRESTErrorResponse("13303825", new("relationship is not healthy")),
+			},
+			expected: errors.New("relationship is not healthy"),
+		},
+		{name: "no message keeps the original error", apiErr: noMessage, expected: noMessage},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().SnapmirrorUpdate(ctx, "vol1_dst", "snap1").Return(tt.apiErr).Times(1)
+
+			err := oapi.SnapmirrorUpdate(ctx, "vol1_dst", "snap1")
+
+			assert.Equal(t, tt.expected, err, "the update error must carry the ONTAP message when there is one")
+		})
+	}
+}
+
+// TestOntapAPIREST_SnapmirrorDeleteViaDestination_ErrorResponse pins that a delete rejected with any ONTAP code
+// other than modification-in-progress is an error and the release is not attempted.
+func TestOntapAPIREST_SnapmirrorDeleteViaDestination_ErrorResponse(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	apiErr := &snapmirror.SnapmirrorRelationshipTransferCreateDefault{
+		Payload: newRESTErrorResponse("13303825", new("relationship not found")),
+	}
+	rsi.EXPECT().SnapmirrorDeleteViaDestination(ctx, "vol1_dst", "svm_dst").Return(apiErr).Times(1)
+	rsi.EXPECT().SnapmirrorRelease(ctx, "vol1_dst", "svm_dst").Times(0)
+
+	err := oapi.SnapmirrorDeleteViaDestination(ctx, "vol1_dst", "svm_dst")
+
+	assert.ErrorContains(t, err, "error deleting snapmirror info for volume vol1_dst",
+		"a delete rejected with another ONTAP code must be an error")
+}
+
+// TestOntapAPIREST_SnapmirrorGet_Errors pins that a failed or empty SnapMirror lookup is an error.
+func TestOntapAPIREST_SnapmirrorGet_Errors(t *testing.T) {
+	fields := []string{
+		"state", "last_transfer_type", "transfer.state", "transfer.end_time", "healthy", "unhealthy_reason",
+		"policy.name", "transfer_schedule.name", "source.path", "destination.path",
+	}
+	getErr := errors.New("relationship lookup failed")
+
+	tests := []struct {
+		name      string
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "lookup fails",
+			apiErr: getErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, getErr, "the lookup error must be returned unchanged")
+			},
+		},
+		{
+			name: "nil relationship",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected error on snapmirror get",
+					"a nil relationship is an error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().SnapmirrorGet(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src", fields).Return(nil,
+				tt.apiErr).Times(1)
+
+			relationship, err := oapi.SnapmirrorGet(ctx, "vol1_dst", "svm_dst", "vol1", "svm_src")
+
+			tt.assertErr(t, err, "unexpected SnapmirrorGet error")
+			assert.Nil(t, relationship, "no relationship may be returned with an error")
+		})
+	}
+}
+
+// TestOntapAPIREST_SnapmirrorPolicyGet_Errors pins that a failed lookup, or anything other than exactly one
+// policy record, is an error.
+func TestOntapAPIREST_SnapmirrorPolicyGet_Errors(t *testing.T) {
+	getErr := errors.New("policy lookup failed")
+	policies := func(n int) *snapmirror.SnapmirrorPoliciesGetOK {
+		records := make([]*models.SnapmirrorPolicy, n)
+		for i := range records {
+			records[i] = &models.SnapmirrorPolicy{Name: new(fmt.Sprintf("policy%d", i)), Type: new("async")}
+		}
+		return &snapmirror.SnapmirrorPoliciesGetOK{
+			Payload: &models.SnapmirrorPolicyResponse{SnapmirrorPolicyResponseInlineRecords: records},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		response  *snapmirror.SnapmirrorPoliciesGetOK
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "lookup fails",
+			apiErr: getErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, getErr, "the lookup error must be returned unchanged")
+			},
+		},
+		{
+			name:     "no policy",
+			response: policies(0),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected error on snapmirror policy get",
+					"no policy is an error")
+			},
+		},
+		{
+			name:     "two policies",
+			response: policies(2),
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unexpected error on snapmirror policy get",
+					"two policies is an error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().SnapmirrorPolicyGet(ctx, "MirrorAllSnapshots").Return(tt.response, tt.apiErr).Times(1)
+
+			policy, err := oapi.SnapmirrorPolicyGet(ctx, "MirrorAllSnapshots")
+
+			tt.assertErr(t, err, "unexpected SnapmirrorPolicyGet error")
+			assert.Nil(t, policy, "no policy may be returned with an error")
+		})
+	}
+}
+
+// TestOntapAPIREST_EnsureLunMapped_MapFailures pins that a LUN that is not yet mapped is mapped with ONTAP choosing
+// the LUN ID, and that a failed or empty map response is an error with LUN ID -1.
+func TestOntapAPIREST_EnsureLunMapped_MapFailures(t *testing.T) {
+	const igroup, lunPath = "igroup-host1", "/vol/vol1/lun0"
+	mapErr := errors.New("map rejected")
+
+	tests := []struct {
+		name      string
+		response  *s_a_n.LunMapCreateCreated
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "map fails",
+			apiErr: mapErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "problem mapping LUN /vol/vol1/lun0: map rejected",
+					"the map error must be returned with the LUN path")
+			},
+		},
+		{
+			name: "nil response",
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "response nil", "a nil map response must be an error")
+			},
+		},
+		{
+			name:     "nil payload",
+			response: &s_a_n.LunMapCreateCreated{},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "response payload nil", "a nil map payload must be an error")
+			},
+		},
+		{
+			name:     "payload without a record count",
+			response: &s_a_n.LunMapCreateCreated{Payload: &models.LunMapResponse{}},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "response payload nil",
+					"a payload without a count must be an error")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().LunMapInfo(ctx, "", lunPath).Return(&s_a_n.LunMapCollectionGetOK{
+				Payload: &models.LunMapResponse{NumRecords: new(int64(0))},
+			}, nil).Times(1)
+			rsi.EXPECT().LunMap(ctx, igroup, lunPath, -1).Return(tt.response, tt.apiErr).Times(1)
+
+			lunID, err := oapi.EnsureLunMapped(ctx, igroup, lunPath)
+
+			tt.assertErr(t, err, "unexpected EnsureLunMapped error")
+			assert.Equal(t, -1, lunID, "a failed map must report LUN ID -1")
+		})
+	}
+}
+
+// TestOntapAPIREST_LunCreate_InvalidSize pins that a LUN with a size that is not a positive byte count is rejected
+// before anything is sent to ONTAP.
+func TestOntapAPIREST_LunCreate_InvalidSize(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+
+	err := oapi.LunCreate(ctx, api.Lun{Name: "/vol/vol1/lun0", Size: "not-a-size"})
+
+	assert.Error(t, err, "a LUN with an unparseable size must be rejected without calling ONTAP")
+}
+
+// TestOntapAPIREST_ConsistencyGroupSnapshot_Inputs pins that an empty snapshot name or volume list is rejected
+// before a consistency group is created, and that a group left by an earlier attempt, reported as a RestError
+// code, is reused.
+func TestOntapAPIREST_ConsistencyGroupSnapshot_Inputs(t *testing.T) {
+	const snapName = "snap-cg-inputs"
+	cgName := "cg-" + snapName
+	volumes := []string{"vol1", "vol2"}
+
+	tests := []struct {
+		name       string
+		snapName   string
+		volumes    []string
+		setupMocks func(rsi *mockapi.MockRestClientInterface)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "empty snapshot name",
+			volumes:    volumes,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "snapshot name cannot be empty", "an empty name must be rejected")
+			},
+		},
+		{
+			name:       "no volumes",
+			snapName:   snapName,
+			volumes:    []string{},
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {},
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorContains(t, err, "at least one volume", "an empty volume list must be rejected")
+			},
+		},
+		{
+			name:     "group already exists as a RestError code",
+			snapName: snapName,
+			volumes:  volumes,
+			setupMocks: func(rsi *mockapi.MockRestClientInterface) {
+				exists := api.NewRestErrorFromPayload(&models.Job{
+					State: new("failure"), Message: new("exists"), Code: new(int64(53411852)),
+				})
+				gomock.InOrder(
+					rsi.EXPECT().ConsistencyGroupCreateAndWait(ctx, cgName, volumes).Return(exists).Times(1),
+					rsi.EXPECT().ConsistencyGroupSnapshotAndWait(ctx, cgName, snapName).Return(nil).Times(1),
+					rsi.EXPECT().ConsistencyGroupDelete(ctx, cgName).Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			tt.setupMocks(rsi)
+
+			err := oapi.ConsistencyGroupSnapshot(ctx, tt.snapName, tt.volumes)
+
+			tt.assertErr(t, err, "unexpected ConsistencyGroupSnapshot result")
+		})
+	}
+}
+
+// TestOntapAPIREST_GetSVMAggregateSpace_Skips pins that a failed aggregate list is returned and that empty records
+// and records without block storage are skipped.
+func TestOntapAPIREST_GetSVMAggregateSpace_Skips(t *testing.T) {
+	fields := []string{"space.footprint", "space.block_storage.size", "space.block_storage.used"}
+	listErr := errors.New("aggregate list failed")
+
+	tests := []struct {
+		name      string
+		response  *storage.AggregateCollectionGetOK
+		apiErr    error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:   "list fails",
+			apiErr: listErr,
+			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
+				return assert.ErrorIs(t, err, listErr, "the list error must be returned unchanged")
+			},
+		},
+		{
+			name: "empty and incomplete records skipped",
+			response: &storage.AggregateCollectionGetOK{Payload: &models.AggregateResponse{
+				AggregateResponseInlineRecords: []*models.Aggregate{
+					nil,
+					{Name: new("aggr1"), Space: &models.AggregateInlineSpace{Footprint: new(int64(10))}},
+				},
+			}},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().AggregateList(ctx, "aggr1", fields).Return(tt.response, tt.apiErr).Times(1)
+
+			spaces, err := oapi.GetSVMAggregateSpace(ctx, "aggr1")
+
+			tt.assertErr(t, err, "unexpected GetSVMAggregateSpace error")
+			assert.Empty(t, spaces, "no space may be reported for skipped or failed records")
+		})
+	}
+}
+
+// TestOntapAPIREST_GetSVMAggregateAttributes_PanicRecovered pins that a response without a payload, which panics
+// while being read, is turned into an error instead of crashing the driver.
+func TestOntapAPIREST_GetSVMAggregateAttributes_PanicRecovered(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	rsi.EXPECT().AggregateList(ctx, "*", []string{"block_storage.primary.disk_type"}).Return(
+		&storage.AggregateCollectionGetOK{}, nil).Times(1)
+
+	aggrs, err := oapi.GetSVMAggregateAttributes(ctx)
+
+	assert.ErrorContains(t, err, "unable to inspect ONTAP backend", "the panic must be returned as an error")
+	assert.Nil(t, aggrs, "no aggregates may be returned after a panic")
+}
+
+// TestOntapAPIREST_SnapshotRecordsSkipped pins that snapshot records without a name or creation time are left out
+// of both the FlexVol and FlexGroup snapshot lists.
+func TestOntapAPIREST_SnapshotRecordsSkipped(t *testing.T) {
+	complete := getSnapshot()
+	response := &storage.SnapshotCollectionGetOK{Payload: &models.SnapshotResponse{
+		SnapshotResponseInlineRecords: []*models.Snapshot{
+			{Name: new("no-create-time")}, complete, {CreateTime: complete.CreateTime},
+		},
+	}}
+	expected := api.Snapshots{{Name: "fake-snapshot", CreateTime: complete.CreateTime.String()}}
+	volume := &models.Volume{Name: new("fake-volume"), UUID: new("fake-volumeUUID")}
+
+	t.Run("FlexVol", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().VolumeGetByName(ctx, "fake-volume", restVolumeInfoFields).Return(volume, nil).Times(1)
+		rsi.EXPECT().SnapshotList(ctx, "fake-volumeUUID").Return(response, nil).Times(1)
+
+		snaps, err := oapi.VolumeSnapshotList(ctx, "fake-volume")
+
+		assert.NoError(t, err, "listing snapshots must succeed")
+		assert.Equal(t, expected, snaps, "only complete snapshot records must be listed")
+	})
+
+	t.Run("FlexGroup", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().FlexGroupGetByName(ctx, "fake-volume", restFlexgroupInfoFields).Return(volume, nil).Times(1)
+		rsi.EXPECT().SnapshotList(ctx, "fake-volumeUUID").Return(response, nil).Times(1)
+
+		snaps, err := oapi.FlexgroupSnapshotList(ctx, "fake-volume")
+
+		assert.NoError(t, err, "listing snapshots must succeed")
+		assert.Equal(t, expected, snaps, "only complete snapshot records must be listed")
+	})
+}
+
+// TestOntapAPIREST_SnapshotDeleteByNameAndStyle_Errors pins that a NotFoundError from the lookup is returned with its
+// type, so callers can treat the snapshot as gone, and that a non-REST delete job error is returned unchanged.
+func TestOntapAPIREST_SnapshotDeleteByNameAndStyle_Errors(t *testing.T) {
+	t.Run("snapshot already gone", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		notFound := errors.NotFoundError("snapshot fake-snapshot not found")
+		rsi.EXPECT().SnapshotGetByName(ctx, "fake-volumeUUID", "fake-snapshot").Return(nil, notFound).Times(1)
+
+		err := oapi.SnapshotDeleteByNameAndStyle(ctx, "fake-snapshot", "fake-volume", "fake-volumeUUID")
+
+		assert.True(t, errors.IsNotFoundError(err), "a missing snapshot must stay a NotFoundError")
+	})
+
+	t.Run("delete job fails without a REST error", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		snapshot := getSnapshot()
+		jobLink := models.JobLink{UUID: new(strfmt.UUID("1234"))}
+		pollErr := errors.New("job lost")
+		rsi.EXPECT().SnapshotGetByName(ctx, "fake-volumeUUID", "fake-snapshot").Return(snapshot, nil).Times(1)
+		rsi.EXPECT().SnapshotDelete(ctx, "fake-volumeUUID", *snapshot.UUID).Return(&storage.SnapshotDeleteAccepted{
+			Payload: &models.SnapshotJobLinkResponse{Job: &jobLink},
+		}, nil).Times(1)
+		rsi.EXPECT().PollJobStatus(ctx, &models.JobLinkResponse{Job: &jobLink}).Return(pollErr).Times(1)
+
+		err := oapi.SnapshotDeleteByNameAndStyle(ctx, "fake-snapshot", "fake-volume", "fake-volumeUUID")
+
+		assert.ErrorIs(t, err, pollErr, "a non-REST job error must be returned unchanged")
+	})
+}
+
+// TestOntapAPIREST_PassThroughs pins that the methods that only delegate send their arguments to the REST client
+// unchanged and return its result.
+func TestOntapAPIREST_PassThroughs(t *testing.T) {
+	apiErr := errors.New("rejected")
+	volume := api.Volume{Name: "vol1", Comment: "updated"}
+
+	tests := []struct {
+		name string
+		run  func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error
+	}{
+		{
+			name: "VolumeModify",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().VolumeModify(ctx, volume).Return(apiErr).Times(1)
+				return oapi.VolumeModify(ctx, volume)
+			},
+		},
+		{
+			name: "FlexgroupModify",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().FlexgroupModify(ctx, volume).Return(apiErr).Times(1)
+				return oapi.FlexgroupModify(ctx, volume)
+			},
+		},
+		{
+			name: "LunMapAddReportingNode",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().LunMapAddReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node-a").Return(apiErr).Times(1)
+				return oapi.LunMapAddReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node-a")
+			},
+		},
+		{
+			name: "LunMapRemoveReportingNode",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().LunMapRemoveReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node-b").Return(
+					apiErr).Times(1)
+				return oapi.LunMapRemoveReportingNode(ctx, "igroup1", "/vol/vol1/lun0", "node-b")
+			},
+		},
+		{
+			name: "NVMeGetNamespaceUUIDsForSubsystem",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, "ss-uuid").Return(nil, apiErr).Times(1)
+				uuids, err := oapi.NVMeGetNamespaceUUIDsForSubsystem(ctx, "ss-uuid")
+				assert.Nil(t, uuids, "no UUIDs may be returned with an error")
+				return err
+			},
+		},
+		{
+			name: "ValidateAPIVersion",
+			run: func(oapi api.OntapAPIREST, rsi *mockapi.MockRestClientInterface) error {
+				rsi.EXPECT().SystemGetOntapVersion(ctx, true).Return("", apiErr).Times(1)
+				return oapi.ValidateAPIVersion(ctx)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+
+			err := tt.run(oapi, rsi)
+
+			assert.ErrorIs(t, err, apiErr, "the client's error must be returned")
+		})
+	}
+}
+
+// TestOntapAPIREST_TerminateAndIsREST pins that Terminate stops the REST client and that the REST abstraction
+// reports itself as REST.
+func TestOntapAPIREST_TerminateAndIsREST(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	rsi.EXPECT().Terminate().Times(1)
+
+	oapi.Terminate()
+
+	assert.True(t, oapi.IsREST(), "the REST abstraction must report REST")
+}
+
+// SUSPECTED BUG: VolumeListByAttrs dereferences a nil REST response after logging that no volume was found.
+// Expected: no volumes and no error; RestClient.VolumeListByAttrs returns (nil, nil) for an empty result.
+// Today: a nil pointer dereference panic on volumesResponse.Payload, which crashes the caller.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestOntapAPIREST_VolumeListByAttrs_SuspectedBug_NilResponseReturnsNoVolumes(t *testing.T) {
+// 	tests := []struct {
+// 		name  string
+// 		attrs *api.Volume
+// 	}{
+// 		{name: "named volume", attrs: &api.Volume{Name: "vol1"}},
+// 		{name: "any volume", attrs: &api.Volume{}},
+// 	}
+//
+// 	for _, tt := range tests {
+// 		t.Run(tt.name, func(t *testing.T) {
+// 			oapi, rsi := newMockOntapAPIREST(t)
+// 			rsi.EXPECT().VolumeListByAttrs(ctx, tt.attrs, restVolumeListByAttrsFields).Return(nil, nil).Times(1)
+//
+// 			var volumes api.Volumes
+// 			var err error
+// 			assert.NotPanics(t, func() {
+// 				volumes, err = oapi.VolumeListByAttrs(ctx, tt.attrs)
+// 			}, "a nil REST response must not panic")
+// 			assert.NoError(t, err, "a nil REST response means no matching volumes")
+// 			assert.Empty(t, volumes, "a nil REST response must list no volumes")
+// 		})
+// 	}
+// }
+
+// TestOntapAPIREST_FlexgroupCreate_InvalidSize pins that both FlexGroup create paths reject a size that is not a
+// positive byte count before anything is created.
+func TestOntapAPIREST_FlexgroupCreate_InvalidSize(t *testing.T) {
+	volume := api.Volume{Name: "fg1", Aggregates: []string{"aggr1"}, Size: "-5"}
+
+	t.Run("FlexgroupCreate", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+
+		err := oapi.FlexgroupCreate(ctx, volume)
+
+		assert.ErrorContains(t, err, "-5 is an invalid volume size", "a negative size must be rejected")
+	})
+
+	t.Run("FlexgroupCreateBalanced", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+		rsi.EXPECT().SupportsFeature(ctx, api.BalancedPlacement).Return(true).Times(1)
+
+		err := oapi.FlexgroupCreateBalanced(ctx, volume)
+
+		assert.ErrorContains(t, err, "-5 is an invalid volume size", "a negative size must be rejected")
+	})
+}
+
+// TestOntapAPIREST_OptionalAttributesCopied pins that the optional autosize mode, LUN OS type and namespace
+// comment are copied from the REST records.
+func TestOntapAPIREST_OptionalAttributesCopied(t *testing.T) {
+	t.Run("volume autosize mode", func(t *testing.T) {
+		volume := getVolumeInfo()
+		volume.Autosize = &models.VolumeInlineAutosize{Mode: new(models.VolumeInlineAutosizeModeGrowShrink)}
+
+		result, err := api.VolumeInfoFromRestAttrsHelper(volume)
+
+		require.NoError(t, err, "a complete volume must convert")
+		assert.Equal(t, "grow_shrink", result.AutosizeMode, "the autosize mode must be copied")
+	})
+
+	t.Run("LUN OS type", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		lun := getLunInfo()
+		lun.OsType = new("linux")
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+		rsi.EXPECT().LunGetByName(ctx, "/vol/fake-volume/fake-lunName", restLunGetFields).Return(lun, nil).Times(1)
+
+		result, err := oapi.LunGetByName(ctx, "/vol/fake-volume/fake-lunName")
+
+		require.NoError(t, err, "a complete LUN must convert")
+		assert.Equal(t, "linux", result.OsType, "the OS type must be copied")
+	})
+
+	t.Run("namespace comment", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+		rsi.EXPECT().NVMeNamespaceGetByName(ctx, "/vol/vol1/ns1", restNamespaceGetFields).Return(&models.NvmeNamespace{
+			Name: new("/vol/vol1/ns1"), UUID: new("ns-uuid"), Comment: new("pvc-1234 context"),
+		}, nil).Times(1)
+
+		result, err := oapi.NVMeNamespaceGetByName(ctx, "/vol/vol1/ns1")
+
+		require.NoError(t, err, "a complete namespace must convert")
+		assert.Equal(t, "pvc-1234 context", result.Comment, "the comment must be copied")
+	})
+}
+
+// TestOntapAPIREST_EmptyResponses pins how each lookup reports an empty ONTAP response: as not found, as an
+// error, or as an empty result.
+func TestOntapAPIREST_EmptyResponses(t *testing.T) {
+	t.Run("qtree not found", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().QtreeGet(ctx, "qtree1", "trident_qtree_pool_").Return(nil, nil).Times(1)
+
+		qtree, err := oapi.QtreeGetByName(ctx, "qtree1", "trident_qtree_pool_")
+
+		assert.True(t, errors.IsNotFoundError(err), "a missing qtree must be a NotFoundError")
+		assert.Nil(t, qtree, "no qtree may be returned when it is missing")
+	})
+
+	t.Run("igroups mapped to a LUN", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().LunMapList(ctx, "*", "/vol/vol1/lun0", []string{""}).Return(nil, nil).Times(1)
+
+		names, err := oapi.LunListIgroupsMapped(ctx, "/vol/vol1/lun0")
+
+		assert.ErrorContains(t, err, "LUN map response is empty", "an empty map list must be an error")
+		assert.Empty(t, names, "no igroups may be returned")
+	})
+
+	t.Run("LUNs mapped to an igroup", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().LunMapList(ctx, "igroup1", "*", []string{""}).Return(&s_a_n.LunMapCollectionGetOK{},
+			nil).Times(1)
+
+		names, err := oapi.IgroupListLUNsMapped(ctx, "igroup1")
+
+		assert.ErrorContains(t, err, "LUN map response is empty", "an empty map payload must be an error")
+		assert.Empty(t, names, "no LUNs may be returned")
+	})
+
+	t.Run("FCP interfaces", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().FcpInterfaceGet(ctx, []string{"target.name", "enabled"}).Return(nil, nil).Times(1)
+
+		names, err := oapi.FcpInterfaceGet(ctx, "svm1")
+
+		assert.NoError(t, err, "no FCP service is not an error")
+		assert.Nil(t, names, "no FCP service means no node names")
+	})
+}
+
+// TestOntapAPIREST_IgroupCreate_Conflict pins that an igroup created by someone else between the lookup and the
+// create, reported as HTTP 409, is treated as success.
+func TestOntapAPIREST_IgroupCreate_Conflict(t *testing.T) {
+	oapi, rsi := newMockOntapAPIREST(t)
+	rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+	gomock.InOrder(
+		rsi.EXPECT().IgroupGetByName(ctx, "igroup1", []string{""}).Return(nil, nil).Times(1),
+		rsi.EXPECT().IgroupCreate(ctx, "igroup1", "iscsi", "linux").Return(
+			errors.New("[POST /protocols/san/igroups][409] igroup exists")).Times(1),
+	)
+
+	err := oapi.IgroupCreate(ctx, "igroup1", "iscsi", "linux")
+
+	assert.NoError(t, err, "an igroup that already exists must not fail the create")
+}
+
+// TestOntapAPIREST_NVMeNamespaceWithoutUUID pins that changing the comment or QoS policy of a namespace that ONTAP
+// returns without a UUID is an error and nothing is modified.
+func TestOntapAPIREST_NVMeNamespaceWithoutUUID(t *testing.T) {
+	expectNamespace := func(rsi *mockapi.MockRestClientInterface) {
+		rsi.EXPECT().NVMeNamespaceGetByName(ctx, "/vol/vol1/ns1", restNamespaceGetFields).Return(&models.NvmeNamespace{
+			Name: new("/vol/vol1/ns1"),
+		}, nil).Times(1)
+	}
+
+	t.Run("set comment", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(4)
+		expectNamespace(rsi)
+
+		err := oapi.NVMeNamespaceSetComment(ctx, "/vol/vol1/ns1", "new comment")
+
+		assert.ErrorContains(t, err, "namespace /vol/vol1/ns1 not found", "a namespace without a UUID is not found")
+	})
+
+	t.Run("set QoS policy", func(t *testing.T) {
+		oapi, rsi := newMockOntapAPIREST(t)
+		rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(4)
+		expectNamespace(rsi)
+
+		err := oapi.NVMeNamespaceSetQosPolicyGroup(ctx, "/vol/vol1/ns1", api.QosPolicyGroup{Name: "gold"})
+
+		assert.ErrorContains(t, err, "namespace /vol/vol1/ns1 not found", "a namespace without a UUID is not found")
+	})
+}
+
+// TestOntapAPIREST_NVMeAddHostToSubsystem_SkipsEmptyHosts pins that host records without an NQN are ignored and
+// the new host is added.
+func TestOntapAPIREST_NVMeAddHostToSubsystem_SkipsEmptyHosts(t *testing.T) {
+	const hostNQN = "nqn.2014-08.org.nvmexpress:uuid:host-1"
+	oapi, rsi := newMockOntapAPIREST(t)
+	rsi.EXPECT().ClientConfig().Return(restMethodTraceConfig).Times(2)
+	rsi.EXPECT().NVMeGetHostsOfSubsystem(ctx, "ss-uuid").Return([]*models.NvmeSubsystemHost{
+		nil, {}, {Nqn: new("nqn.2014-08.org.nvmexpress:uuid:host-2")},
+	}, nil).Times(1)
+	rsi.EXPECT().NVMeAddHostNqnToSubsystem(ctx, hostNQN, "ss-uuid").Return(nil).Times(1)
+
+	err := oapi.NVMeAddHostToSubsystem(ctx, hostNQN, "ss-uuid")
+
+	assert.NoError(t, err, "a new host must be added after skipping empty host records")
 }
 
 func TestVolumeInfoFromRestAttrsHelper_AggregatesAndState(t *testing.T) {

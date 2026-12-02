@@ -12,12 +12,16 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	drivers "github.com/netapp/trident/storage_drivers"
 	"github.com/netapp/trident/storage_drivers/ontap/api/azgo"
+	"github.com/netapp/trident/utils/errors"
 )
 
 func TestGetError(t *testing.T) {
@@ -2042,4 +2046,2186 @@ func TestZAPI_VolumeSetAutosize_Attributes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// zapiUnauthorized makes the fake server answer with HTTP 401, which the ZAPI runner reports as an error.
+const zapiUnauthorized = "unauthorized"
+
+// zapiRequests records the raw body of every request the fake ZAPI server receives, keyed by top-level tag.
+type zapiRequests struct {
+	mu     sync.Mutex
+	bodies map[string][]string
+}
+
+func (z *zapiRequests) add(tag, body string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.bodies[tag] = append(z.bodies[tag], body)
+}
+
+// get returns the recorded bodies of the requests with the given top-level tag, in arrival order.
+func (z *zapiRequests) get(tag string) []string {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	return append([]string(nil), z.bodies[tag]...)
+}
+
+// newZAPITestClient returns a client backed by a fake ZAPI server that answers each request with the
+// <results> element registered for the request's top-level tag. Unregistered requests fail with EAPIERROR.
+func newZAPITestClient(t *testing.T, results map[string]string) *Client {
+	t.Helper()
+	client, _ := newRecordingZAPITestClient(t, results)
+	return client
+}
+
+// newRecordingZAPITestClient is newZAPITestClient plus a record of every request body, so tests can pin the
+// values the client sends and not only how it parses the answers.
+func newRecordingZAPITestClient(t *testing.T, results map[string]string) (*Client, *zapiRequests) {
+	t.Helper()
+	requests := &zapiRequests{bodies: map[string][]string{}}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err, "the fake ZAPI server must be able to read the request body") {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		reader := strings.NewReader(string(body))
+		tag, err := findNextXMLStartElement(reader)
+		if err == nil && tag == "netapp" {
+			tag, err = findNextXMLStartElement(reader)
+		}
+		if !assert.NoError(t, err, "every ZAPI request must carry an API element inside <netapp>") {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		requests.add(tag, string(body))
+
+		result, ok := results[tag]
+		if result == zapiUnauthorized {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if !ok {
+			result = zapiFailed(azgo.EAPIERROR)
+		}
+		w.Header().Set("Content-Type", "text/xml")
+		_, err = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<netapp xmlns="http://www.netapp.com/filer/admin" version="1.21">%s</netapp>`, result)
+		assert.NoError(t, err, "the fake ZAPI server must be able to write its answer")
+	}))
+	t.Cleanup(server.Close)
+
+	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	require.NoError(t, err, "the fake ZAPI server address must split into host and port")
+	client, err := NewClient(ClientConfig{
+		ManagementLIF: host + ":" + port,
+		Username:      "admin",
+		Password:      "password",
+	}, "datavserver", "trident")
+	require.NoError(t, err, "the ZAPI client for the fake server must be created")
+	return client, requests
+}
+
+func zapiPassed(inner string) string {
+	return `<results status="passed">` + inner + `</results>`
+}
+
+func zapiFailed(errno string) string {
+	return `<results status="failed" errno="` + errno + `" reason="injected failure"></results>`
+}
+
+func zapiIter(numRecords int, attributes string) string {
+	return zapiPassed(fmt.Sprintf("<num-records>%d</num-records><attributes-list>%s</attributes-list>",
+		numRecords, attributes))
+}
+
+func zapiNumRecords(numRecords int) string {
+	return zapiPassed(fmt.Sprintf("<num-records>%d</num-records>", numRecords))
+}
+
+// TestZAPI_AggregateCommitment pins that AggregateCommitment behaves as each row expects for: luns larger than
+// volume count instead of volume size, aggregate without volumes, aggregate size lookup fails, aggregate size
+// missing, volume listing request fails, volume listing returns failure, lun listing request fails, lun listing
+// returns failure.
+func TestZAPI_AggregateCommitment(t *testing.T) {
+	aggrSpace := zapiIter(1,
+		`<space-information><aggregate>aggr1</aggregate><aggregate-size>1000</aggregate-size></space-information>`)
+	volumes := zapiIter(2, `<volume-attributes><volume-id-attributes><name>vol1</name></volume-id-attributes>`+
+		`<volume-space-attributes><size-total>100</size-total></volume-space-attributes></volume-attributes>`+
+		`<volume-attributes><volume-id-attributes><name>vol2</name></volume-id-attributes>`+
+		`<volume-space-attributes><size-total>300</size-total></volume-space-attributes></volume-attributes>`)
+	luns := zapiIter(1, `<lun-info><path>/vol/vol1/lun0</path><size>200</size></lun-info>`)
+
+	tests := []struct {
+		name          string
+		results       map[string]string
+		wantErr       string
+		wantAllocated float64
+		wantLunQuery  []string // volume of each lun-get-iter request, in order
+	}{
+		{
+			name: "LUNs larger than volume count instead of volume size",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     volumes,
+				"lun-get-iter":        luns,
+			},
+			wantAllocated: 500,
+			wantLunQuery:  []string{"vol1", "vol2"},
+		},
+		{
+			name: "aggregate without volumes",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     zapiNumRecords(0),
+			},
+		},
+		{
+			name:    "aggregate size lookup fails",
+			results: map[string]string{"aggr-space-get-iter": zapiFailed(azgo.EAPIERROR)},
+			wantErr: "error getting size for aggregate aggr1",
+		},
+		{
+			name:    "aggregate size missing",
+			results: map[string]string{"aggr-space-get-iter": zapiNumRecords(0)},
+			wantErr: "error getting size for aggregate aggr1",
+		},
+		{
+			name: "volume listing request fails",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     zapiUnauthorized,
+			},
+			wantErr: "401",
+		},
+		{
+			name: "volume listing returns failure",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     zapiFailed(azgo.EAPIERROR),
+			},
+			wantErr: "error enumerating Flexvols",
+		},
+		{
+			name: "LUN listing request fails",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     volumes,
+				"lun-get-iter":        zapiUnauthorized,
+			},
+			wantErr:      "401",
+			wantLunQuery: []string{"vol1"},
+		},
+		{
+			name: "LUN listing returns failure",
+			results: map[string]string{
+				"aggr-space-get-iter": aggrSpace,
+				"volume-get-iter":     volumes,
+				"lun-get-iter":        zapiFailed(azgo.EAPIERROR),
+			},
+			wantErr:      "error enumerating LUNs for volume vol1",
+			wantLunQuery: []string{"vol1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, tc.results)
+
+			commitment, err := client.AggregateCommitment(context.Background(), "aggr1")
+
+			lunQueries := requests.get("lun-get-iter")
+			require.Len(t, lunQueries, len(tc.wantLunQuery), "the LUNs must be listed once per volume until a failure")
+			for i, volume := range tc.wantLunQuery {
+				assert.Contains(t, lunQueries[i], "<volume>"+volume+"</volume>",
+					"the LUN listing must be filtered to the volume being summed")
+			}
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "AggregateCommitment must name the failing step")
+				assert.Nil(t, commitment, "a failure must return no commitment")
+				return
+			}
+			require.NoError(t, err, "AggregateCommitment must succeed")
+			assert.Equal(t, tc.wantAllocated, commitment.TotalAllocated,
+				"each volume must count the larger of its size and the sum of its LUN sizes")
+			assert.Equal(t, 1000.0, commitment.AggregateSize, "the aggregate size must come from aggr-space-get-iter")
+		})
+	}
+}
+
+// TestZAPI_WaitForAsyncResponse pins that WaitForAsyncResponse behaves as each row expects for: already succeeded,
+// failed, job completes, job fails, job still running when wait expires, job status lookup fails.
+func TestZAPI_WaitForAsyncResponse(t *testing.T) {
+	asyncResponse := func(status string) azgo.VolumeCreateAsyncResponse {
+		response := azgo.NewVolumeCreateAsyncResponse()
+		jobID, errorCode := 42, 7
+		response.Result.ResultStatusPtr = &status
+		response.Result.ResultJobidPtr = &jobID
+		response.Result.ResultErrorCodePtr = &errorCode
+		return *response
+	}
+	jobState := func(state string) string {
+		return zapiIter(1, `<job-info><job-id>42</job-id><job-state>`+state+`</job-state></job-info>`)
+	}
+
+	tests := []struct {
+		name     string
+		response azgo.VolumeCreateAsyncResponse
+		results  map[string]string
+		wantErr  string
+	}{
+		{
+			name:     "already succeeded",
+			response: asyncResponse("succeeded"),
+		},
+		{
+			name:     "failed",
+			response: asyncResponse("failed"),
+			wantErr:  "result status is failed with errorCode 7",
+		},
+		{
+			name:     "job completes",
+			response: asyncResponse("in_progress"),
+			results:  map[string]string{"job-get-iter": jobState("success")},
+		},
+		{
+			name:     "job fails",
+			response: asyncResponse("in_progress"),
+			results:  map[string]string{"job-get-iter": jobState("failure")},
+			wantErr:  "job Id 42 failed to complete successfully",
+		},
+		{
+			name:     "job still running when wait expires",
+			response: asyncResponse("in_progress"),
+			results:  map[string]string{"job-get-iter": jobState("running")},
+			wantErr:  "job Id 42 failed to complete successfully",
+		},
+		{
+			name:     "job status lookup fails",
+			response: asyncResponse("in_progress"),
+			results:  map[string]string{"job-get-iter": zapiFailed(azgo.EAPIERROR)},
+			wantErr:  "job Id 42 failed to complete successfully",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+
+			// A tiny max wait makes the backoff give up after the first failed poll.
+			err := client.WaitForAsyncResponse(context.Background(), tc.response, time.Millisecond)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "WaitForAsyncResponse must report why the job did not succeed")
+			} else {
+				assert.NoError(t, err, "WaitForAsyncResponse must succeed")
+			}
+		})
+	}
+}
+
+// TestZAPI_FlexGroupAsyncOperations pins that FlexGroupAsyncOperations behaves as each row expects for: exists
+// after job completes, does not exist, exists check fails, exists job fails, destroy completes, destroy of missing
+// volume, destroy fails, destroy job fails.
+func TestZAPI_FlexGroupAsyncOperations(t *testing.T) {
+	inProgress := zapiPassed(`<result-status>in_progress</result-status><result-jobid>42</result-jobid>`)
+	jobSuccess := zapiIter(1, `<job-info><job-id>42</job-id><job-state>success</job-state></job-info>`)
+	jobFailure := zapiIter(1, `<job-info><job-id>42</job-id><job-state>failure</job-state></job-info>`)
+
+	tests := []struct {
+		name       string
+		operation  string
+		results    map[string]string
+		wantErr    string
+		wantExists bool
+	}{
+		{
+			name:       "exists after job completes",
+			operation:  "exists",
+			results:    map[string]string{"volume-size-async": inProgress, "job-get-iter": jobSuccess},
+			wantExists: true,
+		},
+		{
+			name:      "does not exist",
+			operation: "exists",
+			results:   map[string]string{"volume-size-async": zapiFailed(azgo.EVOLUMEDOESNOTEXIST)},
+		},
+		{
+			name:      "exists check fails",
+			operation: "exists",
+			results:   map[string]string{"volume-size-async": zapiFailed(azgo.EAPIERROR)},
+			wantErr:   "injected failure",
+		},
+		{
+			name:      "exists job fails",
+			operation: "exists",
+			results:   map[string]string{"volume-size-async": inProgress, "job-get-iter": jobFailure},
+			wantErr:   "error waiting for response",
+		},
+		{
+			name:      "destroy completes",
+			operation: "destroy",
+			results:   map[string]string{"volume-destroy-async": inProgress, "job-get-iter": jobSuccess},
+		},
+		{
+			name:      "destroy of missing volume",
+			operation: "destroy",
+			results:   map[string]string{"volume-destroy-async": zapiFailed(azgo.EVOLUMEDOESNOTEXIST)},
+		},
+		{
+			name:      "destroy fails",
+			operation: "destroy",
+			results:   map[string]string{"volume-destroy-async": zapiFailed(azgo.EAPIERROR)},
+			wantErr:   "injected failure",
+		},
+		{
+			name:      "destroy job fails",
+			operation: "destroy",
+			results:   map[string]string{"volume-destroy-async": inProgress, "job-get-iter": jobFailure},
+			wantErr:   "error waiting for response",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+
+			var err error
+			var exists bool
+			if tc.operation == "exists" {
+				exists, err = client.FlexGroupExists(context.Background(), "fg1")
+			} else {
+				_, err = client.FlexGroupDestroy(context.Background(), "fg1", false)
+			}
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr,
+					"FlexGroupAsyncOperations must report the cause of the failure")
+				return
+			}
+			require.NoError(t, err, "FlexGroupAsyncOperations must succeed")
+			assert.Equal(t, tc.wantExists, exists, "FlexGroupAsyncOperations must produce the expected exists")
+		})
+	}
+}
+
+// TestZAPI_FlexGroupSizes pins that FlexGroupSize and FlexGroupUsedSize query volume-get-iter for the named
+// FlexGroup only and return its size and used size respectively.
+func TestZAPI_FlexGroupSizes(t *testing.T) {
+	flexgroup := zapiIter(1, `<volume-attributes><volume-id-attributes><name>fg1</name></volume-id-attributes>`+
+		`<volume-space-attributes><size>2048</size><size-used>512</size-used></volume-space-attributes>`+
+		`</volume-attributes>`)
+
+	tests := []struct {
+		name      string
+		result    string
+		assertErr assert.ErrorAssertionFunc
+		wantSize  int
+		wantUsed  int
+	}{
+		{
+			name:      "sizes reported",
+			result:    flexgroup,
+			assertErr: assert.NoError,
+			wantSize:  2048,
+			wantUsed:  512,
+		},
+		{
+			name:      "lookup fails",
+			result:    zapiUnauthorized,
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, map[string]string{"volume-get-iter": tc.result})
+
+			size, sizeErr := client.FlexGroupSize("fg1")
+			used, usedErr := client.FlexGroupUsedSize("fg1")
+
+			tc.assertErr(t, sizeErr, "FlexGroupSize must fail only when the lookup fails")
+			tc.assertErr(t, usedErr, "FlexGroupUsedSize must fail only when the lookup fails")
+			assert.Equal(t, tc.wantSize, size, "FlexGroupSize must return the volume size, not the used size")
+			assert.Equal(t, tc.wantUsed, used, "FlexGroupUsedSize must return the used size, not the volume size")
+			lookups := requests.get("volume-get-iter")
+			require.Len(t, lookups, 2, "each size getter must issue exactly one volume-get-iter")
+			for _, body := range lookups {
+				assert.Contains(t, body, "<name>fg1</name>", "the lookup must be filtered to the named FlexGroup")
+				assert.Contains(t, body, "<style-extended>flexgroup</style-extended>",
+					"the lookup must be filtered to FlexGroup volumes")
+			}
+		})
+	}
+}
+
+// TestZAPI_SnapmirrorRelease pins that SnapmirrorRelease behaves as each row expects for: release by destination
+// location, release by destination vserver and volume, release request fails, destination without location,
+// destination lookup fails.
+func TestZAPI_SnapmirrorRelease(t *testing.T) {
+	tests := []struct {
+		name         string
+		results      map[string]string
+		wantErr      string
+		wantNotFound bool
+		wantReleased string // destination location of the release request; empty when no release is sent
+	}{
+		{
+			name: "release by destination location",
+			results: map[string]string{
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-location>svm2:vol2</destination-location></snapmirror-destination-info>`),
+				"snapmirror-release-iter": zapiPassed(""),
+			},
+			wantReleased: "svm2:vol2",
+		},
+		{
+			name: "release by destination vserver and volume",
+			results: map[string]string{
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-vserver>svm2</destination-vserver><destination-volume>vol2</destination-volume>`+
+					`</snapmirror-destination-info>`),
+				"snapmirror-release-iter": zapiPassed(""),
+			},
+			wantReleased: "svm2:vol2",
+		},
+		{
+			name: "release request fails",
+			results: map[string]string{
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-location>svm2:vol2</destination-location></snapmirror-destination-info>`),
+				"snapmirror-release-iter": zapiUnauthorized,
+			},
+			wantErr:      "401",
+			wantReleased: "svm2:vol2",
+		},
+		{
+			name: "destination without location",
+			results: map[string]string{
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-vserver>svm2</destination-vserver></snapmirror-destination-info>`),
+			},
+			wantErr:      "could not find snapmirror relationship to release",
+			wantNotFound: true,
+		},
+		{
+			name:    "destination lookup fails",
+			results: map[string]string{"snapmirror-get-destination-iter": zapiUnauthorized},
+			wantErr: "401",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, tc.results)
+
+			err := client.SnapmirrorRelease("vol1", "svm1")
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "SnapmirrorRelease must surface the failing step")
+			} else {
+				assert.NoError(t, err, "SnapmirrorRelease must succeed when a destination is released")
+			}
+			assert.Equal(t, tc.wantNotFound, errors.IsNotFoundError(err),
+				"only a destination without a location must be reported as not found")
+			lookups := requests.get("snapmirror-get-destination-iter")
+			require.Len(t, lookups, 1, "the destinations must be looked up exactly once")
+			assert.Contains(t, lookups[0], "<source-location>svm1:vol1</source-location>",
+				"the destinations must be looked up by the source SVM and volume")
+			releases := requests.get("snapmirror-release-iter")
+			if tc.wantReleased == "" {
+				assert.Empty(t, releases, "no release must be sent without a destination location")
+				return
+			}
+			require.Len(t, releases, 1, "exactly one release must be sent")
+			assert.Contains(t, releases[0], "<destination-location>"+tc.wantReleased+"</destination-location>",
+				"the release must target the destination location that was found")
+		})
+	}
+}
+
+// TestZAPI_LunMapIfNotMapped pins that LunMapIfNotMapped behaves as each row expects for: already mapped, mapped
+// with assigned id, reading maps fails, reading maps returns failure, mapping request fails, mapping returns
+// failure.
+func TestZAPI_LunMapIfNotMapped(t *testing.T) {
+	mappedTo := func(igroups ...string) string {
+		var infos string
+		for i, igroup := range igroups {
+			infos += fmt.Sprintf(`<initiator-group-info><initiator-group-name>%s</initiator-group-name>`+
+				`<lun-id>%d</lun-id></initiator-group-info>`, igroup, i+3)
+		}
+		return zapiPassed(`<initiator-groups>` + infos + `</initiator-groups>`)
+	}
+
+	tests := []struct {
+		name      string
+		results   map[string]string
+		wantErr   string
+		wantLunID int
+		wantMap   bool // whether a lun-map request must be sent
+	}{
+		{
+			name:      "already mapped",
+			results:   map[string]string{"lun-map-list-info": mappedTo("other", "igroup1")},
+			wantLunID: 4,
+		},
+		{
+			name: "mapped with assigned ID",
+			results: map[string]string{
+				"lun-map-list-info": mappedTo("other"),
+				"lun-map":           zapiPassed(`<lun-id-assigned>7</lun-id-assigned>`),
+			},
+			wantLunID: 7,
+			wantMap:   true,
+		},
+		{
+			name:    "reading maps fails",
+			results: map[string]string{"lun-map-list-info": zapiUnauthorized},
+			wantErr: "problem reading maps for LUN /vol/vol1/lun0",
+		},
+		{
+			name:    "reading maps returns failure",
+			results: map[string]string{"lun-map-list-info": zapiFailed(azgo.EAPIERROR)},
+			wantErr: "problem reading maps for LUN /vol/vol1/lun0",
+		},
+		{
+			name: "mapping request fails",
+			results: map[string]string{
+				"lun-map-list-info": mappedTo(),
+				"lun-map":           zapiUnauthorized,
+			},
+			wantErr: "problem mapping LUN /vol/vol1/lun0",
+			wantMap: true,
+		},
+		{
+			name: "mapping returns failure",
+			results: map[string]string{
+				"lun-map-list-info": mappedTo(),
+				"lun-map":           zapiFailed(azgo.EAPIERROR),
+			},
+			wantErr: "problem mapping LUN /vol/vol1/lun0",
+			wantMap: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, tc.results)
+
+			lunID, err := client.LunMapIfNotMapped(context.Background(), "igroup1", "/vol/vol1/lun0")
+
+			lists := requests.get("lun-map-list-info")
+			require.Len(t, lists, 1, "the existing maps must be read exactly once")
+			assert.Contains(t, lists[0], "<path>/vol/vol1/lun0</path>", "the maps must be read for the requested LUN")
+			maps := requests.get("lun-map")
+			if tc.wantMap {
+				require.Len(t, maps, 1, "an unmapped LUN must be mapped exactly once")
+				assert.Contains(t, maps[0], "<initiator-group>igroup1</initiator-group>",
+					"the LUN must be mapped to the requested igroup")
+				assert.Contains(t, maps[0], "<path>/vol/vol1/lun0</path>", "the requested LUN must be mapped")
+			} else {
+				assert.Empty(t, maps, "no lun-map must be sent for a mapped LUN or unreadable maps")
+			}
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "LunMapIfNotMapped must name the failing step and LUN")
+				assert.Equal(t, -1, lunID, "a failure must return the invalid LUN ID -1")
+				return
+			}
+			assert.NoError(t, err, "LunMapIfNotMapped must succeed")
+			assert.Equal(t, tc.wantLunID, lunID, "the LUN ID must come from the existing map or the assigned ID")
+		})
+	}
+}
+
+// TestZAPI_NodeListSerialNumbers pins that NodeListSerialNumbers behaves as each row expects for: serial numbers
+// found, no nodes, nodes without serial numbers, request fails.
+func TestZAPI_NodeListSerialNumbers(t *testing.T) {
+	tests := []struct {
+		name        string
+		result      string
+		wantErr     string
+		wantSerials []string
+	}{
+		{
+			name: "serial numbers found",
+			result: zapiIter(3, `<node-details-info><node-serial-number>SN1</node-serial-number></node-details-info>`+
+				`<node-details-info><node-serial-number></node-serial-number></node-details-info>`+
+				`<node-details-info><node>n3</node></node-details-info>`),
+			wantSerials: []string{"SN1"},
+		},
+		{
+			name:    "no nodes",
+			result:  zapiNumRecords(0),
+			wantErr: "could not get node info",
+		},
+		{
+			name:    "nodes without serial numbers",
+			result:  zapiIter(1, `<node-details-info><node>n1</node></node-details-info>`),
+			wantErr: "could not get node serial numbers",
+		},
+		{
+			name:    "request fails",
+			result:  zapiFailed(azgo.EAPIERROR),
+			wantErr: "injected failure",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, map[string]string{"system-node-get-iter": tc.result})
+
+			serials, err := client.NodeListSerialNumbers(context.Background())
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "NodeListSerialNumbers must report why no serials were found")
+				return
+			}
+			require.NoError(t, err, "NodeListSerialNumbers must succeed")
+			assert.Equal(t, tc.wantSerials, serials, "NodeListSerialNumbers must produce the expected serials")
+		})
+	}
+}
+
+// TestZAPI_IterGetters_RecordCountHandling pins that IterGetters behaves as each row expects for: single record, no
+// records, multiple records, records without attributes list, records with empty attributes list, request fails.
+func TestZAPI_IterGetters_RecordCountHandling(t *testing.T) {
+	type getter struct {
+		tag            string
+		element        string
+		allowsMultiple bool // iterators that return every record instead of exactly one
+		call           func(c *Client) (string, error)
+	}
+	getters := map[string]getter{
+		"IgroupGet": {
+			tag:     "igroup-get-iter",
+			element: `<initiator-group-info><initiator-group-name>ig1</initiator-group-name></initiator-group-info>`,
+			call: func(c *Client) (string, error) {
+				info, err := c.IgroupGet("ig1")
+				return info.InitiatorGroupName(), err
+			},
+		},
+		"LunGet": {
+			tag:     "lun-get-iter",
+			element: `<lun-info><path>/vol/v/l</path></lun-info>`,
+			call: func(c *Client) (string, error) {
+				info, err := c.LunGet("/vol/v/l")
+				return info.Path(), err
+			},
+		},
+		"QtreeGet": {
+			tag:     "qtree-list-iter",
+			element: `<qtree-info><qtree>q1</qtree><volume>v1</volume></qtree-info>`,
+			call: func(c *Client) (string, error) {
+				info, err := c.QtreeGet("q1", "v")
+				return info.Qtree(), err
+			},
+		},
+		"QuotaGetEntry": {
+			tag:     "quota-list-entries-iter",
+			element: `<quota-entry><quota-target>/vol/v1/q1</quota-target></quota-entry>`,
+			call: func(c *Client) (string, error) {
+				entry, err := c.QuotaGetEntry("/vol/v1/q1", "tree")
+				return entry.QuotaTarget(), err
+			},
+		},
+		"VolumeGetType": {
+			tag: "volume-get-iter",
+			element: `<volume-attributes><volume-id-attributes><name>v1</name><type>rw</type>` +
+				`</volume-id-attributes></volume-attributes>`,
+			call: func(c *Client) (string, error) {
+				return c.VolumeGetType("v1")
+			},
+		},
+		"IscsiInitiatorAuthGetIter": {
+			tag:            "iscsi-initiator-auth-get-iter",
+			element:        `<iscsi-security-entry-info><initiator>iqn.1</initiator></iscsi-security-entry-info>`,
+			allowsMultiple: true,
+			call: func(c *Client) (string, error) {
+				entries, err := c.IscsiInitiatorAuthGetIter()
+				if len(entries) == 0 {
+					return "", err
+				}
+				return entries[0].Initiator(), err
+			},
+		},
+		"IscsiInitiatorGetIter": {
+			tag: "iscsi-initiator-get-iter",
+			element: `<iscsi-initiator-list-entry-info><initiator-nodename>iqn.1</initiator-nodename>` +
+				`</iscsi-initiator-list-entry-info>`,
+			allowsMultiple: true,
+			call: func(c *Client) (string, error) {
+				entries, err := c.IscsiInitiatorGetIter()
+				if len(entries) == 0 {
+					return "", err
+				}
+				return entries[0].InitiatorNodename(), err
+			},
+		},
+	}
+	wantValues := map[string]string{
+		"IgroupGet":                 "ig1",
+		"LunGet":                    "/vol/v/l",
+		"QtreeGet":                  "q1",
+		"QuotaGetEntry":             "/vol/v1/q1",
+		"VolumeGetType":             "rw",
+		"IscsiInitiatorAuthGetIter": "iqn.1",
+		"IscsiInitiatorGetIter":     "iqn.1",
+	}
+
+	tests := []struct {
+		name      string
+		result    func(g getter) string
+		multiple  bool // more than one record: an error only for getters that expect exactly one
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "single record",
+			result:    func(g getter) string { return zapiIter(1, g.element) },
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "no records",
+			result:    func(getter) string { return zapiNumRecords(0) },
+			assertErr: assert.Error,
+		},
+		{
+			name:      "multiple records",
+			result:    func(g getter) string { return zapiIter(2, g.element+g.element) },
+			multiple:  true,
+			assertErr: assert.Error,
+		},
+		{
+			name:      "records without attributes list",
+			result:    func(getter) string { return zapiNumRecords(1) },
+			assertErr: assert.Error,
+		},
+		{
+			name:      "records with empty attributes list",
+			result:    func(getter) string { return zapiIter(1, "") },
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request fails",
+			result:    func(getter) string { return zapiUnauthorized },
+			assertErr: assert.Error,
+		},
+	}
+
+	for getterName, g := range getters {
+		for _, tc := range tests {
+			assertErr := tc.assertErr
+			if tc.multiple && g.allowsMultiple {
+				assertErr = assert.NoError
+			}
+			t.Run(getterName+"/"+tc.name, func(t *testing.T) {
+				client := newZAPITestClient(t, map[string]string{g.tag: tc.result(g)})
+
+				value, err := g.call(client)
+
+				assertErr(t, err, "the getter must accept exactly the record counts it supports")
+				if err != nil {
+					return
+				}
+				assert.Equal(t, wantValues[getterName], value, "the getter must return the value of the first record")
+			})
+		}
+	}
+}
+
+// TestZAPI_LunSize pins that LunSize returns the size of the LUN found by lun-get-iter and fails when the LUN is
+// missing. LunGetComment is left out on purpose: its desired-attributes omit comment (see ontap_zapi.go LunGet), so
+// a passing comment row would only pin the fake server ignoring desired-attributes.
+func TestZAPI_LunSize(t *testing.T) {
+	tests := []struct {
+		name      string
+		result    string
+		wantSize  int
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "size present",
+			result:    zapiIter(1, `<lun-info><path>/vol/v/l</path><size>4096</size></lun-info>`),
+			wantSize:  4096,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "LUN missing",
+			result:    zapiNumRecords(0),
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, map[string]string{"lun-get-iter": tc.result})
+
+			size, err := client.LunSize("/vol/v/l")
+
+			tc.assertErr(t, err, "LunSize must fail only when the LUN is missing")
+			assert.Equal(t, tc.wantSize, size, "LunSize must return the size reported for the LUN")
+			lookups := requests.get("lun-get-iter")
+			require.Len(t, lookups, 1, "exactly one lun-get-iter must be sent")
+			assert.Contains(t, lookups[0], "<path>/vol/v/l</path>", "the lookup must be filtered to the requested path")
+		})
+	}
+}
+
+// TestZAPI_LunResize pins that LunResize behaves as each row expects for: resized, negative size reported, size
+// missing, resize fails, request fails.
+func TestZAPI_LunResize(t *testing.T) {
+	tests := []struct {
+		name     string
+		result   string
+		wantErr  string
+		wantSize uint64
+	}{
+		{
+			name:     "resized",
+			result:   zapiPassed(`<actual-size>8192</actual-size>`),
+			wantSize: 8192,
+		},
+		{
+			name:    "negative size reported",
+			result:  zapiPassed(`<actual-size>-1</actual-size>`),
+			wantErr: "lun resize operation return an invalid size",
+		},
+		{
+			name:    "size missing",
+			result:  zapiPassed(""),
+			wantErr: "error parsing result size",
+		},
+		{
+			name:    "resize fails",
+			result:  zapiFailed(azgo.EAPIERROR),
+			wantErr: "injected failure",
+		},
+		{
+			name:    "request fails",
+			result:  zapiUnauthorized,
+			wantErr: "401",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, map[string]string{"lun-resize": tc.result})
+
+			// The requested size (8000) differs from the reported size (8192), so returning the input fails.
+			size, err := client.LunResize("/vol/v/l", 8000)
+
+			resizes := requests.get("lun-resize")
+			require.Len(t, resizes, 1, "exactly one lun-resize must be sent")
+			assert.Contains(t, resizes[0], "<path>/vol/v/l</path>", "the requested LUN must be resized")
+			assert.Contains(t, resizes[0], "<size>8000</size>", "the requested size must be sent")
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr, "LunResize must report why the resize failed")
+				assert.Zero(t, size, "a failed resize must report size 0")
+				return
+			}
+			assert.NoError(t, err, "LunResize must succeed")
+			assert.Equal(t, tc.wantSize, size, "LunResize must return the actual size reported by ONTAP")
+		})
+	}
+}
+
+// TestZAPI_NetInterfaceDataLIFs pins that NetInterfaceDataLIFs behaves as each row expects for: nfs lifs with
+// state, fcp lifs, no lifs for protocol, request fails.
+func TestZAPI_NetInterfaceDataLIFs(t *testing.T) {
+	lifs := zapiIter(3, `<net-interface-info><address>10.0.0.1</address><operational-status>up</operational-status>`+
+		`<data-protocols><data-protocol>nfs</data-protocol></data-protocols></net-interface-info>`+
+		`<net-interface-info><address>10.0.0.2</address><operational-status>down</operational-status>`+
+		`<data-protocols><data-protocol>nfs</data-protocol></data-protocols></net-interface-info>`+
+		`<net-interface-info><wwpn>20:00:00:50:56:bb:aa:01</wwpn><operational-status>up</operational-status>`+
+		`<data-protocols><data-protocol>fcp</data-protocol></data-protocols></net-interface-info>`)
+
+	tests := []struct {
+		name      string
+		result    string
+		protocol  string
+		wantErr   string
+		wantLIFs  DataLIFs
+		wantWWPNs []string
+	}{
+		{
+			name:     "NFS LIFs with state",
+			result:   lifs,
+			protocol: "nfs",
+			wantLIFs: DataLIFs{
+				{Address: "10.0.0.1", State: DataLIFStateUp},
+				{Address: "10.0.0.2", State: DataLIFStateDown},
+			},
+		},
+		{
+			name:      "FCP LIFs",
+			result:    lifs,
+			protocol:  "fcp",
+			wantWWPNs: []string{"20:00:00:50:56:bb:aa:01"},
+		},
+		{
+			name:     "no LIFs for protocol",
+			result:   lifs,
+			protocol: "iscsi",
+			wantErr:  "no data LIFs meet the provided criteria (protocol: iscsi)",
+		},
+		{
+			name:     "request fails",
+			result:   zapiFailed(azgo.EAPIERROR),
+			protocol: "nfs",
+			wantErr:  "error checking network interfaces",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, map[string]string{"net-interface-get-iter": tc.result})
+
+			dataLIFs, lifErr := client.NetInterfaceGetDataLIFs(context.Background(), tc.protocol)
+			wwpns, wwpnErr := client.NetFcpInterfaceGetDataLIFs(context.Background(), tc.protocol)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, lifErr, tc.wantErr,
+					"NetInterfaceGetDataLIFs must report why no LIF was returned")
+				assert.ErrorContains(t, wwpnErr, tc.wantErr,
+					"NetFcpInterfaceGetDataLIFs must report why no WWPN was returned")
+				return
+			}
+			if tc.wantLIFs != nil {
+				require.NoError(t, lifErr, "lifErr must succeed")
+				assert.Equal(t, tc.wantLIFs, dataLIFs, "NetInterfaceDataLIFs must produce the expected dataLIFs")
+			}
+			if tc.wantWWPNs != nil {
+				require.NoError(t, wwpnErr, "wwpnErr must succeed")
+				assert.Equal(t, tc.wantWWPNs, wwpns, "NetInterfaceDataLIFs must produce the expected wwpns")
+			}
+		})
+	}
+}
+
+// TestZAPI_VserverDR pins that VserverDR behaves as each row expects for: svm-dr relationships and peer found,
+// volume-level relationships only, requests return failures, requests fail.
+func TestZAPI_VserverDR(t *testing.T) {
+	assertDRErr := func(t *testing.T, err error, wantErr, msg string) {
+		t.Helper()
+		if wantErr == "" {
+			assert.NoError(t, err, msg)
+			return
+		}
+		assert.ErrorContains(t, err, wantErr, msg)
+	}
+
+	tests := []struct {
+		name            string
+		results         map[string]string
+		wantDestination bool
+		wantSource      bool
+		wantCapable     bool
+		wantDestErr     string
+		wantSrcErr      string
+		wantCapErr      string
+	}{
+		{
+			name: "SVM-DR relationships and peer found",
+			results: map[string]string{
+				"snapmirror-get-iter": zapiIter(1, `<snapmirror-info>`+
+					`<destination-location>svm2:</destination-location>`+
+					`<destination-vserver>svm2</destination-vserver></snapmirror-info>`),
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-location>svm3:</destination-location><destination-vserver>svm3</destination-vserver>`+
+					`</snapmirror-destination-info>`),
+				"vserver-peer-get-iter": zapiIter(1,
+					`<vserver-peer-info><vserver>datavserver</vserver></vserver-peer-info>`),
+			},
+			wantDestination: true,
+			wantSource:      true,
+			wantCapable:     true,
+		},
+		{
+			name: "volume-level relationships only",
+			results: map[string]string{
+				"snapmirror-get-iter": zapiIter(1, `<snapmirror-info>`+
+					`<destination-location>svm2:vol1</destination-location>`+
+					`<destination-vserver>svm2</destination-vserver></snapmirror-info>`),
+				"snapmirror-get-destination-iter": zapiNumRecords(0),
+				"vserver-peer-get-iter": zapiIter(1,
+					`<vserver-peer-info><vserver>other</vserver></vserver-peer-info>`),
+			},
+		},
+		{
+			name: "requests return failures",
+			results: map[string]string{
+				"snapmirror-get-iter":             zapiFailed(azgo.EAPIERROR),
+				"snapmirror-get-destination-iter": zapiFailed(azgo.EAPIERROR),
+				"vserver-peer-get-iter":           zapiFailed(azgo.EAPIERROR),
+			},
+			wantDestErr: "error getting snapmirror info",
+			wantSrcErr:  "error getting snapmirror destination info",
+			wantCapErr:  "error getting peer info",
+		},
+		{
+			name: "requests fail",
+			results: map[string]string{
+				"snapmirror-get-iter":             zapiUnauthorized,
+				"snapmirror-get-destination-iter": zapiUnauthorized,
+				"vserver-peer-get-iter":           zapiUnauthorized,
+			},
+			wantDestErr: "response code 401",
+			wantSrcErr:  "response code 401",
+			wantCapErr:  "response code 401",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+
+			isDestination, destErr := client.IsVserverDRDestination(context.Background())
+			isSource, srcErr := client.IsVserverDRSource(context.Background())
+			isCapable, capErr := client.IsVserverDRCapable(context.Background())
+
+			assertDRErr(t, destErr, tc.wantDestErr,
+				"IsVserverDRDestination must fail only with the expected snapmirror lookup failure")
+			assertDRErr(t, srcErr, tc.wantSrcErr,
+				"IsVserverDRSource must fail only with the expected snapmirror destination lookup failure")
+			assertDRErr(t, capErr, tc.wantCapErr,
+				"IsVserverDRCapable must fail only with the expected vserver peer lookup failure")
+			assert.Equal(t, tc.wantDestination, isDestination, "VserverDR must produce the expected isDestination")
+			assert.Equal(t, tc.wantSource, isSource, "VserverDR must produce the expected isSource")
+			assert.Equal(t, tc.wantCapable, isCapable, "VserverDR must produce the expected isCapable")
+		})
+	}
+}
+
+// TestZAPI_SnapmirrorPoliciesAndSchedules pins that SnapmirrorPoliciesAndSchedules behaves as each row expects for:
+// policy and schedule found, nothing found, duplicate policies, empty listing, requests fail.
+func TestZAPI_SnapmirrorPoliciesAndSchedules(t *testing.T) {
+	policy := `<snapmirror-policy-info><policy-name>p1</policy-name></snapmirror-policy-info>`
+	schedule := `<job-schedule-info><job-schedule-name>hourly</job-schedule-name></job-schedule-info>`
+
+	tests := []struct {
+		name             string
+		results          map[string]string
+		wantPolicyExists bool
+		wantPolicy       bool
+		wantPolicyErr    string
+		wantSchedule     bool
+		assertErr        assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "policy and schedule found",
+			assertErr: assert.NoError,
+			results: map[string]string{
+				"snapmirror-policy-get-iter": zapiIter(1, policy),
+				"job-schedule-get-iter":      zapiIter(1, schedule),
+			},
+			wantPolicyExists: true,
+			wantPolicy:       true,
+			wantSchedule:     true,
+		},
+		{
+			name:      "nothing found",
+			assertErr: assert.NoError,
+			results: map[string]string{
+				"snapmirror-policy-get-iter": zapiIter(1, `<snapmirror-policy-info><policy-name>p2</policy-name>`+
+					`</snapmirror-policy-info>`),
+				"job-schedule-get-iter": zapiIter(1,
+					`<job-schedule-info><job-schedule-name>daily</job-schedule-name></job-schedule-info>`),
+			},
+			wantPolicy: true,
+		},
+		{
+			name:      "duplicate policies",
+			assertErr: assert.NoError,
+			results: map[string]string{
+				"snapmirror-policy-get-iter": zapiIter(2, policy+policy),
+				"job-schedule-get-iter":      zapiNumRecords(0),
+			},
+			wantPolicyExists: true,
+			wantPolicyErr:    "more than one snapmirror policy found with name p1",
+		},
+		{
+			name:      "empty listing",
+			assertErr: assert.NoError,
+			results: map[string]string{
+				"snapmirror-policy-get-iter": zapiNumRecords(0),
+				"job-schedule-get-iter":      zapiNumRecords(0),
+			},
+			wantPolicyErr: "could not find snapmirror policy p1",
+		},
+		{
+			name: "requests fail",
+			results: map[string]string{
+				"snapmirror-policy-get-iter": zapiFailed(azgo.EAPIERROR),
+				"job-schedule-get-iter":      zapiFailed(azgo.EAPIERROR),
+			},
+			wantPolicyErr: "error listing snapmirror policies",
+			assertErr:     assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+
+			exists, existsErr := client.SnapmirrorPolicyExists(context.Background(), "p1")
+			scheduleExists, scheduleErr := client.JobScheduleExists(context.Background(), "hourly")
+
+			tc.assertErr(t, existsErr, "SnapmirrorPoliciesAndSchedules must fail exactly for the failing rows")
+			if existsErr != nil {
+				assert.ErrorContains(t, existsErr, "error listing snapmirror policies",
+					"SnapmirrorPolicyExists must wrap the policy listing failure")
+				assert.ErrorContains(t, scheduleErr, "error getting snapmirror policy hourly",
+					"JobScheduleExists must wrap the schedule lookup failure")
+			} else {
+				assert.NoError(t, existsErr, "existsErr must succeed")
+				assert.NoError(t, scheduleErr, "scheduleErr must succeed")
+			}
+			assert.Equal(t, tc.wantPolicyExists, exists,
+				"SnapmirrorPoliciesAndSchedules must produce the expected exists")
+			assert.Equal(t, tc.wantSchedule, scheduleExists,
+				"SnapmirrorPoliciesAndSchedules must produce the expected scheduleExists")
+
+			// The query filters by name, so any single returned policy is the requested one.
+			info, policyErr := client.SnapmirrorPolicyGet(context.Background(), "p1")
+			if tc.wantPolicyErr != "" {
+				assert.ErrorContains(t, policyErr, tc.wantPolicyErr,
+					"SnapmirrorPolicyGet must report why the policy was not returned")
+				assert.Nil(t, info, "SnapmirrorPoliciesAndSchedules must return no info on failure")
+			} else {
+				require.NoError(t, policyErr, "policyErr must succeed")
+				assert.Equal(t, tc.wantPolicy, info != nil,
+					"SnapmirrorPoliciesAndSchedules must produce the expected info != nil")
+			}
+		})
+	}
+}
+
+// TestZAPI_SMBShareOperations pins that SMBShareExists reports the share, that ACL create and delete tolerate
+// duplicate, missing and invalid-user answers, and that each call reports its own failure.
+func TestZAPI_SMBShareOperations(t *testing.T) {
+	share := `<cifs-share><share-name>share1</share-name></cifs-share>`
+
+	tests := []struct {
+		name          string
+		results       map[string]string
+		wantExists    bool
+		wantExistsErr string // empty means no error
+		wantCreateErr string
+		wantDeleteErr string
+	}{
+		{
+			name: "share exists and ACLs applied",
+			results: map[string]string{
+				"cifs-share-get-iter":              zapiIter(1, share),
+				"cifs-share-access-control-create": zapiPassed(""),
+				"cifs-share-access-control-delete": zapiPassed(""),
+			},
+			wantExists: true,
+		},
+		{
+			name: "share missing and ACL changes tolerated",
+			results: map[string]string{
+				"cifs-share-get-iter":              zapiNumRecords(0),
+				"cifs-share-access-control-create": zapiFailed(azgo.EDUPLICATEENTRY),
+				"cifs-share-access-control-delete": zapiFailed(azgo.EOBJECTNOTFOUND),
+			},
+		},
+		{
+			name: "invalid user only warns",
+			results: map[string]string{
+				"cifs-share-get-iter":              zapiIter(1, ""),
+				"cifs-share-access-control-create": zapiFailed(azgo.EAPIERROR),
+				"cifs-share-access-control-delete": zapiPassed(""),
+			},
+		},
+		{
+			name: "requests fail",
+			results: map[string]string{
+				"cifs-share-get-iter":              zapiUnauthorized,
+				"cifs-share-access-control-create": zapiUnauthorized,
+				"cifs-share-access-control-delete": zapiUnauthorized,
+			},
+			wantExistsErr: "401",
+			wantCreateErr: "401",
+			wantDeleteErr: "401",
+		},
+		{
+			name: "ACL changes return failures",
+			results: map[string]string{
+				"cifs-share-get-iter":              zapiNumRecords(0),
+				"cifs-share-access-control-create": zapiFailed(azgo.EOBJECTNOTFOUND),
+				"cifs-share-access-control-delete": zapiFailed(azgo.EDUPLICATEENTRY),
+			},
+			wantCreateErr: "failed to set SMB share ACL",
+			wantDeleteErr: "failed to delete SMB share ACL",
+		},
+	}
+
+	checkErr := func(t *testing.T, err error, want, msg string) {
+		t.Helper()
+		if want == "" {
+			assert.NoError(t, err, msg)
+			return
+		}
+		assert.ErrorContains(t, err, want, msg)
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+			acl := map[string]string{"Everyone": "full_control"}
+
+			exists, existsErr := client.SMBShareExists("share1")
+			_, createErr := client.SMBShareAccessControlCreate("share1", acl)
+			_, deleteErr := client.SMBShareAccessControlDelete("share1", acl)
+
+			assert.Equal(t, tc.wantExists, exists, "SMBShareExists must report only a listed share")
+			checkErr(t, existsErr, tc.wantExistsErr, "SMBShareExists must fail only when the request fails")
+			checkErr(t, createErr, tc.wantCreateErr, "ACL create must fail only for non-tolerated answers")
+			checkErr(t, deleteErr, tc.wantDeleteErr, "ACL delete must fail only for non-tolerated answers")
+		})
+	}
+}
+
+// TestZAPI_VolumeExistsAndSize pins that VolumeExistsAndSize behaves as each row expects for: volume exists, volume
+// missing, size check fails, request fails.
+func TestZAPI_VolumeExistsAndSize(t *testing.T) {
+	tests := []struct {
+		name       string
+		results    map[string]string
+		wantExists bool
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name:       "volume exists",
+			results:    map[string]string{"volume-size": zapiPassed(`<volume-size>1g</volume-size>`)},
+			wantExists: true,
+			assertErr:  assert.NoError,
+		},
+		{
+			name:      "volume missing",
+			results:   map[string]string{"volume-size": zapiFailed(azgo.EVOLUMEDOESNOTEXIST)},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "size check fails",
+			results:   map[string]string{"volume-size": zapiFailed(azgo.EAPIERROR)},
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request fails",
+			results:   map[string]string{"volume-size": zapiUnauthorized},
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tc.results)
+
+			exists, err := client.VolumeExists(context.Background(), "vol1")
+
+			tc.assertErr(t, err, "VolumeExists must fail only when the size check fails for another reason")
+			assert.Equal(t, tc.wantExists, exists, "VolumeExists must report only a volume whose size was read")
+		})
+	}
+
+	t.Run("size lookups fail when volume is missing", func(t *testing.T) {
+		client := newZAPITestClient(t, map[string]string{"volume-get-iter": zapiNumRecords(0)})
+
+		_, sizeErr := client.VolumeSize("vol1")
+		_, usedErr := client.VolumeUsedSize("vol1")
+
+		assert.True(t, errors.IsNotFoundError(sizeErr), "VolumeSize of a missing volume must be a not-found error")
+		assert.True(t, errors.IsNotFoundError(usedErr), "VolumeUsedSize of a missing volume must be a not-found error")
+	})
+}
+
+// TestZAPI_GetSVMState pins that GetSVMState behaves as each row expects for: running svm, svm missing, request
+// fails.
+func TestZAPI_GetSVMState(t *testing.T) {
+	tests := []struct {
+		name      string
+		result    string
+		wantState string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "running SVM",
+			result: zapiIter(1,
+				`<vserver-info><vserver-name>datavserver</vserver-name><state>running</state></vserver-info>`),
+			wantState: "running",
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "SVM missing",
+			result:    zapiNumRecords(0),
+			assertErr: assert.Error,
+		},
+		{
+			name:      "request fails",
+			result:    zapiUnauthorized,
+			assertErr: assert.Error,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newZAPITestClient(t, map[string]string{"vserver-get-iter": tc.result})
+
+			state, err := client.GetSVMState(context.Background())
+
+			tc.assertErr(t, err, "GetSVMState must fail only when the SVM cannot be read")
+			assert.Equal(t, tc.wantState, state, "GetSVMState must return the state of the client SVM")
+		})
+	}
+}
+
+// zapiVserverInfo is a vserver-info element with the given name, UUID and, when not empty, subtype.
+func zapiVserverInfo(name, uuid, subtype string) string {
+	info := "<vserver-info><vserver-name>" + name + "</vserver-name><uuid>" + uuid + "</uuid>"
+	if subtype != "" {
+		info += "<vserver-subtype>" + subtype + "</vserver-subtype>"
+	}
+	return info + "</vserver-info>"
+}
+
+// TestNewZAPIClientFromOntapConfig pins how NewZAPIClientFromOntapConfig builds the ZAPI abstraction: a configured
+// SVM is read with vserver-get and a missing one is derived from the only SVM vserver-get-iter returns; the SVM
+// name, UUID and MetroCluster flag come from ONTAP's answer; and a bad timeout, a bad certificate, a failed lookup
+// or an ambiguous SVM list is an error.
+func TestNewZAPIClientFromOntapConfig(t *testing.T) {
+	const (
+		svmUUID    = "8a1f3c2e-uuid"
+		numRecords = 250
+	)
+
+	tests := []struct {
+		name              string
+		svm               string
+		results           map[string]string
+		storageAPITimeout string
+		badCertificate    bool
+		wantErr           string
+		wantSVM           string
+		wantMCC           bool
+		wantRequests      map[string]int
+	}{
+		{
+			name:              "invalid storage API timeout",
+			svm:               "svm1",
+			storageAPITimeout: "-5",
+			wantErr:           "invalid value for storageAPITimeout",
+			wantRequests:      map[string]int{"vserver-get": 0, "vserver-get-iter": 0},
+		},
+		{
+			name:           "client certificate is not base64",
+			svm:            "svm1",
+			badCertificate: true,
+			wantErr:        "unable to get zapi client for ontap",
+			wantRequests:   map[string]int{"vserver-get": 0, "vserver-get-iter": 0},
+		},
+		{
+			name:         "configured SVM lookup fails",
+			svm:          "svm1",
+			results:      map[string]string{"vserver-get": zapiFailed(azgo.EAPIERROR)},
+			wantErr:      "error reading SVM details",
+			wantRequests: map[string]int{"vserver-get": 1, "vserver-get-iter": 0},
+		},
+		{
+			name: "configured SVM is a MetroCluster sync source",
+			svm:  "svm1",
+			results: map[string]string{"vserver-get": zapiPassed("<attributes>" +
+				zapiVserverInfo("svm1-mc", svmUUID, SVMSubtypeSyncSource) + "</attributes>")},
+			wantSVM:      "svm1-mc",
+			wantMCC:      true,
+			wantRequests: map[string]int{"vserver-get": 1, "vserver-get-iter": 0},
+		},
+		{
+			name: "configured SVM is a MetroCluster sync destination",
+			svm:  "svm1",
+			results: map[string]string{"vserver-get": zapiPassed("<attributes>" +
+				zapiVserverInfo("svm1", svmUUID, SVMSubtypeSyncDestination) + "</attributes>")},
+			wantSVM:      "svm1",
+			wantMCC:      true,
+			wantRequests: map[string]int{"vserver-get": 1, "vserver-get-iter": 0},
+		},
+		{
+			name: "configured SVM without a subtype",
+			svm:  "svm1",
+			results: map[string]string{"vserver-get": zapiPassed("<attributes>" +
+				zapiVserverInfo("svm1", svmUUID, "") + "</attributes>")},
+			wantSVM:      "svm1",
+			wantRequests: map[string]int{"vserver-get": 1, "vserver-get-iter": 0},
+		},
+		{
+			name: "configured SVM with the default subtype",
+			svm:  "svm1",
+			results: map[string]string{"vserver-get": zapiPassed("<attributes>" +
+				zapiVserverInfo("svm1", svmUUID, "default") + "</attributes>")},
+			wantSVM:      "svm1",
+			wantRequests: map[string]int{"vserver-get": 1, "vserver-get-iter": 0},
+		},
+		{
+			name:         "SVM listing fails",
+			results:      map[string]string{"vserver-get-iter": zapiFailed(azgo.EAPIERROR)},
+			wantErr:      "error enumerating SVMs",
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+		{
+			name:         "no SVM to derive",
+			results:      map[string]string{"vserver-get-iter": zapiNumRecords(0)},
+			wantErr:      "cannot derive SVM to use",
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+		{
+			name: "more than one SVM to derive from",
+			results: map[string]string{"vserver-get-iter": zapiIter(2,
+				zapiVserverInfo("svm1", svmUUID, "")+zapiVserverInfo("svm2", "6b2d-uuid", ""))},
+			wantErr:      "cannot derive SVM to use",
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+		{
+			name: "derived SVM is a MetroCluster sync destination",
+			results: map[string]string{"vserver-get-iter": zapiIter(1,
+				zapiVserverInfo("svm-derived", svmUUID, SVMSubtypeSyncDestination))},
+			wantSVM:      "svm-derived",
+			wantMCC:      true,
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+		{
+			name: "derived SVM is a MetroCluster sync source",
+			results: map[string]string{"vserver-get-iter": zapiIter(1,
+				zapiVserverInfo("svm-derived", svmUUID, SVMSubtypeSyncSource))},
+			wantSVM:      "svm-derived",
+			wantMCC:      true,
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+		{
+			name: "derived SVM without a subtype",
+			results: map[string]string{
+				"vserver-get-iter": zapiIter(1, zapiVserverInfo("svm-derived", svmUUID, "")),
+			},
+			wantSVM:      "svm-derived",
+			wantRequests: map[string]int{"vserver-get": 0, "vserver-get-iter": 1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// The client only stands up the fake server; NewZAPIClientFromOntapConfig builds its own clients.
+			server, requests := newRecordingZAPITestClient(t, tt.results)
+			ontapConfig := &drivers.OntapStorageDriverConfig{
+				CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{
+					StorageDriverName: "ontap-nas",
+					DebugTraceFlags:   map[string]bool{},
+				},
+				ManagementLIF:     server.config.ManagementLIF,
+				SVM:               tt.svm,
+				Username:          "admin",
+				Password:          "password",
+				StorageAPITimeout: tt.storageAPITimeout,
+			}
+			if tt.badCertificate {
+				ontapConfig.ClientCertificate = "not-base64!"
+				ontapConfig.ClientPrivateKey = "not-base64!"
+			}
+
+			ontapAPI, err := NewZAPIClientFromOntapConfig(ctx, ontapConfig, numRecords)
+
+			for tag, count := range tt.wantRequests {
+				assert.Len(t, requests.get(tag), count, "exactly %d %s requests must be sent", count, tag)
+			}
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr, "NewZAPIClientFromOntapConfig must report why it failed")
+				assert.Nil(t, ontapAPI, "no client must be returned alongside the error")
+				return
+			}
+			require.NoError(t, err, "NewZAPIClientFromOntapConfig must succeed")
+			zapiAPI, ok := ontapAPI.(OntapAPIZAPI)
+			require.True(t, ok, "the result must be the ZAPI abstraction")
+			client, ok := zapiAPI.api.(*Client)
+			require.True(t, ok, "the abstraction must wrap a ZAPI client")
+			assert.Equal(t, tt.wantSVM, ontapConfig.SVM, "the config must be updated to the SVM ONTAP reported")
+			assert.Equal(t, tt.wantSVM, ontapAPI.SVMName(), "the client must address the SVM ONTAP reported")
+			assert.Equal(t, svmUUID, client.SVMUUID(), "the client must carry the UUID ONTAP reported")
+			assert.Equal(t, tt.wantMCC, client.SVMMCC(), "only a sync source or destination SVM is MetroCluster")
+			assert.Equal(t, numRecords, client.config.ContextBasedZapiRecords,
+				"the requested record count must be used for context based iterators")
+		})
+	}
+}
+
+// TestZAPI_SupportsFeature_UnusableVersionOrUnknownFeature pins that SupportsFeature reports false, rather than
+// guessing, when the cached ONTAPI version cannot be parsed or the feature has no minimum version.
+func TestZAPI_SupportsFeature_UnusableVersionOrUnknownFeature(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		feature Feature
+	}{
+		{name: "cached version cannot be parsed", version: "one.two", feature: NetAppFlexGroups},
+		{name: "feature without a minimum version", version: "1.200", feature: Feature("NOT_A_FEATURE")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, nil)
+			client.zr.SetOntapApiVersion(tt.version)
+
+			supported := client.SupportsFeature(ctx, tt.feature)
+
+			assert.False(t, supported, "an unknown feature or version must not be reported as supported")
+			assert.Empty(t, requests.get("system-get-ontapi-version"), "the cached version must be used")
+		})
+	}
+}
+
+// TestZAPI_RequestShapes pins the optional elements the ZAPI client adds to its requests: the adaptive or fixed
+// QoS policy element that matches the policy kind, the encrypt filter, the tiering policy when the ONTAPI version
+// supports FabricPool, and the snapshot options of SnapMirror break and update.
+func TestZAPI_RequestShapes(t *testing.T) {
+	adaptive := QosPolicyGroup{Name: "aqos-gold", Kind: QosAdaptivePolicyGroupKind}
+	fixed := QosPolicyGroup{Name: "qos-gold", Kind: QosPolicyGroupKind}
+	passed := zapiPassed("")
+
+	tests := []struct {
+		name    string
+		tag     string
+		version string
+		call    func(c *Client) error
+		want    string
+	}{
+		{
+			name: "LunCreate with an adaptive QoS policy",
+			tag:  "lun-create-by-size",
+			call: func(c *Client) error {
+				_, err := c.LunCreate("/vol/vol1/lun0", 1073741824, "linux", adaptive, false, true)
+				return err
+			},
+			want: "<qos-adaptive-policy-group>aqos-gold</qos-adaptive-policy-group>",
+		},
+		{
+			name: "LunCloneCreate with a fixed QoS policy",
+			tag:  "clone-create",
+			call: func(c *Client) error {
+				_, err := c.LunCloneCreate("vol1", "lun0", "snap1", "lun0-clone", fixed)
+				return err
+			},
+			want: "<qos-policy-group-name>qos-gold</qos-policy-group-name>",
+		},
+		{
+			name: "LunSetQosPolicyGroup with an adaptive QoS policy",
+			tag:  "lun-set-qos-policy-group",
+			call: func(c *Client) error {
+				_, err := c.LunSetQosPolicyGroup("/vol/vol1/lun0", adaptive)
+				return err
+			},
+			want: "<qos-adaptive-policy-group>aqos-gold</qos-adaptive-policy-group>",
+		},
+		{
+			name: "VolumeSetQosPolicyGroupName with an adaptive QoS policy",
+			tag:  "volume-modify-iter",
+			call: func(c *Client) error {
+				_, err := c.VolumeSetQosPolicyGroupName("vol1", adaptive)
+				return err
+			},
+			want: "<adaptive-policy-group-name>aqos-gold</adaptive-policy-group-name>",
+		},
+		{
+			name: "VolumeListByAttrs filtered by encryption",
+			tag:  "volume-get-iter",
+			call: func(c *Client) error {
+				_, err := c.VolumeListByAttrs("trident_", "aggr1", "none", "default", "none", nil, new(true), 5)
+				return err
+			},
+			want: "<encrypt>true</encrypt>",
+		},
+		{
+			name:    "VolumeCreate on an ONTAPI version with FabricPool",
+			tag:     "volume-create",
+			version: "1.150",
+			call: func(c *Client) error {
+				_, err := c.VolumeCreate(ctx, "vol1", "aggr1", "1g", "none", "default", "", "", "default", "unix",
+					"snapshot-only", "", QosPolicyGroup{}, nil, NumericalValueNotSet, false)
+				return err
+			},
+			want: "<tiering-policy>snapshot-only</tiering-policy>",
+		},
+		{
+			name: "SnapmirrorBreak to a snapshot",
+			tag:  "snapmirror-break",
+			call: func(c *Client) error {
+				_, err := c.SnapmirrorBreak("vol1_dst", "svm-dst", "vol1", "svm-src", "snap1")
+				return err
+			},
+			want: "<restore-destination-to-snapshot>snap1</restore-destination-to-snapshot>",
+		},
+		{
+			name: "SnapmirrorUpdate from a snapshot",
+			tag:  "snapmirror-update",
+			call: func(c *Client) error {
+				_, err := c.SnapmirrorUpdate("vol1_dst", "snap1")
+				return err
+			},
+			want: "<source-snapshot>snap1</source-snapshot>",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, map[string]string{tt.tag: passed})
+			if tt.version != "" {
+				client.zr.SetOntapApiVersion(tt.version)
+			}
+
+			err := tt.call(client)
+
+			require.NoError(t, err, "%s must succeed against the fake server", tt.name)
+			bodies := requests.get(tt.tag)
+			require.Len(t, bodies, 1, "exactly one %s request must be sent", tt.tag)
+			assert.Contains(t, bodies[0], tt.want, "%s must send the optional element", tt.name)
+		})
+	}
+}
+
+// TestZAPI_InjectedFailurePaths pins that the LUN create and set-attribute calls fail without contacting ONTAP when
+// the LUN path carries the failure marker used by the fault-injection tests.
+func TestZAPI_InjectedFailurePaths(t *testing.T) {
+	client, requests := newRecordingZAPITestClient(t, map[string]string{
+		"lun-create-by-size": zapiPassed(""), "lun-set-attribute": zapiPassed(""),
+	})
+
+	_, createErr := client.LunCreate("/vol/vol1/"+failureLUNCreate, 1073741824, "linux", QosPolicyGroup{}, false,
+		false)
+	_, attrErr := client.LunSetAttribute("/vol/vol1/"+failureLUNSetAttr, "context", "csi")
+
+	assert.ErrorContains(t, createErr, "injected error", "a marked LUN create must fail")
+	assert.ErrorContains(t, attrErr, "injected error", "a marked LUN attribute update must fail")
+	assert.Empty(t, requests.get("lun-create-by-size"), "a marked LUN create must not reach ONTAP")
+	assert.Empty(t, requests.get("lun-set-attribute"), "a marked LUN attribute update must not reach ONTAP")
+}
+
+// TestZAPI_LookupFailures pins that the counting and lookup helpers report a failed ONTAP request instead of a
+// zero or empty answer.
+func TestZAPI_LookupFailures(t *testing.T) {
+	tests := []struct {
+		name string
+		tag  string
+		call func(c *Client) (any, error)
+	}{
+		{
+			name: "LunGetAttribute",
+			tag:  "lun-get-attribute",
+			call: func(c *Client) (any, error) { return c.LunGetAttribute(ctx, "/vol/vol1/lun0", "context") },
+		},
+		{
+			name: "LunCount",
+			tag:  "lun-get-iter",
+			call: func(c *Client) (any, error) { return c.LunCount(ctx, "vol1") },
+		},
+		{
+			name: "QtreeCount",
+			tag:  "qtree-list-iter",
+			call: func(c *Client) (any, error) { return c.QtreeCount(ctx, "vol1") },
+		},
+		{
+			name: "VolumeUsedSize",
+			tag:  "volume-get-iter",
+			call: func(c *Client) (any, error) { return c.VolumeUsedSize("vol1") },
+		},
+		{
+			name: "VolumeSize",
+			tag:  "volume-get-iter",
+			call: func(c *Client) (any, error) { return c.VolumeSize("vol1") },
+		},
+		{
+			name: "VolumeListAllBackedBySnapshot",
+			tag:  "volume-get-iter",
+			call: func(c *Client) (any, error) { return c.VolumeListAllBackedBySnapshot(ctx, "vol1", "snap1") },
+		},
+		{
+			name: "SVMGetAggregateNames",
+			tag:  "vserver-get-iter",
+			call: func(c *Client) (any, error) { return c.SVMGetAggregateNames() },
+		},
+		{
+			name: "SnapmirrorResync",
+			tag:  "snapmirror-resync",
+			call: func(c *Client) (any, error) {
+				_, err := c.SnapmirrorResync("vol1_dst", "svm-dst", "vol1", "svm-src")
+				return nil, err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, map[string]string{tt.tag: zapiUnauthorized})
+
+			result, err := tt.call(client)
+
+			assert.Error(t, err, "%s must report the failed request", tt.name)
+			assert.Empty(t, result, "%s must not report a value for a failed request", tt.name)
+			assert.Len(t, requests.get(tt.tag), 1, "%s must send exactly one %s request", tt.name, tt.tag)
+		})
+	}
+}
+
+// TestZAPI_CountsAndListings pins that QtreeCount leaves out the FlexVol's own qtree, that
+// VolumeListAllBackedBySnapshot returns every clone of the snapshot, and that SVMGetAggregateNames fails when the
+// SVM is not found exactly once.
+func TestZAPI_CountsAndListings(t *testing.T) {
+	t.Run("QtreeCount with two qtrees besides the FlexVol's own", func(t *testing.T) {
+		qtree := `<qtree-info><volume>vol1</volume><qtree>q</qtree></qtree-info>`
+		client := newZAPITestClient(t, map[string]string{"qtree-list-iter": zapiIter(3, qtree+qtree+qtree)})
+
+		count, err := client.QtreeCount(ctx, "vol1")
+
+		require.NoError(t, err, "counting qtrees must succeed")
+		assert.Equal(t, 2, count, "the FlexVol's own qtree must not be counted")
+	})
+
+	t.Run("VolumeListAllBackedBySnapshot with two clones", func(t *testing.T) {
+		clone := func(name string) string {
+			return `<volume-attributes><volume-id-attributes><name>` + name + `</name></volume-id-attributes>` +
+				`</volume-attributes>`
+		}
+		client, requests := newRecordingZAPITestClient(t, map[string]string{
+			"volume-get-iter": zapiIter(2, clone("vol1-clone1")+clone("vol1-clone2")),
+		})
+
+		names, err := client.VolumeListAllBackedBySnapshot(ctx, "vol1", "snap1")
+
+		require.NoError(t, err, "listing the clones of a snapshot must succeed")
+		assert.Equal(t, []string{"vol1-clone1", "vol1-clone2"}, names, "every clone of the snapshot must be listed")
+		bodies := requests.get("volume-get-iter")
+		require.Len(t, bodies, 1, "exactly one volume-get-iter must be sent")
+		assert.Contains(t, bodies[0], "<snapshot-name>snap1</snapshot-name>", "the query must name the snapshot")
+	})
+
+	t.Run("SVMGetAggregateNames when the SVM is not found", func(t *testing.T) {
+		client := newZAPITestClient(t, map[string]string{"vserver-get-iter": zapiNumRecords(0)})
+
+		names, err := client.SVMGetAggregateNames()
+
+		assert.ErrorContains(t, err, "could not find SVM datavserver", "a missing SVM must be an error")
+		assert.Nil(t, names, "no aggregates must be returned for a missing SVM")
+	})
+}
+
+// TestZAPI_VolumeSizes pins that VolumeSize and VolumeUsedSize return the size and the used size of the named
+// FlexVol respectively.
+func TestZAPI_VolumeSizes(t *testing.T) {
+	client, requests := newRecordingZAPITestClient(t, map[string]string{
+		"volume-get-iter": zapiIter(1, `<volume-attributes><volume-id-attributes><name>vol1</name>`+
+			`</volume-id-attributes><volume-space-attributes><size>4096</size><size-used>1024</size-used>`+
+			`</volume-space-attributes></volume-attributes>`),
+	})
+
+	size, sizeErr := client.VolumeSize("vol1")
+	used, usedErr := client.VolumeUsedSize("vol1")
+
+	require.NoError(t, sizeErr, "VolumeSize must succeed for an existing FlexVol")
+	require.NoError(t, usedErr, "VolumeUsedSize must succeed for an existing FlexVol")
+	assert.Equal(t, 4096, size, "VolumeSize must return the volume size, not the used size")
+	assert.Equal(t, 1024, used, "VolumeUsedSize must return the used size, not the volume size")
+	for _, body := range requests.get("volume-get-iter") {
+		assert.Contains(t, body, "<name>vol1</name>", "the lookup must be filtered to the named FlexVol")
+	}
+}
+
+// TestZAPI_Terminate_ReleasesSemaphore pins that Terminate releases the client's reference to the request
+// semaphore of its management LIF, so the semaphore is freed once every user is gone.
+func TestZAPI_Terminate_ReleasesSemaphore(t *testing.T) {
+	client := newZAPITestClient(t, nil)
+	lif := client.config.ManagementLIF
+	before := drivers.NewSemaphore(lif, drivers.ONTAPRequestLimit)
+
+	client.Terminate()
+	drivers.FreeSemaphore(lif) // the reference taken above
+	after := drivers.NewSemaphore(lif, drivers.ONTAPRequestLimit)
+	t.Cleanup(func() { drivers.FreeSemaphore(lif) })
+
+	assert.NotSame(t, before, after, "with the client's reference released the LIF semaphore must be recreated")
+}
+
+// TestZAPI_FlexGroupCreate_RequestAndResponse pins the request FlexGroupCreate sends (auto-provisioning without
+// aggregates, the group ID, the tiering policy only where FabricPool for FlexGroups is supported) and how it
+// reports an invalid-input rejection, another rejection, and a failed creation job.
+func TestZAPI_FlexGroupCreate_RequestAndResponse(t *testing.T) {
+	inProgress := zapiPassed(`<result-status>in_progress</result-status><result-jobid>42</result-jobid>`)
+	job := func(state string) string {
+		return zapiIter(1, `<job-info><job-id>42</job-id><job-state>`+state+`</job-state></job-info>`)
+	}
+
+	tests := []struct {
+		name        string
+		aggrs       []azgo.AggrNameType
+		unixGroupID string
+		version     string
+		results     map[string]string
+		wantErr     string
+		wantInvalid bool
+		wantBody    []string
+		notInBody   []string
+	}{
+		{
+			name:        "auto-provisioned with a group ID on FabricPool capable ONTAP",
+			unixGroupID: "1000",
+			version:     "1.150",
+			results:     map[string]string{"volume-create-async": inProgress, "job-get-iter": job("success")},
+			wantBody: []string{
+				"<auto-provision-as>flexgroup</auto-provision-as>", "<group-id>1000</group-id>",
+				"<tiering-policy>none</tiering-policy>",
+			},
+		},
+		{
+			name:      "aggregates given on ONTAP without FabricPool for FlexGroups",
+			aggrs:     []azgo.AggrNameType{"aggr1"},
+			version:   "1.140",
+			results:   map[string]string{"volume-create-async": inProgress, "job-get-iter": job("success")},
+			wantBody:  []string{"<aggr-name>aggr1</aggr-name>"},
+			notInBody: []string{"<auto-provision-as>", "<tiering-policy>", "<group-id>"},
+		},
+		{
+			name:        "invalid input rejected",
+			version:     "1.150",
+			results:     map[string]string{"volume-create-async": zapiFailed(azgo.EINVALIDINPUTERROR)},
+			wantErr:     "injected failure",
+			wantInvalid: true,
+		},
+		{
+			name:    "other rejection",
+			version: "1.150",
+			results: map[string]string{"volume-create-async": zapiFailed(azgo.EAPIERROR)},
+			wantErr: "injected failure",
+		},
+		{
+			name:    "creation job fails",
+			version: "1.150",
+			results: map[string]string{"volume-create-async": inProgress, "job-get-iter": job("failure")},
+			wantErr: "error waiting for response",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, requests := newRecordingZAPITestClient(t, tt.results)
+			client.zr.SetOntapApiVersion(tt.version)
+
+			_, err := client.FlexGroupCreate(ctx, "fg1", 1073741824, tt.aggrs, "none", "default", "", tt.unixGroupID,
+				"default", "unix", "none", "", QosPolicyGroup{}, nil, NumericalValueNotSet)
+
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr, "FlexGroupCreate must report why the create failed")
+			} else {
+				assert.NoError(t, err, "FlexGroupCreate must succeed once the job completes")
+			}
+			assert.Equal(t, tt.wantInvalid, errors.IsInvalidInputError(err),
+				"only an invalid-input rejection must be reported as invalid input")
+			bodies := requests.get("volume-create-async")
+			require.Len(t, bodies, 1, "exactly one volume-create-async must be sent")
+			for _, want := range tt.wantBody {
+				assert.Contains(t, bodies[0], want, "the create request must carry %s", want)
+			}
+			for _, notWant := range tt.notInBody {
+				assert.NotContains(t, bodies[0], notWant, "the create request must not carry %s", notWant)
+			}
+		})
+	}
+}
+
+// TestZAPI_FlexGroupAsyncModifiers_Failures pins that the asynchronous FlexGroup resize and modify calls report a
+// rejected request and a failed job, for each of the four calls.
+func TestZAPI_FlexGroupAsyncModifiers_Failures(t *testing.T) {
+	sizeInProgress := zapiPassed(`<result-status>in_progress</result-status><result-jobid>42</result-jobid>`)
+	// volume-modify-iter-async reports its job in a one-item success list instead of the result itself.
+	modifyInProgress := zapiPassed(`<num-succeeded>1</num-succeeded><success-list><volume-modify-iter-async-info>` +
+		`<jobid>42</jobid><status>in_progress</status></volume-modify-iter-async-info></success-list>`)
+	jobFailure := zapiIter(1, `<job-info><job-id>42</job-id><job-state>failure</job-state></job-info>`)
+	calls := map[string]struct {
+		tag        string
+		inProgress string
+		call       func(c *Client) error
+	}{
+		"FlexGroupSetSize": {tag: "volume-size-async", inProgress: sizeInProgress, call: func(c *Client) error {
+			_, err := c.FlexGroupSetSize(ctx, "fg1", "2147483648")
+			return err
+		}},
+		"FlexGroupVolumeModifySnapshotDirectoryAccess": {
+			tag: "volume-modify-iter-async", inProgress: modifyInProgress, call: func(c *Client) error {
+				_, err := c.FlexGroupVolumeModifySnapshotDirectoryAccess(ctx, "fg1", true)
+				return err
+			}},
+		"FlexGroupModifyUnixPermissions": {
+			tag: "volume-modify-iter-async", inProgress: modifyInProgress, call: func(c *Client) error {
+				_, err := c.FlexGroupModifyUnixPermissions(ctx, "fg1", "0755")
+				return err
+			}},
+		"FlexGroupSetComment": {
+			tag: "volume-modify-iter-async", inProgress: modifyInProgress, call: func(c *Client) error {
+				_, err := c.FlexGroupSetComment(ctx, "fg1", "comment")
+				return err
+			}},
+	}
+	tests := []struct {
+		name    string
+		results func(tag, inProgress string) map[string]string
+		wantErr string
+	}{
+		{
+			name: "request rejected",
+			results: func(tag, _ string) map[string]string {
+				return map[string]string{tag: zapiFailed(azgo.EAPIERROR)}
+			},
+			wantErr: "injected failure",
+		},
+		{
+			name: "job fails",
+			results: func(tag, inProgress string) map[string]string {
+				return map[string]string{tag: inProgress, "job-get-iter": jobFailure}
+			},
+			wantErr: "error waiting for response",
+		},
+	}
+
+	for callName, c := range calls {
+		for _, tt := range tests {
+			t.Run(callName+"/"+tt.name, func(t *testing.T) {
+				client := newZAPITestClient(t, tt.results(c.tag, c.inProgress))
+
+				err := c.call(client)
+
+				assert.ErrorContains(t, err, tt.wantErr, "%s must report why it failed", callName)
+			})
+		}
+	}
+}
+
+// TestZAPI_CheckForJobCompletion_RetriesRunningJob pins that a job that is still running is polled again and that
+// its later success completes the wait.
+func TestZAPI_CheckForJobCompletion_RetriesRunningJob(t *testing.T) {
+	jobState := func(state string) string {
+		return zapiIter(1, `<job-info><job-id>42</job-id><job-state>`+state+`</job-state></job-info>`)
+	}
+	answers := []string{jobState("running"), jobState("success")}
+	var mu sync.Mutex
+	polls := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		answer := answers[min(polls, len(answers)-1)]
+		polls++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/xml")
+		_, err := fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>`+
+			`<netapp xmlns="http://www.netapp.com/filer/admin" version="1.21">%s</netapp>`, answer)
+		assert.NoError(t, err, "the fake ZAPI server must be able to write its answer")
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(ClientConfig{
+		ManagementLIF: server.Listener.Addr().String(), Username: "admin", Password: "password",
+	}, "datavserver", "trident")
+	require.NoError(t, err, "the ZAPI client for the fake server must be created")
+
+	err = client.checkForJobCompletion(ctx, 42, 30*time.Second)
+
+	assert.NoError(t, err, "a running job that then succeeds must complete the wait")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 2, polls, "the running job must be polled exactly once more")
+}
+
+// TestZAPI_LunGetComment_Failures pins that LunGetComment reports a failed LUN lookup and a LUN without a comment
+// as errors with an empty comment.
+func TestZAPI_LunGetComment_Failures(t *testing.T) {
+	tests := []struct {
+		name    string
+		result  string
+		wantErr string
+	}{
+		{name: "LUN lookup fails", result: zapiUnauthorized, wantErr: "response code 401"},
+		{
+			name:    "LUN has no comment",
+			result:  zapiIter(1, `<lun-info><path>/vol/vol1/lun0</path></lun-info>`),
+			wantErr: "LUN did not have a comment",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newZAPITestClient(t, map[string]string{"lun-get-iter": tt.result})
+
+			comment, err := client.LunGetComment(ctx, "/vol/vol1/lun0")
+
+			assert.ErrorContains(t, err, tt.wantErr, "LunGetComment must report why there is no comment")
+			assert.Empty(t, comment, "no comment must be returned alongside the error")
+		})
+	}
+}
+
+// SUSPECTED BUG: LunGetComment reads the comment through LunGet, whose desired-attributes leave out comment, so ONTAP
+//   never returns it.
+// Expected: the lun-get-iter sent for LunGetComment asks for <comment>, so LunGetFSType can fall back to the fstype
+//   saved in the LUN comment.
+// Today: desired-attributes list path, volume, size, creation-timestamp, online, mapped and serial-number only; against
+//   ONTAP LunGetComment always fails with 'LUN did not have a comment'.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestZAPI_LunGetComment_SuspectedBug_RequestsComment(t *testing.T) {
+// 	const comment = `{"lunAttributes":{"fstype":"ext4"}}`
+// 	client, requests := newRecordingZAPITestClient(t, map[string]string{
+// 		"lun-get-iter": zapiIter(1, `<lun-info><path>/vol/vol1/lun0</path><comment>`+comment+`</comment></lun-info>`),
+// 	})
+//
+// 	got, err := client.LunGetComment(ctx, "/vol/vol1/lun0")
+//
+// 	require.NoError(t, err, "the comment of a LUN that has one must be returned")
+// 	assert.Equal(t, comment, got, "the LUN comment must be returned unchanged")
+// 	bodies := requests.get("lun-get-iter")
+// 	require.Len(t, bodies, 1, "exactly one lun-get-iter must be sent")
+// 	desired := bodies[0][strings.Index(bodies[0], "<desired-attributes>"):]
+// 	assert.Contains(t, desired, "<comment>", "the comment must be among the desired attributes")
+// }
+
+// SUSPECTED BUG: FlexGroupCreate dereferences a nil response (GetError(ctx, *response, err)) when the request fails
+//   before ONTAP answers.
+// Expected: the request error (for example a 401 or a connection error) is returned, as VolumeCreate does.
+// Today: a nil pointer panic in the controller.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestZAPI_FlexGroupCreate_SuspectedBug_ReturnsTransportError(t *testing.T) {
+// 	client := newZAPITestClient(t, map[string]string{"volume-create-async": zapiUnauthorized})
+// 	client.zr.SetOntapApiVersion("1.150")
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		_, err = client.FlexGroupCreate(ctx, "fg1", 1073741824, nil, "none", "default", "", "", "default", "unix",
+// 			"none", "", QosPolicyGroup{}, nil, NumericalValueNotSet)
+// 	}, "a failed create request must not panic")
+// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+// }
+
+// SUSPECTED BUG: FlexGroupSetSize dereferences a nil response (GetError(ctx, *response, err)) when the request fails
+//   before ONTAP answers.
+// Expected: the request error is returned, as the FlexGroup modify calls do.
+// Today: a nil pointer panic during a FlexGroup resize.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestZAPI_FlexGroupSetSize_SuspectedBug_ReturnsTransportError(t *testing.T) {
+// 	client := newZAPITestClient(t, map[string]string{"volume-size-async": zapiUnauthorized})
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		_, err = client.FlexGroupSetSize(ctx, "fg1", "2147483648")
+// 	}, "a failed resize request must not panic")
+// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+// }
+
+// SUSPECTED BUG: checkForJobCompletion formats jobResponse.Result after JobGetIterStatus failed, and jobResponse is nil
+//   then.
+// Expected: a failed job status lookup is retried and then ends the wait with an error.
+// Today: a nil pointer panic while waiting on any asynchronous FlexGroup job; an empty job list also panics on
+//   JobInfoPtr[0].
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestZAPI_CheckForJobCompletion_SuspectedBug_ReturnsJobLookupError(t *testing.T) {
+// 	client := newZAPITestClient(t, map[string]string{"job-get-iter": zapiUnauthorized})
+//
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		err = client.checkForJobCompletion(ctx, 42, time.Millisecond)
+// 	}, "a failed job lookup must not panic")
+// 	assert.ErrorContains(t, err, "job Id 42 failed to complete successfully", "the wait must end with an error")
+// }
+
+// SUSPECTED BUG: GetPeeredVservers reads response.Result before checking the request error, and response is nil then.
+// Expected: the request error is returned with no peers.
+// Today: a nil pointer panic in GetSVMPeers when the peer listing request fails.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestZAPI_GetPeeredVservers_SuspectedBug_ReturnsTransportError(t *testing.T) {
+// 	client := newZAPITestClient(t, map[string]string{"vserver-peer-get-iter": zapiUnauthorized})
+//
+// 	var peers []string
+// 	var err error
+// 	assert.NotPanics(t, func() {
+// 		peers, err = client.GetPeeredVservers(ctx)
+// 	}, "a failed peer listing must not panic")
+// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+// 	assert.Empty(t, peers, "no peers must be returned for a failed listing")
+// }
+
+// TestZAPI_GetPeeredVservers_ListsPeers pins that GetPeeredVservers returns the peer SVM of every peer
+// relationship of the client's SVM.
+func TestZAPI_GetPeeredVservers_ListsPeers(t *testing.T) {
+	peer := func(name string) string {
+		return `<vserver-peer-info><vserver>datavserver</vserver><peer-vserver>` + name + `</peer-vserver>` +
+			`</vserver-peer-info>`
+	}
+	client, requests := newRecordingZAPITestClient(t, map[string]string{
+		"vserver-peer-get-iter": zapiIter(2, peer("svm-dr1")+peer("svm-dr2")),
+	})
+
+	peers, err := client.GetPeeredVservers(ctx)
+
+	require.NoError(t, err, "listing the peers must succeed")
+	assert.Equal(t, []string{"svm-dr1", "svm-dr2"}, peers, "every peer SVM must be returned")
+	bodies := requests.get("vserver-peer-get-iter")
+	require.Len(t, bodies, 1, "exactly one vserver-peer-get-iter must be sent")
+	assert.Contains(t, bodies[0], "<vserver>datavserver</vserver>", "the query must be limited to the client's SVM")
+}
+
+// TestZAPI_TieringPolicyValue_SVMDROnOldONTAP pins that on ONTAP without FabricPool support for SVM-DR, an SVM in
+// an SVM-DR relationship gets the snapshot-only tiering policy and any other SVM gets none.
+func TestZAPI_TieringPolicyValue_SVMDROnOldONTAP(t *testing.T) {
+	tests := []struct {
+		name    string
+		results map[string]string
+		want    string
+	}{
+		{
+			name: "SVM is an SVM-DR source",
+			results: map[string]string{
+				"snapmirror-get-iter": zapiNumRecords(0),
+				"snapmirror-get-destination-iter": zapiIter(1, `<snapmirror-destination-info>`+
+					`<destination-location>svm3:</destination-location><destination-vserver>svm3</destination-vserver>`+
+					`</snapmirror-destination-info>`),
+			},
+			want: "snapshot-only",
+		},
+		{
+			name: "SVM is not in SVM-DR",
+			results: map[string]string{
+				"snapmirror-get-iter":             zapiNumRecords(0),
+				"snapmirror-get-destination-iter": zapiNumRecords(0),
+			},
+			want: "none",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newZAPITestClient(t, tt.results)
+			client.zr.SetOntapApiVersion("1.140")
+
+			policy := client.TieringPolicyValue(ctx)
+
+			assert.Equal(t, tt.want, policy, "the tiering policy must follow the SVM-DR role")
+		})
+	}
+}
+
+// TestZAPI_ExportRuleDestroy_MissingRule pins that destroying an export rule that no longer exists succeeds.
+func TestZAPI_ExportRuleDestroy_MissingRule(t *testing.T) {
+	client, requests := newRecordingZAPITestClient(t, map[string]string{
+		"export-rule-destroy": zapiFailed(azgo.EOBJECTNOTFOUND),
+	})
+
+	_, err := client.ExportRuleDestroy("policy1", 3)
+
+	assert.NoError(t, err, "a rule that is already gone must not be an error")
+	bodies := requests.get("export-rule-destroy")
+	require.Len(t, bodies, 1, "exactly one export-rule-destroy must be sent")
+	assert.Contains(t, bodies[0], "<rule-index>3</rule-index>", "the request must name the rule index")
 }

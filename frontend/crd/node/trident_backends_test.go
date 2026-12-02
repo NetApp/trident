@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/netapp/trident/config"
 	mockFrontendAutogrow "github.com/netapp/trident/mocks/mock_frontend/mock_autogrow"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
 	v1 "github.com/netapp/trident/persistent_store/crd/client/listers/netapp/v1"
+	tridenterrors "github.com/netapp/trident/utils/errors"
 )
 
 func TestHandleTridentBackends_Success(t *testing.T) {
@@ -696,4 +698,53 @@ func newDataLIFBackendController(
 		tridentBackendLister:           v1.NewTridentBackendLister(backendIndexer),
 		tridentVolumePublicationLister: v1.NewTridentVolumePublicationLister(publicationIndexer),
 	}, orchestrator
+}
+
+// TestHandleTridentBackends_DataLIFReconcileFailureIsDeferred pins that a failure to converge a published volume
+// onto the backend's data LIFs is returned as a deferred error that wraps the cause, so the backend is retried.
+func TestHandleTridentBackends_DataLIFReconcileFailureIsDeferred(t *testing.T) {
+	previous := config.EnableDataLIFRefresh
+	config.EnableDataLIFRefresh = true
+	t.Cleanup(func() { config.EnableDataLIFRefresh = previous })
+	connectFailed := errors.New("nvme connect failed")
+	controller, orchestrator := newDataLIFBackendController(t, []string{"192.0.2.31"})
+	orchestrator.reconcileErrs = map[string]error{"vol1": connectFailed}
+
+	err := controller.handleTridentBackends(&KeyItem{
+		key:        testNamespace + "/test-backend",
+		objectType: ObjectTypeTridentBackend,
+		event:      EventUpdate,
+		ctx:        context.Background(),
+	})
+
+	assert.True(t, tridenterrors.IsReconcileDeferredError(err), "a data LIF reconcile failure must be retried")
+	assert.ErrorIs(t, err, connectFailed, "the deferred error must carry the reconcile failure")
+	assert.Equal(t, []string{"vol1"}, orchestrator.reconcileVolumes, "the published volume must be reconciled once")
+}
+
+// errTVPLister is a TridentVolumePublication lister whose List fails with err.
+type errTVPLister struct {
+	v1.TridentVolumePublicationLister
+	err error
+}
+
+func (l *errTVPLister) List(labels.Selector) ([]*tridentv1.TridentVolumePublication, error) {
+	return nil, l.err
+}
+
+// TestReconcilePublishedDataLIFs_ListFailure pins that reconcilePublishedDataLIFs returns a publication list
+// failure without reconciling any volume.
+func TestReconcilePublishedDataLIFs_ListFailure(t *testing.T) {
+	listFailed := errors.New("cache not synced")
+	orchestrator := &fakeNodeOrchestrator{}
+	controller := &TridentNodeCrdController{
+		orchestrator:                   orchestrator,
+		nodeName:                       testNodeName,
+		tridentVolumePublicationLister: &errTVPLister{err: listFailed},
+	}
+
+	err := controller.reconcilePublishedDataLIFs(context.Background(), "backend-uuid", []string{"192.0.2.31"})
+
+	assert.ErrorIs(t, err, listFailed, "the list failure must be returned")
+	assert.Empty(t, orchestrator.reconcileCalls, "no volume may be reconciled without the publication list")
 }

@@ -9,11 +9,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/netapp/trident/utils/limiter"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
+	"github.com/netapp/trident/mocks/mock_utils/mock_limiter"
 	hostnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
+	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
@@ -684,4 +689,201 @@ func TestAttachNVMeVolume_LUKSBranchSkippedWhenDisabled(t *testing.T) {
 	// No controller or luks calls are expected since LUKSEncryption is false.
 	_, err := attachNVMe(core, mocks, publishInfo, nil)
 	assert.NoError(t, err)
+}
+
+// withRejectingLimiter installs, for key only, a limiter whose Wait returns admissionErr, so tests
+// can pin that an operation stops before any host work when admission control rejects it. Release
+// is never expected: a rejected caller holds no slot to give back.
+func withRejectingLimiter(t *testing.T, core *Core, ctx context.Context, key string, admissionErr error) {
+	t.Helper()
+	l := mock_limiter.NewMockLimiter(gomock.NewController(t))
+	l.EXPECT().Wait(ctx).Return(admissionErr).Times(1)
+	core.protocolLimiters = map[string]limiter.Limiter{key: l}
+}
+
+// withExpiredSharedLockTimeout makes every attemptLock on the shared node locks report that the
+// caller waited too long, without any wall-clock wait, and restores the previous timeout.
+func withExpiredSharedLockTimeout(t *testing.T) {
+	t.Helper()
+	previous := sharedLocksNodeLockTimeout
+	t.Cleanup(func() { sharedLocksNodeLockTimeout = previous })
+	sharedLocksNodeLockTimeout = -time.Nanosecond
+}
+
+// assertSharedLockReleased fails the test when lockID is still held, by taking and releasing it
+// within a bounded wait instead of blocking the test binary forever.
+func assertSharedLockReleased(t *testing.T, lockID string) {
+	t.Helper()
+	acquired := make(chan struct{})
+	go func() {
+		locks.Lock(context.Background(), "assertSharedLockReleased", lockID)
+		locks.Unlock(context.Background(), "assertSharedLockReleased", lockID)
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(5 * time.Second):
+		assert.Failf(t, "lock still held", "the %s lock must be released when the call returns", lockID)
+	}
+}
+
+// TestAttachProtocolVolumes_LimiterRejectionStopsBeforeHostWork pins that every protocol attach
+// returns the limiter's admission error unchanged and makes no host call (the strict mocks have no
+// expectations), so a node under load never starts an attach it was not admitted to.
+func TestAttachProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T) {
+	admissionErr := errors.New("attach limiter rejected the request")
+	tests := []struct {
+		name     string
+		key      string
+		protocol models.StorageProtocol
+		attach   func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error
+	}{
+		{
+			name: "NFS", key: attachNFSVolumeKey, protocol: NFS,
+			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.attachNFSVolume(ctx, publishInfo)
+			},
+		},
+		{
+			name: "SMB", key: attachSMBVolumeKey, protocol: SMB,
+			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.attachSMBVolume(ctx, "test-volume", publishInfo)
+			},
+		},
+		{
+			name: "iSCSI", key: attachISCSIVolumeKey, protocol: ISCSI,
+			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.attachISCSIVolume(ctx, "test-volume", publishInfo, nil, distlock.NewNoopLock())
+			},
+		},
+		{
+			name: "FCP", key: attachFCPVolumeKey, protocol: FCP,
+			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
+				return core.attachFCPVolume(ctx, "test-volume", publishInfo, nil)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetISCSISessionGlobals(t)
+			ctx := context.Background()
+			core, _ := newTestCore(t)
+			withRejectingLimiter(t, core, ctx, tt.key, admissionErr)
+
+			err := tt.attach(ctx, core, samplePublishInfo(tt.protocol))
+
+			assert.ErrorIs(t, err, admissionErr, "the limiter's admission error must be returned unchanged")
+			assert.True(t, publishedISCSISessions.IsEmpty(), "a rejected attach must not publish an iSCSI session")
+		})
+	}
+}
+
+// TestAttach_LockForErrorStopsBeforeTrackingWrite pins that Attach fails with a distributed-lock
+// error, and writes no tracking file and dispatches to no protocol, when the lock cannot be built.
+func TestAttach_LockForErrorStopsBeforeTrackingWrite(t *testing.T) {
+	ctx := context.Background()
+	nodeHelper := mockNodeHelpers.NewMockNodeHelper(gomock.NewController(t))
+	core, _ := newTestCore(t, WithNodeHelper(nodeHelper))
+	publishInfo := samplePublishInfo(ISCSI)
+
+	nodeHelper.EXPECT().LockFor(ctx, "test-volume", "test-node", publishInfo).
+		Return(nil, errors.New("lease API unavailable")).Times(1)
+
+	err := core.Attach(ctx, "test-volume", AttachRequest{PublishInfo: publishInfo})
+
+	require.Error(t, err, "a lock that cannot be built must fail the attach")
+	assert.ErrorContains(t, err, "failed to create distributed lock for volume test-volume",
+		"the error must name the volume whose lock failed")
+	assert.ErrorContains(t, err, "lease API unavailable", "the error must carry the lock failure")
+}
+
+// TestAttach_DispatchesSMBAndNVMeAndRecordsHealedPublishInfo pins that Attach dispatches SMB and
+// NVMe volumes to their protocol attach and that the final tracking write records the publish info
+// as the attach left it (the NVMe driver reports the device path), not the info the request carried.
+func TestAttach_DispatchesSMBAndNVMeAndRecordsHealedPublishInfo(t *testing.T) {
+	const healedNVMeDevice = "/dev/nvme3n7"
+	tests := []struct {
+		name           string
+		protocol       models.StorageProtocol
+		setupMocks     func(ctx context.Context, mocks *testMocks, publishInfo *models.VolumePublishInfo)
+		wantDevicePath func(original string) string
+	}{
+		{
+			name:     "SMB",
+			protocol: SMB,
+			setupMocks: func(ctx context.Context, mocks *testMocks, publishInfo *models.VolumePublishInfo) {
+				mocks.Mount.EXPECT().IsCompatible(ctx, publishInfo.FilesystemType).Return(nil).Times(1)
+				mocks.Mount.EXPECT().AttachSMBVolume(ctx, "test-volume", publishInfo.GlobalMount,
+					publishInfo.SMBADUser, publishInfo.SMBADPass, publishInfo).Return(nil).Times(1)
+			},
+			wantDevicePath: func(original string) string { return original },
+		},
+		{
+			name:     "NVMe",
+			protocol: NVMe,
+			setupMocks: func(ctx context.Context, mocks *testMocks, publishInfo *models.VolumePublishInfo) {
+				devices := models.BlockDeviceStack{{ID: publishInfo.NVMeNamespaceUUID, Type: models.BlockDeviceDisk, Name: "nvme3n7"}}
+				mocks.NVMeDriver.EXPECT().Attach(ctx, "test-volume", gomock.Any()).Return(
+					&models.VolumeAttachState{
+						BlockAttachInfo: models.BlockAttachInfo{Devices: devices},
+						DevicePath:      healedNVMeDevice,
+					}, nil).Times(1)
+			},
+			wantDevicePath: func(string) string { return healedNVMeDevice },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			core, mocks := newTestCore(t)
+			publishInfo := samplePublishInfo(tt.protocol)
+			originalDevicePath := publishInfo.DevicePath
+
+			var written []string
+			mocks.NodeHelper.EXPECT().WriteTrackingInfo(ctx, "test-volume", gomock.Any()).
+				DoAndReturn(func(_ context.Context, _ string, ti *models.VolumeTrackingInfo) error {
+					written = append(written, ti.DevicePath)
+					return nil
+				}).Times(2)
+			tt.setupMocks(ctx, mocks, publishInfo)
+
+			err := core.Attach(ctx, "test-volume", AttachRequest{PublishInfo: publishInfo})
+
+			require.NoError(t, err, "a successful protocol attach must succeed")
+			require.Len(t, written, 2, "Attach must write the tracking file before and after the protocol attach")
+			assert.Equal(t, originalDevicePath, written[0], "the first write must record the requested publish info")
+			assert.Equal(t, tt.wantDevicePath(originalDevicePath), written[1],
+				"the final write must record the publish info as the protocol attach left it")
+		})
+	}
+}
+
+// TestAttachISCSIVolume_SessionLockTimeoutSkipsSelfHealingRegistration pins that a staged iSCSI
+// volume is not added to the self-healing sessions when the session lock wait is exceeded, that the
+// error is a MaxWaitExceeded error (so kubelet retries), and that the session lock is released.
+func TestAttachISCSIVolume_SessionLockTimeoutSkipsSelfHealingRegistration(t *testing.T) {
+	resetISCSISessionGlobals(t)
+	ctx := context.Background()
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(ISCSI)
+
+	mocks.ISCSI.EXPECT().AttachVolumeRetry(ctx, publishInfo, AttachISCSIVolumeTimeoutShort).
+		Return(int64(0), nil).Times(1)
+	mocks.ISCSI.EXPECT().EnsureVolumeFormattedAndMounted(
+		ctx, publishInfo.InternalID, "", publishInfo, false, false,
+	).DoAndReturn(func(context.Context, string, string, *models.VolumePublishInfo, bool, bool) error {
+		// Staging has finished; only the self-healing registration lock wait is exceeded.
+		sharedLocksNodeLockTimeout = -time.Nanosecond
+		return nil
+	}).Times(1)
+	previous := sharedLocksNodeLockTimeout
+	t.Cleanup(func() { sharedLocksNodeLockTimeout = previous })
+
+	err := core.attachISCSIVolume(ctx, "test-volume", publishInfo, nil, distlock.NewNoopLock())
+
+	assert.True(t, errors.IsMaxWaitExceededError(err), "an exceeded session lock wait must be a MaxWaitExceeded error")
+	assert.True(t, publishedISCSISessions.IsEmpty(), "no session may be added without the session lock")
+	assertSharedLockReleased(t, iSCSISelfHealingSessionLock)
 }

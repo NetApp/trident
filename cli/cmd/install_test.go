@@ -3564,6 +3564,87 @@ func TestInstallTrident(t *testing.T) {
 			}(),
 			expectedError: "CRD was not established",
 		},
+		{
+			name: "deployment_check_fails",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.checkError = errors.New("deployment list failed")
+				return config
+			}(),
+			expectedError: "could not check if CSI Trident deployment exists",
+		},
+		{
+			name: "crd_check_fails",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.crdError = errors.New("crd lookup failed")
+				return config
+			}(),
+			expectedError: "crd lookup failed",
+		},
+		{
+			name: "existing_namespace_patch_fails",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.namespaceExists = true
+				config.patchError = errors.New("namespace patch failed")
+				return config
+			}(),
+			expectedError: "namespace patch failed",
+		},
+		{
+			name: "existing_namespace_successful_installation",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.namespaceExists = true
+				return config
+			}(),
+		},
+		{
+			name: "previous_rbac_cleanup_fails",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.deleteError = errors.New("rbac delete failed")
+				return config
+			}(),
+			expectedError: "could not remove one or more previous Trident artifacts",
+		},
+		{
+			name: "encryption_secret_check_fails",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.secretError = errors.New("secret lookup failed")
+				return config
+			}(),
+			expectedError: "could not check for existing Trident encryption secret",
+		},
+		{
+			name: "existing_encryption_secret_is_kept",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.secretExists = true
+				return config
+			}(),
+		},
+		{
+			name:    "previous_deployment_and_daemonsets_replaced_with_windows",
+			windows: true,
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.deploymentExists = true
+				config.daemonSetExists = true
+				return config
+			}(),
+		},
+		{
+			name: "trident_pod_never_runs",
+			mockConfig: func() mockConfig {
+				config := successConfig
+				config.podError = errors.New("pod list failed")
+				return config
+			}(),
+			expectedError: "pod list failed",
+		},
 	}
 
 	for _, tt := range tests {
@@ -4596,4 +4677,393 @@ func TestCreateAndEnsureCOSICRDsWritesNothingOnConflict(t *testing.T) {
 	var conflictErr *k8sclient.COSICRDConflictError
 	require.ErrorAs(t, err, &conflictErr, "a COSI CRD Trident did not install must be a conflict")
 	assert.Equal(t, conflicting, conflictErr.CRDName)
+}
+
+// newInstallMockClient installs a mock Kubernetes client as the package client and restores the previous client
+// when the test ends.
+func newInstallMockClient(t *testing.T) *mockK8sClient.MockKubernetesClient {
+	t.Helper()
+	prev := client
+	t.Cleanup(func() { client = prev })
+	mock := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+	client = mock
+	return mock
+}
+
+// establishedCRD returns a CRD whose Established condition is true.
+func establishedCRD(name string, labels map[string]string) *apiextensionv1.CustomResourceDefinition {
+	return &apiextensionv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		Status: apiextensionv1.CustomResourceDefinitionStatus{
+			Conditions: []apiextensionv1.CustomResourceDefinitionCondition{
+				{Type: apiextensionv1.Established, Status: apiextensionv1.ConditionTrue},
+			},
+		},
+	}
+}
+
+// TestCreateAndEnsureCOSICRDs pins that the COSI CRDs are created when absent and patched when Trident owns them,
+// that an old cluster or a failed lookup stops before any write, and that a failed write is reported by CRD name.
+func TestCreateAndEnsureCOSICRDs(t *testing.T) {
+	crdNames := k8sclient.COSICRDNames()
+	require.NotEmpty(t, crdNames, "Trident must ship COSI CRDs")
+	first := crdNames[0]
+	owned := map[string]string{cosicrd.ManagedByLabel: cosicrd.ManagedByValue}
+	supported := versionutils.MustParseSemantic("v1.32.0")
+	ownedYAML := func(t *testing.T, name string) string {
+		yaml, err := k8sclient.GetOwnedCOSICRDYAML(name)
+		require.NoError(t, err, "every shipped COSI CRD must have YAML")
+		return yaml
+	}
+	// The merge patch is computed from the live CRD, so it is matched on the CRD it names.
+	patchFor := func(_ *testing.T, name string) gomock.Matcher {
+		return gomock.Cond(func(patch []byte) bool {
+			return strings.Contains(string(patch), `"name":"`+name+`"`)
+		})
+	}
+
+	tests := []struct {
+		name      string
+		setup     func(t *testing.T, m *mockK8sClient.MockKubernetesClient)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "cluster too old for COSI",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(versionutils.MustParseSemantic("v1.31.4")).Times(1)
+			},
+			assertErr: errContainsFn("COSI requires Kubernetes"),
+		},
+		{
+			name: "CRD lookup fails",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				m.EXPECT().CheckCRDExists(first).Return(false, errors.New("apiserver down")).Times(1)
+			},
+			assertErr: errContainsFn("unable to identify if " + first + " CRD exists"),
+		},
+		{
+			name: "existing CRD cannot be read",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				m.EXPECT().CheckCRDExists(first).Return(true, nil).Times(1)
+				m.EXPECT().GetCRD(first).Return(nil, errors.New("forbidden")).Times(1)
+			},
+			assertErr: errContainsFn("could not retrieve the " + first + " CRD"),
+		},
+		{
+			name: "absent CRDs are created",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				for _, name := range crdNames {
+					m.EXPECT().CheckCRDExists(name).Return(false, nil).Times(1)
+					m.EXPECT().CreateObjectByYAML(ownedYAML(t, name)).Return(nil).Times(1)
+					m.EXPECT().GetCRD(name).Return(establishedCRD(name, owned), nil).Times(1)
+				}
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "Trident-owned CRDs are patched",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				for _, name := range crdNames {
+					m.EXPECT().CheckCRDExists(name).Return(true, nil).Times(1)
+					m.EXPECT().GetCRD(name).Return(establishedCRD(name, owned), nil).Times(2)
+					m.EXPECT().PatchCRD(name, patchFor(t, name), types.MergePatchType).Return(nil).Times(1)
+				}
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "create fails",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				for _, name := range crdNames {
+					m.EXPECT().CheckCRDExists(name).Return(false, nil).Times(1)
+				}
+				m.EXPECT().CreateObjectByYAML(ownedYAML(t, first)).Return(errors.New("quota exceeded")).Times(1)
+			},
+			assertErr: errContainsFn("could not create the " + first + " CRD"),
+		},
+		{
+			name: "patch fails",
+			setup: func(t *testing.T, m *mockK8sClient.MockKubernetesClient) {
+				m.EXPECT().ServerVersion().Return(supported).Times(1)
+				for _, name := range crdNames {
+					m.EXPECT().CheckCRDExists(name).Return(true, nil).Times(1)
+				}
+				for i, name := range crdNames {
+					times := 1
+					if i == 0 {
+						times = 2
+					}
+					m.EXPECT().GetCRD(name).Return(establishedCRD(name, owned), nil).Times(times)
+				}
+				m.EXPECT().PatchCRD(first, patchFor(t, first), types.MergePatchType).
+					Return(errors.New("conflict")).Times(1)
+			},
+			assertErr: errContainsFn("could not patch the " + first + " CRD"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newInstallMockClient(t)
+			tc.setup(t, m)
+
+			tc.assertErr(t, createAndEnsureCOSICRDs(), "the COSI CRD result must match the cluster state")
+		})
+	}
+}
+
+// errContainsFn is an assertErr that requires an error containing fragment.
+func errContainsFn(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+		return assert.ErrorContains(t, err, fragment, msgAndArgs...)
+	}
+}
+
+// TestCreateNodeRemediationResources pins that the node remediation ClusterRole is created before the template,
+// from the setup files when --use-yaml finds them and from the built-in YAML otherwise, and that a failed
+// ClusterRole stops the template from being created.
+func TestCreateNodeRemediationResources(t *testing.T) {
+	const ns = "trident-ns"
+
+	tests := []struct {
+		name       string
+		useYAML    bool
+		writeFiles bool
+		setup      func(m *mockK8sClient.MockKubernetesClient, rolePath, templatePath string)
+		assertErr  assert.ErrorAssertionFunc
+	}{
+		{
+			name: "built-in YAML",
+			setup: func(m *mockK8sClient.MockKubernetesClient, _, _ string) {
+				gomock.InOrder(
+					m.EXPECT().CreateObjectByYAML(k8sclient.GetNodeRemediationClusterRoleYAML()).Return(nil).Times(1),
+					m.EXPECT().CreateObjectByYAML(k8sclient.GetNodeRemediationTemplateYAML(ns)).Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:    "use-yaml without setup files falls back to built-in YAML",
+			useYAML: true,
+			setup: func(m *mockK8sClient.MockKubernetesClient, _, _ string) {
+				gomock.InOrder(
+					m.EXPECT().CreateObjectByYAML(k8sclient.GetNodeRemediationClusterRoleYAML()).Return(nil).Times(1),
+					m.EXPECT().CreateObjectByYAML(k8sclient.GetNodeRemediationTemplateYAML(ns)).Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:       "use-yaml with setup files",
+			useYAML:    true,
+			writeFiles: true,
+			setup: func(m *mockK8sClient.MockKubernetesClient, rolePath, templatePath string) {
+				gomock.InOrder(
+					m.EXPECT().CreateObjectByFile(rolePath).Return(nil).Times(1),
+					m.EXPECT().CreateObjectByFile(templatePath).Return(nil).Times(1),
+				)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "ClusterRole fails",
+			setup: func(m *mockK8sClient.MockKubernetesClient, _, _ string) {
+				m.EXPECT().CreateObjectByYAML(k8sclient.GetNodeRemediationClusterRoleYAML()).
+					Return(errors.New("forbidden")).Times(1)
+			},
+			assertErr: errContainsFn("could not create TridentNodeRemediation clusterRole"),
+		},
+		{
+			name:       "template file fails",
+			useYAML:    true,
+			writeFiles: true,
+			setup: func(m *mockK8sClient.MockKubernetesClient, rolePath, templatePath string) {
+				gomock.InOrder(
+					m.EXPECT().CreateObjectByFile(rolePath).Return(nil).Times(1),
+					m.EXPECT().CreateObjectByFile(templatePath).Return(errors.New("invalid")).Times(1),
+				)
+			},
+			assertErr: errContainsFn("could not create TridentNodeRemediationTemplate"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prevUseYAML, prevNS := useYAML, TridentPodNamespace
+			prevRole, prevTemplate := nodeRemediationClusterRolePath, nodeRemediationTemplatePath
+			t.Cleanup(func() {
+				useYAML, TridentPodNamespace = prevUseYAML, prevNS
+				nodeRemediationClusterRolePath, nodeRemediationTemplatePath = prevRole, prevTemplate
+			})
+			dir := t.TempDir()
+			useYAML, TridentPodNamespace = tc.useYAML, ns
+			nodeRemediationClusterRolePath = filepath.Join(dir, NodeRemediationClusterRoleFilename)
+			nodeRemediationTemplatePath = filepath.Join(dir, NodeRemediationTemplateFilename)
+			if tc.writeFiles {
+				require.NoError(t, os.WriteFile(nodeRemediationClusterRolePath, []byte("kind: ClusterRole"), 0o600),
+					"the ClusterRole setup file must be written")
+				require.NoError(t, os.WriteFile(nodeRemediationTemplatePath, []byte("kind: Template"), 0o600),
+					"the template setup file must be written")
+			}
+			m := newInstallMockClient(t)
+			tc.setup(m, nodeRemediationClusterRolePath, nodeRemediationTemplatePath)
+
+			tc.assertErr(t, createNodeRemediationResources(), "the result must match the create outcomes")
+		})
+	}
+}
+
+// rbacCreateSteps are the failure messages of createRBACObjects' creates, in the order it makes them.
+var rbacCreateSteps = []string{
+	"could not create controller service account",
+	"could not create controller role",
+	"could not create controller role binding",
+	"could not create controller cluster role",
+	"could not create controller cluster role binding",
+	"could not create node linux service account",
+	"could not create node linux role",
+	"could not create node linux role binding",
+	"could not create node linux cluster role",
+	"could not create node linux cluster role binding",
+	"could not create node windows service account",
+	"could not create node windows role",
+	"could not create node windows role binding",
+	"could not create node windows cluster role",
+	"could not create node windows cluster role binding",
+}
+
+// failNthCreate makes CreateObjectByYAML succeed for the first n calls and fail on call n+1 (zero-based n), and
+// expects exactly n+1 calls.
+func failNthCreate(m *mockK8sClient.MockKubernetesClient, n int) {
+	calls := 0
+	m.EXPECT().CreateObjectByYAML(gomock.Any()).DoAndReturn(func(string) error {
+		calls++
+		if calls == n+1 {
+			return errors.New("admission denied")
+		}
+		return nil
+	}).Times(n + 1)
+}
+
+// TestCreateRBACObjects_EachStepFails pins that a failed create stops createRBACObjects at that object, with an
+// error that names it, so no later RBAC object or SCC is created.
+func TestCreateRBACObjects_EachStepFails(t *testing.T) {
+	prevUseYAML, prevWindows := useYAML, windows
+	t.Cleanup(func() { useYAML, windows = prevUseYAML, prevWindows })
+	useYAML, windows = false, true
+
+	// Each cluster role binding YAML asks the client for its flavor before it is created.
+	clusterRoleBindingSteps := []int{4, 9, 14}
+	for i, step := range rbacCreateSteps {
+		t.Run(step, func(t *testing.T) {
+			m := newInstallMockClient(t)
+			failNthCreate(m, i)
+			flavorCalls := 0
+			for _, bindingStep := range clusterRoleBindingSteps {
+				if bindingStep <= i {
+					flavorCalls++
+				}
+			}
+			if flavorCalls > 0 {
+				m.EXPECT().Flavor().Return(k8sclient.FlavorKubernetes).Times(flavorCalls)
+			}
+
+			assert.ErrorContains(t, createRBACObjects(), step, "the error must name the object that failed")
+		})
+	}
+}
+
+// TestCreateRBACObjects_OpenShiftSCC pins that on OpenShift a security context constraint is created for the
+// controller, the Linux node and, with Windows nodes, the Windows node, after the built-in SCC is cleaned up, and
+// that a failed SCC create fails the RBAC setup.
+func TestCreateRBACObjects_OpenShiftSCC(t *testing.T) {
+	prevUseYAML, prevWindows, prevAppLabelValue := useYAML, windows, appLabelValue
+	t.Cleanup(func() { useYAML, windows, appLabelValue = prevUseYAML, prevWindows, prevAppLabelValue })
+	useYAML, appLabelValue = false, TridentCSILabelValue
+
+	tests := []struct {
+		name      string
+		windows   bool
+		flavor    k8sclient.OrchestratorFlavor
+		creates   int
+		failAt    int
+		sccUsers  int
+		flavors   int
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "Kubernetes Linux only", flavor: k8sclient.FlavorKubernetes, creates: 10, failAt: -1, flavors: 3,
+			assertErr: assert.NoError},
+		{name: "OpenShift Linux only", flavor: k8sclient.FlavorOpenShift, creates: 12, failAt: -1, sccUsers: 2,
+			flavors: 3, assertErr: assert.NoError},
+		{name: "OpenShift with Windows", windows: true, flavor: k8sclient.FlavorOpenShift, creates: 18, failAt: -1,
+			sccUsers: 3, flavors: 4, assertErr: assert.NoError},
+		{name: "OpenShift SCC fails", flavor: k8sclient.FlavorOpenShift, creates: 11, failAt: 10, sccUsers: 1,
+			flavors: 3, assertErr: errContainsFn("could not create security context constraint")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			windows = tc.windows
+			m := newInstallMockClient(t)
+			if tc.failAt >= 0 {
+				failNthCreate(m, tc.failAt)
+			} else {
+				m.EXPECT().CreateObjectByYAML(gomock.Any()).Return(nil).Times(tc.creates)
+			}
+			m.EXPECT().Flavor().Return(tc.flavor).Times(tc.flavors)
+			if tc.sccUsers > 0 {
+				m.EXPECT().RemoveTridentUserFromOpenShiftSCC("trident-csi", "privileged").Return(nil).
+					Times(tc.sccUsers)
+			}
+
+			tc.assertErr(t, createRBACObjects(), "the RBAC result must match the SCC outcome")
+		})
+	}
+}
+
+// TestDiscoverInstallationEnvironment_Namespace pins that the installation namespace is taken from the flag when
+// given and otherwise inferred from the client's current namespace, and that the client is pointed at it.
+func TestDiscoverInstallationEnvironment_Namespace(t *testing.T) {
+	prevMode, prevImage, prevASUPImage := OperatingMode, tridentImage, autosupportImage
+	prevNS, prevInit, prevClient := TridentPodNamespace, initClientfunc, client
+	t.Cleanup(func() {
+		OperatingMode, tridentImage, autosupportImage = prevMode, prevImage, prevASUPImage
+		TridentPodNamespace, initClientfunc, client = prevNS, prevInit, prevClient
+	})
+
+	tests := []struct {
+		name     string
+		flagNS   string
+		clientNS string
+		wantNS   string
+	}{
+		{name: "inferred preferred namespace", clientNS: PreferredNamespace, wantNS: PreferredNamespace},
+		{name: "inferred other namespace", clientNS: "default", wantNS: "default"},
+		{name: "namespace flag wins", flagNS: "storage-system", clientNS: "default", wantNS: "storage-system"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+			initClientfunc = func() (k8sclient.KubernetesClient, error) { return m, nil }
+			TridentPodNamespace, tridentImage, autosupportImage = tc.flagNS, "", ""
+			if tc.flagNS == "" {
+				m.EXPECT().Namespace().Return(tc.clientNS).Times(2)
+			}
+			// prepareYAMLFilePaths, called by discoverInstallationEnvironment, reads the flavor to pick the OpenShift files.
+			m.EXPECT().Flavor().Return(k8sclient.FlavorKubernetes).Times(1)
+			m.EXPECT().SetNamespace(tc.wantNS).Times(1)
+			m.EXPECT().ServerVersion().Return(versionutils.MustParseSemantic("v1.30.0")).Times(1)
+
+			require.NoError(t, discoverInstallationEnvironment(), "a reachable cluster must pass discovery")
+			assert.Equal(t, tc.wantNS, TridentPodNamespace, "the installation namespace must be the expected one")
+			assert.Same(t, m, client, "the discovered client must become the package client")
+			assert.Equal(t, ModeInstall, OperatingMode, "discovery must switch to install mode")
+		})
+	}
 }

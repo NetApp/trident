@@ -3,9 +3,11 @@
 package v1
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -115,4 +117,28 @@ func TestVolume_Persistent(t *testing.T) {
 			t.Fatalf("TridentVolume does not match expected result, difference (-expected +actual):%s", diff)
 		}
 	}
+}
+
+// TestTridentVolume_ApplyNameMismatch pins that Apply refuses a volume with another name and leaves the CR
+// unchanged.
+func TestTridentVolume_ApplyNameMismatch(t *testing.T) {
+	crd := &TridentVolume{ObjectMeta: metav1.ObjectMeta{Name: "vol1"}, Pool: "pool-a"}
+
+	err := crd.Apply(context.Background(), &storage.VolumeExternal{
+		Config: &storage.VolumeConfig{Name: "vol2"}, Pool: "pool-b",
+	})
+
+	assert.ErrorIs(t, err, ErrNamesDontMatch, "a volume with another name must be refused")
+	assert.Equal(t, "pool-a", crd.Pool, "a refused Apply must not change the CR")
+}
+
+// TestTridentVolume_PersistentInvalidConfig pins that a volume CR with a corrupt config returns the decode error and
+// no volume.
+func TestTridentVolume_PersistentInvalidConfig(t *testing.T) {
+	crd := &TridentVolume{Config: runtime.RawExtension{Raw: []byte("{invalid")}}
+
+	volume, err := crd.Persistent()
+
+	assertJSONSyntaxError(t, err, "a corrupt config must return the JSON decode error")
+	assert.Nil(t, volume, "a corrupt config must not return a volume")
 }

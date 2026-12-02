@@ -216,3 +216,25 @@ func TestSnapshotTransaction_Persistent(t *testing.T) {
 			persistentSnapshotConfig, expectedSnapshotConfig)
 	}
 }
+
+// TestTridentTransaction_ApplyNameMismatch pins that Apply refuses a transaction for another volume and leaves the
+// CR unchanged.
+func TestTridentTransaction_ApplyNameMismatch(t *testing.T) {
+	crd := &TridentTransaction{ObjectMeta: metav1.ObjectMeta{Name: "vol1"}}
+
+	err := crd.Apply(&storage.VolumeTransaction{Op: storage.AddVolume, Config: &storage.VolumeConfig{Name: "vol2"}})
+
+	assert.ErrorIs(t, err, ErrNamesDontMatch, "a transaction for another volume must be refused")
+	assert.Nil(t, crd.Transaction.Raw, "a refused Apply must not write the transaction")
+}
+
+// TestTridentTransaction_PersistentInvalid pins that a transaction CR with a corrupt body returns the decode error
+// and no transaction.
+func TestTridentTransaction_PersistentInvalid(t *testing.T) {
+	crd := &TridentTransaction{Transaction: runtime.RawExtension{Raw: []byte("{invalid")}}
+
+	txn, err := crd.Persistent()
+
+	assertJSONSyntaxError(t, err, "a corrupt transaction must return the JSON decode error")
+	assert.Nil(t, txn, "a corrupt transaction must not be returned")
+}

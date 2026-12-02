@@ -199,6 +199,28 @@ func TestGetLabelMapFromTemplate_NoTemplate(t *testing.T) {
 	assert.Equal(t, expectedLabel, label, "Label is not set correctly")
 }
 
+// TestGetLabelMapFromTemplate_UnparseableTemplate pins that a label whose template cannot be parsed keeps its raw value
+// while the other labels are still rendered.
+func TestGetLabelMapFromTemplate_UnparseableTemplate(t *testing.T) {
+	pool := StoragePool{}
+	pool.SetAttributes(make(map[string]sa.Offer))
+	pool.Attributes()["labels"] = sa.NewLabelOffer(map[string]string{
+		"cloud":    "anf",
+		"broken":   `{{if}}{{.volume.Name}}`,
+		"template": `{{.volume.Name}}_{{.volume.Namespace}}`,
+	})
+	templateData := map[string]interface{}{"volume": VolumeConfig{Name: "newVolume", Namespace: "testNamespace"}}
+
+	label := pool.GetLabelMapFromTemplate(context.TODO(), templateData)
+
+	expectedLabel := map[string]string{
+		"cloud":    "anf",
+		"broken":   `{{if}}{{.volume.Name}}`,
+		"template": "newVolume_testNamespace",
+	}
+	assert.Equal(t, expectedLabel, label, "an unparseable template must keep its raw value and not stop the others")
+}
+
 func TestGetLabelMapFromTemplate_NoLabelInPool(t *testing.T) {
 	pool := StoragePool{}
 	pool.SetAttributes(make(map[string]sa.Offer))

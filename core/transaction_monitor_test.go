@@ -49,6 +49,7 @@ func TestStartStop(t *testing.T) {
 	if err != nil {
 		Log().Fatal("Unable to create orchestrator: ", err)
 	}
+	t.Cleanup(o.StopTransactionMonitor)
 	if err := o.Bootstrap(true); err != nil {
 		Log().Fatal("Failure occurred during bootstrapping: ", err)
 	}
@@ -276,6 +277,8 @@ func setupOrchestratorAndBackend(t *testing.T, monitorTransactions bool) (*Tride
 	if err != nil {
 		t.Fatalf("Unable to create orchestrator: %v", err)
 	}
+	// Stops the monitor started by Bootstrap or restartTransactionMonitor so it cannot outlive the test.
+	t.Cleanup(o.StopTransactionMonitor)
 	if err := o.Bootstrap(monitorTransactions); err != nil {
 		t.Errorf("Failure occurred during bootstrapping %v", err)
 	}

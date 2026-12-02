@@ -1,15 +1,18 @@
 package cmd
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
+	tridentconfig "github.com/netapp/trident/config"
 	mockK8sClient "github.com/netapp/trident/mocks/mock_cli/mock_k8s_client"
 	"github.com/netapp/trident/utils/errors"
 )
@@ -459,3 +462,119 @@ func setupMockUninstallClient(t *testing.T, ctrl *gomock.Controller, config mock
 
 	return mockClient
 }
+
+// TestDiscoverUninstallationEnvironment_ClientFailure pins that the uninstaller switches to install mode, defaults
+// the Trident image, and reports a Kubernetes client that cannot be built instead of going on without one.
+func TestDiscoverUninstallationEnvironment_ClientFailure(t *testing.T) {
+	prevMode, prevServer, prevImage, prevKubeConfig, prevClient := OperatingMode, Server, tridentImage,
+		KubeConfigPath, client
+	t.Cleanup(func() {
+		OperatingMode, Server, tridentImage, KubeConfigPath, client = prevMode, prevServer, prevImage,
+			prevKubeConfig, prevClient
+	})
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	OperatingMode, Server, tridentImage = ModeDirect, "10.0.0.1:8000", ""
+	KubeConfigPath = filepath.Join(t.TempDir(), "missing-kubeconfig")
+	client = nil
+
+	err := discoverUninstallationEnvironment()
+	assert.ErrorContains(t, err, "could not initialize Kubernetes client",
+		"a client that cannot be built must stop the uninstaller")
+	assert.Equal(t, ModeInstall, OperatingMode, "the uninstaller must run in install mode")
+	assert.Empty(t, Server, "the uninstaller must not talk to a Trident server")
+	assert.Equal(t, tridentconfig.BuildImage, tridentImage, "the image must default to the build image")
+	assert.Nil(t, client, "no client may be set when it cannot be built")
+}
+
+// expectUninstallWithFailingDeletes sets up a cluster where every Trident object exists in ns and every delete
+// fails. It returns the YAML documents passed to DeleteObjectByYAML, in call order.
+func expectUninstallWithFailingDeletes(m *mockK8sClient.MockKubernetesClient, ns string) *[]string {
+	deleteErr := errors.New("delete failed")
+	m.EXPECT().CheckDeploymentExistsByLabel(TridentCSILabel, true).Return(true, ns, nil).Times(1)
+	m.EXPECT().GetDeploymentByLabel(TridentCSILabel, true).Return(&appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "trident-controller", Namespace: ns},
+	}, nil).Times(1)
+	m.EXPECT().DeleteDeploymentByLabel(TridentCSILabel).Return(deleteErr).Times(1)
+	m.EXPECT().GetDaemonSetsByLabel(TridentNodeLabel, true).Return([]appsv1.DaemonSet{
+		{ObjectMeta: metav1.ObjectMeta{Name: "trident-node-linux", Namespace: ns}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "trident-node-windows", Namespace: ns}},
+	}, nil).Times(1)
+	m.EXPECT().DeleteDaemonSetByLabelAndName(TridentNodeLabel, "trident-node-linux").Return(deleteErr).Times(1)
+	m.EXPECT().DeleteDaemonSetByLabelAndName(TridentNodeLabel, "trident-node-windows").Return(deleteErr).Times(1)
+	m.EXPECT().GetServiceByLabel(TridentCSILabel, true).Return(&v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "trident-csi", Namespace: ns},
+	}, nil).Times(1)
+	m.EXPECT().DeleteServiceByLabel(TridentCSILabel).Return(deleteErr).Times(1)
+	m.EXPECT().GetResourceQuotaByLabel(TridentNodeLabel).Return(&v1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: "trident-csi", Namespace: ns},
+	}, nil).Times(1)
+	m.EXPECT().DeleteResourceQuotaByLabel(TridentNodeLabel).Return(deleteErr).Times(1)
+	m.EXPECT().GetSecretsByLabel(TridentCSILabel, false).Return([]v1.Secret{
+		{ObjectMeta: metav1.ObjectMeta{Name: "trident-protocol-secret", Namespace: ns}},
+		{ObjectMeta: metav1.ObjectMeta{
+			Name: "trident-encryption-keys", Namespace: ns,
+			Labels: map[string]string{TridentPersistentObjectLabelKey: TridentPersistentObjectLabelValue},
+		}},
+	}, nil).Times(1)
+	m.EXPECT().DeleteSecret("trident-protocol-secret", ns).Return(deleteErr).Times(1)
+	m.EXPECT().Flavor().Return(k8sclient.FlavorKubernetes).MinTimes(1)
+	deletedYAML := &[]string{}
+	m.EXPECT().DeleteObjectByYAML(gomock.Any(), true).DoAndReturn(func(yaml string, _ bool) error {
+		*deletedYAML = append(*deletedYAML, yaml)
+		return deleteErr
+	}).MinTimes(1)
+	return deletedYAML
+}
+
+// TestUninstallTrident_ContinuesAfterDeleteFailures pins that a failed delete does not stop the uninstaller: every
+// remaining Trident object is still deleted, the persistent encryption secret is kept, and the node remediation
+// and CSI driver objects are still removed.
+func TestUninstallTrident_ContinuesAfterDeleteFailures(t *testing.T) {
+	const ns = "trident"
+	prevClient, prevNS := client, TridentPodNamespace
+	prevLabel, prevKey, prevValue := appLabel, appLabelKey, appLabelValue
+	t.Cleanup(func() {
+		client, TridentPodNamespace = prevClient, prevNS
+		appLabel, appLabelKey, appLabelValue = prevLabel, prevKey, prevValue
+	})
+	TridentPodNamespace = ns
+	m := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+	client = m
+	deletedYAML := expectUninstallWithFailingDeletes(m, ns)
+
+	err := uninstallTrident()
+	// Whether a partial uninstall reports an error is the suspected bug below; it is never a namespace clash.
+	if err != nil {
+		assert.NotContains(t, err.Error(), "not in specified namespace", "no object was in another namespace")
+	}
+	require.GreaterOrEqual(t, len(*deletedYAML), 3, "the remediation and CSI driver objects must be deleted")
+	assert.Equal(t, k8sclient.GetNodeRemediationClusterRoleYAML(), (*deletedYAML)[0],
+		"the node remediation cluster role must be deleted after the secrets")
+	assert.Equal(t, k8sclient.GetNodeRemediationTemplateYAML(ns), (*deletedYAML)[1],
+		"the node remediation template must be deleted after its cluster role")
+	assert.Equal(t, k8sclient.GetCSIDriverYAML(getCSIDriverName(), fsGroupPolicy, nil, nil),
+		(*deletedYAML)[len(*deletedYAML)-1], "the CSI driver must be deleted last")
+}
+
+// SUSPECTED BUG: uninstallTrident returns nil when deletes failed (anyErrors is true), so tridentctl uninstall exits 0.
+// Expected: an error when any delete failed, as installTrident does for removeRBACObjects; the log tells the user to
+//   resolve the errors and run the uninstaller again, which scripts can only see through the exit code.
+// Today: nil; only an Error log line reports the leftover objects.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestUninstallTrident_SuspectedBug_DeleteFailuresAreReported(t *testing.T) {
+// 	const ns = "trident"
+// 	prevClient, prevNS := client, TridentPodNamespace
+// 	prevLabel, prevKey, prevValue := appLabel, appLabelKey, appLabelValue
+// 	t.Cleanup(func() {
+// 		client, TridentPodNamespace = prevClient, prevNS
+// 		appLabel, appLabelKey, appLabelValue = prevLabel, prevKey, prevValue
+// 	})
+// 	TridentPodNamespace = ns
+// 	m := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+// 	client = m
+// 	expectUninstallWithFailingDeletes(m, ns)
+//
+// 	assert.Error(t, uninstallTrident(), "an uninstall that left Trident objects behind must fail")
+// }

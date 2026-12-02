@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/assert"
@@ -1038,6 +1040,25 @@ func TestNewStorageBackend(t *testing.T) {
 	}, "NewStorageBackend should panic with nil driver")
 }
 
+// TestNewStorageBackend_Success pins that a backend built from a driver that reports its specs starts online,
+// in the normal user state, with empty pool and volume maps.
+func TestNewStorageBackend_Success(t *testing.T) {
+	driver := &stubDriver{name: "stub-driver"}
+
+	backend, err := NewStorageBackend(context.Background(), driver)
+
+	assert.NoError(t, err, "a driver that reports its specs must yield a backend")
+	if assert.NotNil(t, backend, "a backend must be returned when the specs succeed") {
+		assert.Equal(t, Online, backend.State(), "a new backend must start online")
+		assert.True(t, backend.Online(), "a new backend must report itself online")
+		assert.Equal(t, UserNormal, backend.UserState(), "a new backend must start in the normal user state")
+		assert.Same(t, driver, backend.Driver(), "the backend must keep the driver it was built from")
+		volumes := 0
+		backend.Volumes().Range(func(_, _ interface{}) bool { volumes++; return true })
+		assert.Zero(t, volumes, "a new backend must have no volumes")
+	}
+}
+
 func TestNewFailedStorageBackend(t *testing.T) {
 	// Test with nil driver (should panic during BackendName call)
 	ctx := context.Background()
@@ -1045,6 +1066,30 @@ func TestNewFailedStorageBackend(t *testing.T) {
 	assert.Panics(t, func() {
 		_ = NewFailedStorageBackend(ctx, nil)
 	}, "NewFailedStorageBackend should panic with nil driver")
+}
+
+// namedStubDriver is a stubDriver that also reports a backend name, as NewFailedStorageBackend needs.
+type namedStubDriver struct {
+	stubDriver
+	backendName string
+}
+
+func (d *namedStubDriver) BackendName() string { return d.backendName }
+
+// TestNewFailedStorageBackend_FromDriver pins that a failed backend takes its name from the driver, keeps the
+// driver, and is in the Failed state and not online.
+func TestNewFailedStorageBackend_FromDriver(t *testing.T) {
+	driver := &namedStubDriver{stubDriver: stubDriver{name: "stub-driver"}, backendName: "failed-backend"}
+
+	backend := NewFailedStorageBackend(context.Background(), driver)
+
+	if assert.NotNil(t, backend, "a failed backend must always be returned") {
+		assert.Equal(t, "failed-backend", backend.Name(), "the failed backend must take the driver's backend name")
+		assert.Equal(t, Failed, backend.State(), "the backend must be in the Failed state")
+		assert.False(t, backend.Online(), "a failed backend must not report itself online")
+		assert.Same(t, driver, backend.Driver(), "the failed backend must keep the driver")
+		assert.NotNil(t, backend.Volumes(), "a failed backend must have a volume map")
+	}
 }
 
 func TestStorageBackend_CreatePrepare(t *testing.T) {
@@ -1059,6 +1104,19 @@ func TestStorageBackend_CreatePrepare(t *testing.T) {
 	assert.NotPanics(t, func() {
 		backend.CreatePrepare(ctx, volConfig, pool)
 	}, "CreatePrepare should not panic with nil driver")
+}
+
+// TestStorageBackend_CreatePrepareWithDriver pins that CreatePrepare hands the volume config to the driver, which
+// may set the internal name.
+func TestStorageBackend_CreatePrepareWithDriver(t *testing.T) {
+	driver := &stubDriver{}
+	backend := newStubBackend(driver, Online)
+	volConfig := &VolumeConfig{Name: "test-vol"}
+
+	backend.CreatePrepare(context.Background(), volConfig, NewStoragePool(nil, "test-pool"))
+
+	assert.Equal(t, []string{"CreatePrepare"}, driver.calls, "the driver's CreatePrepare must be called once")
+	assert.Equal(t, "prepared_test-vol", volConfig.InternalName, "the driver's changes to the config must be kept")
 }
 
 func TestUserBackendState_EnumMethods(t *testing.T) {
@@ -2720,6 +2778,10 @@ func TestStorageBackend_CanGetState(t *testing.T) {
 			driver:       &struct{ Driver }{},
 			expectResult: false,
 		},
+		"Driver with StateGetter interface": {
+			driver:       &featureDriver{},
+			expectResult: true,
+		},
 	}
 
 	for name, test := range tests {
@@ -3988,4 +4050,1856 @@ func TestStorageBackend_CloneVolume_CloneStillCreatingIsNotSuccess(t *testing.T)
 	assert.Nil(t, vol, "a clone that is still being created is not returned as a volume")
 	assert.True(t, errors.IsVolumeCreatingError(err), "the creating error reaches the caller's retry loop")
 	assert.Zero(t, driver.getCalls, "the volume is not looked up and reported as found")
+}
+
+// stubDriver is a minimal Driver that records each call and the arguments that matter to StorageBackend.
+type stubDriver struct {
+	plainDriver
+	name           string
+	initialized    bool
+	createErr      error
+	followupErr    error
+	destroyErr     error
+	cloneErr       error
+	importErr      error
+	getErr         error
+	renameErr      error
+	resizeErr      error
+	publishErr     error
+	snapshotErr    error
+	opErr          error
+	snapshot       *Snapshot
+	volumeExternal *VolumeExternal
+	externalConfig interface{}
+	commonConfig   *drivers.CommonStorageDriverConfig
+	calls          []string
+	// renameArgs holds the old and new names passed to Rename.
+	renameArgs []string
+	// resizeBytes holds the size passed to Resize.
+	resizeBytes uint64
+	// reconcileArgs holds the backend UUID and Trident UUID passed to ReconcileNodeAccess.
+	reconcileArgs []string
+	// volumeNames holds the internal volume name passed to each Create, CreateFollowup, CreateClone, Get and
+	// Destroy call, in call order.
+	volumeNames []string
+	// snapshotNames holds the internal snapshot name passed to each snapshot call, in call order.
+	snapshotNames []string
+}
+
+func (d *stubDriver) record(call string) { d.calls = append(d.calls, call) }
+
+func (d *stubDriver) recordVolume(call string, volConfig *VolumeConfig) {
+	d.record(call)
+	d.volumeNames = append(d.volumeNames, volConfig.InternalName)
+}
+
+func (d *stubDriver) recordSnapshot(call string, snapConfig *SnapshotConfig) {
+	d.record(call)
+	d.snapshotNames = append(d.snapshotNames, snapConfig.InternalName)
+}
+
+func (d *stubDriver) Name() string { return d.name }
+
+func (d *stubDriver) Initialized() bool { return d.initialized }
+
+func (d *stubDriver) Terminate(context.Context, string) { d.record("Terminate") }
+
+func (d *stubDriver) Create(_ context.Context, volConfig *VolumeConfig, _ Pool, _ map[string]sa.Request) error {
+	d.recordVolume("Create", volConfig)
+	return d.createErr
+}
+
+func (d *stubDriver) CreatePrepare(_ context.Context, volConfig *VolumeConfig, _ Pool) {
+	d.record("CreatePrepare")
+	volConfig.InternalName = "prepared_" + volConfig.Name
+}
+
+func (d *stubDriver) CreateFollowup(_ context.Context, volConfig *VolumeConfig) error {
+	d.recordVolume("CreateFollowup", volConfig)
+	return d.followupErr
+}
+
+func (d *stubDriver) CreateClone(_ context.Context, _, cloneConfig *VolumeConfig, _ Pool) error {
+	d.recordVolume("CreateClone", cloneConfig)
+	return d.cloneErr
+}
+
+func (d *stubDriver) Import(context.Context, *VolumeConfig, string) error {
+	d.record("Import")
+	return d.importErr
+}
+
+func (d *stubDriver) Destroy(_ context.Context, volConfig *VolumeConfig) error {
+	d.recordVolume("Destroy", volConfig)
+	return d.destroyErr
+}
+
+func (d *stubDriver) Rename(_ context.Context, name, newName string) error {
+	d.record("Rename")
+	d.renameArgs = []string{name, newName}
+	return d.renameErr
+}
+
+func (d *stubDriver) Resize(_ context.Context, _ *VolumeConfig, sizeBytes uint64) error {
+	d.record("Resize")
+	d.resizeBytes = sizeBytes
+	return d.resizeErr
+}
+
+func (d *stubDriver) Get(_ context.Context, volConfig *VolumeConfig) error {
+	d.recordVolume("Get", volConfig)
+	return d.getErr
+}
+
+func (d *stubDriver) GetStorageBackendSpecs(context.Context, Backend) error { return d.opErr }
+
+func (d *stubDriver) GetProtocol(context.Context) tridentconfig.Protocol { return tridentconfig.File }
+
+func (d *stubDriver) Publish(context.Context, *VolumeConfig, *models.VolumePublishInfo) error {
+	d.record("Publish")
+	return d.publishErr
+}
+
+func (d *stubDriver) CanSnapshot(context.Context, *SnapshotConfig, *VolumeConfig) error {
+	return d.opErr
+}
+
+func (d *stubDriver) GetSnapshot(_ context.Context, snapConfig *SnapshotConfig, _ *VolumeConfig) (*Snapshot, error) {
+	d.recordSnapshot("GetSnapshot", snapConfig)
+	return d.snapshot, d.snapshotErr
+}
+
+func (d *stubDriver) GetSnapshots(context.Context, *VolumeConfig) ([]*Snapshot, error) {
+	if d.snapshot == nil {
+		return nil, d.opErr
+	}
+	return []*Snapshot{d.snapshot}, d.opErr
+}
+
+func (d *stubDriver) CreateSnapshot(
+	_ context.Context, snapConfig *SnapshotConfig, _ *VolumeConfig,
+) (*Snapshot, error) {
+	d.recordSnapshot("CreateSnapshot", snapConfig)
+	if d.opErr != nil {
+		return nil, d.opErr
+	}
+	return NewSnapshot(snapConfig, "now", 1, SnapshotStateOnline), nil
+}
+
+func (d *stubDriver) RestoreSnapshot(_ context.Context, snapConfig *SnapshotConfig, _ *VolumeConfig) error {
+	d.recordSnapshot("RestoreSnapshot", snapConfig)
+	return d.opErr
+}
+
+func (d *stubDriver) DeleteSnapshot(_ context.Context, snapConfig *SnapshotConfig, _ *VolumeConfig) error {
+	d.recordSnapshot("DeleteSnapshot", snapConfig)
+	return d.opErr
+}
+
+func (d *stubDriver) GetExternalConfig(context.Context) interface{} { return d.externalConfig }
+
+func (d *stubDriver) GetVolumeForImport(context.Context, string) (*VolumeExternal, error) {
+	return d.volumeExternal, d.opErr
+}
+
+func (d *stubDriver) GetUpdateType(context.Context, Driver) *roaring.Bitmap { return roaring.New() }
+
+func (d *stubDriver) ReconcileNodeAccess(_ context.Context, _ []*models.Node, backendUUID, tridentUUID string) error {
+	d.record("ReconcileNodeAccess")
+	d.reconcileArgs = []string{backendUUID, tridentUUID}
+	return d.opErr
+}
+
+func (d *stubDriver) ReconcileVolumeNodeAccess(context.Context, *VolumeConfig, []*models.Node) error {
+	d.record("ReconcileVolumeNodeAccess")
+	return d.opErr
+}
+
+func (d *stubDriver) GetCommonConfig(context.Context) *drivers.CommonStorageDriverConfig {
+	return d.commonConfig
+}
+
+// featureDriverChapInfo is the CHAP witness returned by featureDriver.GetChapInfo.
+var featureDriverChapInfo = &models.IscsiChapInfo{UseCHAP: true, IscsiUsername: "chap-user"}
+
+// featureDriverTransferTime is the transfer time witness returned by featureDriver mirror transfer methods.
+var featureDriverTransferTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// featureDriver implements every optional driver capability interface.
+type featureDriver struct {
+	stubDriver
+	stateReason string
+	stateChange *roaring.Bitmap
+}
+
+func (d *featureDriver) Unpublish(context.Context, *VolumeConfig, *models.VolumePublishInfo) error {
+	d.record("Unpublish")
+	return d.opErr
+}
+
+func (d *featureDriver) EstablishMirror(context.Context, string, string, string, string) error {
+	return d.opErr
+}
+
+func (d *featureDriver) ReestablishMirror(context.Context, string, string, string, string) error {
+	return d.opErr
+}
+
+func (d *featureDriver) PromoteMirror(context.Context, string, string, string) (bool, error) {
+	return d.opErr == nil, d.opErr
+}
+
+func (d *featureDriver) GetMirrorStatus(context.Context, string, string) (string, error) {
+	return "mirrored", d.opErr
+}
+
+func (d *featureDriver) ReleaseMirror(context.Context, string) error { return d.opErr }
+
+func (d *featureDriver) GetReplicationDetails(context.Context, string, string) (string, string, string, error) {
+	return "policy", "schedule", "svm", d.opErr
+}
+
+func (d *featureDriver) UpdateMirror(context.Context, string, string) error { return d.opErr }
+
+func (d *featureDriver) CheckMirrorTransferState(context.Context, string) (*time.Time, error) {
+	return &featureDriverTransferTime, d.opErr
+}
+
+func (d *featureDriver) GetMirrorTransferTime(context.Context, string) (*time.Time, error) {
+	return &featureDriverTransferTime, d.opErr
+}
+
+func (d *featureDriver) GetGroupSnapshotTarget(context.Context, []*VolumeConfig) (*GroupSnapshotTargetInfo, error) {
+	return nil, d.opErr
+}
+
+func (d *featureDriver) CreateGroupSnapshot(context.Context, *GroupSnapshotConfig, *GroupSnapshotTargetInfo) error {
+	return d.opErr
+}
+
+func (d *featureDriver) ProcessGroupSnapshot(
+	context.Context, *GroupSnapshotConfig, []*VolumeConfig,
+) ([]*Snapshot, error) {
+	return nil, d.opErr
+}
+
+func (d *featureDriver) ConstructGroupSnapshot(
+	context.Context, *GroupSnapshotConfig, []*Snapshot,
+) (*GroupSnapshot, error) {
+	return nil, d.opErr
+}
+
+func (d *featureDriver) GetBackendState(context.Context) (string, *roaring.Bitmap) {
+	return d.stateReason, d.stateChange
+}
+
+func (d *featureDriver) GetResizeDeltaBytes() int64 { return 50 }
+
+func (d *featureDriver) Update(
+	_ context.Context, _ *VolumeConfig, _ *models.VolumeUpdateInfo, allVolumes map[string]*Volume,
+) (map[string]*Volume, error) {
+	return allVolumes, d.opErr
+}
+
+func (d *featureDriver) ConfirmDataLIFsPublished() { d.record("ConfirmDataLIFsPublished") }
+
+func (d *featureDriver) GetChapInfo(context.Context, string, string) (*models.IscsiChapInfo, error) {
+	return featureDriverChapInfo, d.opErr
+}
+
+func (d *featureDriver) EnablePublishEnforcement(context.Context, *Volume) error { return d.opErr }
+
+func (d *featureDriver) CanEnablePublishEnforcement() bool { return true }
+
+func (d *featureDriver) HealVolumePublishEnforcement(context.Context, *Volume) bool { return true }
+
+func (d *featureDriver) StageVolumeMove(context.Context, *VolumeConfig, *models.VolumeMoveInfo) error {
+	return d.opErr
+}
+
+func (d *featureDriver) MoveVolume(context.Context, *VolumeConfig, *models.VolumeMoveInfo) error {
+	return d.opErr
+}
+
+func (d *featureDriver) UnstageVolumeMove(context.Context, *VolumeConfig, *models.VolumeMoveInfo) error {
+	return d.opErr
+}
+
+// newStubBackend returns a StorageBackend named stub-backend with UUID stub-uuid around driver.
+func newStubBackend(driver Driver, state BackendState) *StorageBackend {
+	return &StorageBackend{
+		driver:       driver,
+		name:         "stub-backend",
+		backendUUID:  "stub-uuid",
+		state:        state,
+		online:       state.IsOnline(),
+		userState:    UserNormal,
+		storagePools: new(sync.Map),
+		volumes:      new(sync.Map),
+		stateLock:    new(sync.RWMutex),
+	}
+}
+
+// errContains returns an assertErr that checks err carries the given fragment of the product message.
+func errContains(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		return assert.ErrorContains(t, err, fragment, msgAndArgs...)
+	}
+}
+
+// errIs returns an assertErr that checks err wraps target.
+func errIs(target error) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		return assert.ErrorIs(t, err, target, msgAndArgs...)
+	}
+}
+
+// errVolumeCreating returns an assertErr that checks err is a VolumeCreatingError carrying fragment.
+func errVolumeCreating(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		return assert.True(t, errors.IsVolumeCreatingError(err), msgAndArgs...) &&
+			assert.ErrorContains(t, err, fragment, msgAndArgs...)
+	}
+}
+
+// TestStorageBackend_OptionalCapabilities pins that every optional-capability wrapper reports Unsupported for a
+// driver without the capability, returns the driver error, and otherwise passes the driver's return values through.
+func TestStorageBackend_OptionalCapabilities(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	type call struct {
+		run func(b *StorageBackend) (interface{}, error)
+		// want is the value a capable, successful driver must produce; nil means the call returns only an error.
+		want interface{}
+	}
+	calls := map[string]call{
+		"GetGroupSnapshotTarget": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, func() error { _, err := b.GetGroupSnapshotTarget(ctx, nil); return err }()
+		}},
+		"CreateGroupSnapshot": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.CreateGroupSnapshot(ctx, nil, nil)
+		}},
+		"ProcessGroupSnapshot": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, func() error { _, err := b.ProcessGroupSnapshot(ctx, nil, nil); return err }()
+		}},
+		"ConstructGroupSnapshot": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, func() error { _, err := b.ConstructGroupSnapshot(ctx, nil, nil); return err }()
+		}},
+		"EstablishMirror": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.EstablishMirror(ctx, "vol", "remote", "policy", "schedule")
+		}},
+		"PromoteMirror": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				return b.PromoteMirror(ctx, "vol", "remote", "snap")
+			},
+			want: true,
+		},
+		"ReestablishMirror": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.ReestablishMirror(ctx, "vol", "remote", "policy", "schedule")
+		}},
+		"GetMirrorStatus": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				return b.GetMirrorStatus(ctx, "vol", "remote")
+			},
+			want: "mirrored",
+		},
+		"ReleaseMirror": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.ReleaseMirror(ctx, "vol")
+		}},
+		"GetReplicationDetails": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				policy, schedule, svm, err := b.GetReplicationDetails(ctx, "vol", "remote")
+				return []string{policy, schedule, svm}, err
+			},
+			want: []string{"policy", "schedule", "svm"},
+		},
+		"UpdateMirror": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.UpdateMirror(ctx, "vol", "snap")
+		}},
+		"CheckMirrorTransferState": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				return b.CheckMirrorTransferState(ctx, "vol")
+			},
+			want: &featureDriverTransferTime,
+		},
+		"GetMirrorTransferTime": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				return b.GetMirrorTransferTime(ctx, "vol")
+			},
+			want: &featureDriverTransferTime,
+		},
+		"GetChapInfo": {
+			run: func(b *StorageBackend) (interface{}, error) {
+				return b.GetChapInfo(ctx, "vol", "node")
+			},
+			want: featureDriverChapInfo,
+		},
+		"EnablePublishEnforcement": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.EnablePublishEnforcement(ctx, &Volume{})
+		}},
+		"StageVolumeMove": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.StageVolumeMove(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{})
+		}},
+		"MoveVolume": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.MoveVolume(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{})
+		}},
+		"UnstageVolumeMove": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, b.UnstageVolumeMove(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{})
+		}},
+		"UpdateVolume": {run: func(b *StorageBackend) (interface{}, error) {
+			return nil, func() error {
+				_, err := b.UpdateVolume(ctx, &VolumeConfig{Name: "vol"}, &models.VolumeUpdateInfo{})
+				return err
+			}()
+		}},
+	}
+
+	tests := []struct {
+		name       string
+		driver     Driver
+		assertErr  assert.ErrorAssertionFunc
+		checkValue bool
+	}{
+		{
+			name:   "unsupported by driver",
+			driver: &stubDriver{name: "plain"},
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+				return assert.True(t, errors.IsUnsupportedError(err), msgAndArgs...)
+			},
+		},
+		{
+			name:      "driver error propagated",
+			driver:    &featureDriver{stubDriver: stubDriver{name: "feature", opErr: driverErr}},
+			assertErr: errIs(driverErr),
+		},
+		{
+			name:       "driver success",
+			driver:     &featureDriver{stubDriver: stubDriver{name: "feature"}},
+			assertErr:  assert.NoError,
+			checkValue: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for callName, c := range calls {
+				t.Run(callName, func(t *testing.T) {
+					got, err := c.run(newStubBackend(tc.driver, Online))
+
+					tc.assertErr(t, err, "the wrapper must report Unsupported or pass the driver error through")
+					if tc.checkValue && c.want != nil {
+						assert.Equal(t, c.want, got, "the wrapper must return the driver's value unchanged")
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestStorageBackend_CapabilityPredicates pins the capability predicates and pass-through getters for a driver
+// without optional capabilities and for one with all of them.
+func TestStorageBackend_CapabilityPredicates(t *testing.T) {
+	ctx := context.Background()
+
+	plain := newStubBackend(&stubDriver{name: "plain"}, Online)
+	assert.False(t, plain.CanGroupSnapshot(), "a plain driver cannot group snapshot")
+	assert.False(t, plain.CanMirror(), "a plain driver cannot mirror")
+	assert.False(t, plain.CanEnablePublishEnforcement(), "a plain driver cannot enable publish enforcement")
+	assert.False(t, plain.CanMoveVolume(), "a plain driver cannot move volumes")
+	assert.False(t, plain.HealVolumePublishEnforcement(ctx, &Volume{}), "a plain driver cannot heal enforcement")
+	assert.Equal(t, int64(0), plain.GetResizeDeltaBytes(), "a plain driver has no resize delta")
+	reason, changes := plain.GetBackendState(ctx)
+	assert.Empty(t, reason, "a plain driver reports no state reason")
+	assert.Nil(t, changes, "a plain driver reports no state changes")
+	assert.NotPanics(t, plain.ConfirmDataLIFsPublished, "confirming data LIFs must be a no-op for a plain driver")
+
+	driver := &featureDriver{stubDriver: stubDriver{name: "feature"}}
+	feature := newStubBackend(driver, Online)
+	assert.True(t, feature.CanGroupSnapshot(), "a capable driver can group snapshot")
+	assert.True(t, feature.CanMirror(), "a capable driver can mirror")
+	assert.True(t, feature.CanEnablePublishEnforcement(), "a capable driver can enable publish enforcement")
+	assert.True(t, feature.CanMoveVolume(), "a capable driver can move volumes")
+	assert.True(t, feature.HealVolumePublishEnforcement(ctx, &Volume{}), "the driver's heal result must be returned")
+	assert.Equal(t, int64(50), feature.GetResizeDeltaBytes(), "the driver's resize delta must be returned")
+	feature.ConfirmDataLIFsPublished()
+	assert.Equal(t, []string{"ConfirmDataLIFsPublished"}, driver.calls, "the confirmation must reach the driver")
+}
+
+// TestStorageBackend_VolumeMoveBackendOffline pins that volume move steps are refused on an offline backend.
+func TestStorageBackend_VolumeMoveBackendOffline(t *testing.T) {
+	ctx := context.Background()
+	backend := newStubBackend(&featureDriver{stubDriver: stubDriver{name: "feature"}}, Offline)
+
+	assert.ErrorContains(t, backend.StageVolumeMove(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{}), "not Online",
+		"staging a move must require an online backend")
+	assert.ErrorContains(t, backend.MoveVolume(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{}), "not Online",
+		"moving must require an online backend")
+	assert.ErrorContains(t, backend.UnstageVolumeMove(ctx, &VolumeConfig{}, &models.VolumeMoveInfo{}), "not Online",
+		"unstaging a move must require an online backend")
+}
+
+// TestStorageBackend_UpdateVolume pins that an unmanaged volume cannot be updated and that the driver receives
+// every cached volume.
+func TestStorageBackend_UpdateVolume(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("not managed", func(t *testing.T) {
+		backend := newStubBackend(&featureDriver{}, Online)
+		_, err := backend.UpdateVolume(ctx, &VolumeConfig{Name: "vol", ImportNotManaged: true}, nil)
+		assert.True(t, errors.IsNotManagedError(err), "an unmanaged volume must be rejected as not managed")
+	})
+
+	t.Run("passes all cached volumes to driver", func(t *testing.T) {
+		backend := newStubBackend(&featureDriver{}, Online)
+		vol := NewVolume(&VolumeConfig{Name: "vol1"}, "stub-uuid", "pool", false, VolumeStateOnline)
+		backend.volumes.Store("vol1", vol)
+
+		volumes, err := backend.UpdateVolume(ctx, &VolumeConfig{Name: "vol1"}, &models.VolumeUpdateInfo{})
+		assert.NoError(t, err, "a managed volume update must succeed")
+		assert.Equal(t, map[string]*Volume{"vol1": vol}, volumes, "the driver must see every cached volume")
+	})
+}
+
+// TestStorageBackend_AddVolume pins the AddVolume driver call sequence: offline and suspended backends are refused,
+// an existing volume is idempotent, and a followup failure destroys a volume this call created (or any volume on
+// retry) while keeping a pre-existing one.
+func TestStorageBackend_AddVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name        string
+		state       BackendState
+		userState   UserBackendState
+		driver      *stubDriver
+		retry       bool
+		assertErr   assert.ErrorAssertionFunc
+		expectCalls []string
+	}{
+		{
+			name:      "backend offline",
+			state:     Offline,
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online"),
+		},
+		{
+			name:      "backend suspended",
+			state:     Online,
+			userState: UserSuspended,
+			driver:    &stubDriver{},
+			assertErr: errContains("volume is not created because the backend stub-backend is suspended"),
+		},
+		{
+			name:        "create fails",
+			state:       Online,
+			driver:      &stubDriver{createErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"Create"},
+		},
+		{
+			name:        "volume exists is idempotent",
+			state:       Online,
+			driver:      &stubDriver{createErr: drivers.NewVolumeExistsError("vol")},
+			assertErr:   assert.NoError,
+			expectCalls: []string{"Create", "CreateFollowup"},
+		},
+		{
+			name:        "followup fails on new volume destroys it",
+			state:       Online,
+			driver:      &stubDriver{followupErr: driverErr, destroyErr: errors.New("destroy failed")},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"Create", "CreateFollowup", "Destroy"},
+		},
+		{
+			name:        "followup fails on existing volume keeps it",
+			state:       Online,
+			driver:      &stubDriver{createErr: drivers.NewVolumeExistsError("vol"), followupErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"Create", "CreateFollowup"},
+		},
+		{
+			name:   "followup fails on existing volume during retry keeps it and reports it as creating",
+			state:  Online,
+			driver: &stubDriver{createErr: drivers.NewVolumeExistsError("vol"), followupErr: driverErr},
+			retry:  true,
+			assertErr: errVolumeCreating(
+				"follow-up for existing volume internal_vol failed; retrying on this backend: driver error"),
+			expectCalls: []string{"Create", "CreateFollowup"},
+		},
+		{
+			name:        "success",
+			state:       Online,
+			driver:      &stubDriver{},
+			assertErr:   assert.NoError,
+			expectCalls: []string{"Create", "CreateFollowup"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+			if tc.userState != "" {
+				backend.userState = tc.userState
+			}
+			volConfig := &VolumeConfig{Name: "vol", InternalName: "internal_vol"}
+			pool := NewStoragePool(nil, "pool1")
+
+			vol, err := backend.AddVolume(ctx, volConfig, pool, map[string]sa.Request{}, tc.retry)
+
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+			assert.ElementsMatch(t, slices.Repeat([]string{"internal_vol"}, len(tc.expectCalls)), tc.driver.volumeNames,
+				"every driver call must target the volume's internal name")
+			if !tc.assertErr(t, err, "AddVolume must return the refusal or the driver failure") || err != nil {
+				assert.Nil(t, vol, "a failed AddVolume must not return a volume")
+				return
+			}
+			assert.Equal(t, "pool1", vol.Pool, "the volume must be placed in the requested pool")
+			_, cached := backend.volumes.Load("vol")
+			assert.True(t, cached, "a created volume must be cached on the backend")
+		})
+	}
+}
+
+// TestStorageBackend_CloneVolume pins the CloneVolume validation and driver call sequence, including destroying a
+// new clone, and keeping a retried existing clone, when followup fails and assigning the source pool or UnsetPool.
+func TestStorageBackend_CloneVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name        string
+		cloneConfig *VolumeConfig
+		driver      *stubDriver
+		pool        Pool
+		retry       bool
+		assertErr   assert.ErrorAssertionFunc
+		expectCalls []string
+		expectPool  string
+	}{
+		{
+			name:        "clone internal name missing",
+			cloneConfig: &VolumeConfig{Name: "clone", CloneSourceVolumeInternal: "src"},
+			driver:      &stubDriver{},
+			assertErr:   errContains("internal name not set"),
+		},
+		{
+			name:        "source internal name missing",
+			cloneConfig: &VolumeConfig{Name: "clone", InternalName: "internal_clone"},
+			driver:      &stubDriver{},
+			assertErr:   errContains("clone source volume internal name not set"),
+		},
+		{
+			name:        "create clone fails",
+			driver:      &stubDriver{cloneErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"CreateClone"},
+		},
+		{
+			name:        "followup fails on new clone destroys it",
+			driver:      &stubDriver{followupErr: driverErr, destroyErr: errors.New("destroy failed")},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"CreateClone", "Get", "CreateFollowup", "Destroy"},
+		},
+		{
+			name:        "followup fails on existing clone keeps it",
+			driver:      &stubDriver{cloneErr: drivers.NewVolumeExistsError("clone"), followupErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"CreateClone", "Get", "CreateFollowup"},
+		},
+		{
+			name:   "existing clone during retry is kept on followup failure and reported as creating",
+			driver: &stubDriver{cloneErr: drivers.NewVolumeExistsError("clone"), followupErr: driverErr},
+			retry:  true,
+			assertErr: errVolumeCreating(
+				"follow-up for existing clone internal_clone failed; retrying on this backend: driver error"),
+			expectCalls: []string{"CreateClone", "Get", "CreateFollowup"},
+		},
+		{
+			name:        "success with pool",
+			driver:      &stubDriver{},
+			pool:        NewStoragePool(nil, "pool1"),
+			assertErr:   assert.NoError,
+			expectCalls: []string{"CreateClone", "Get", "CreateFollowup"},
+			expectPool:  "pool1",
+		},
+		{
+			name:        "success without pool",
+			driver:      &stubDriver{},
+			assertErr:   assert.NoError,
+			expectCalls: []string{"CreateClone", "Get", "CreateFollowup"},
+			expectPool:  drivers.UnsetPool,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, Online)
+			cloneConfig := tc.cloneConfig
+			if cloneConfig == nil {
+				cloneConfig = &VolumeConfig{
+					Name: "clone", InternalName: "internal_clone", CloneSourceVolumeInternal: "internal_src",
+				}
+			}
+			sourceConfig := &VolumeConfig{Name: "src", InternalName: "internal_src"}
+
+			vol, err := backend.CloneVolume(ctx, sourceConfig, cloneConfig, tc.pool, tc.retry)
+
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+			assert.ElementsMatch(t, slices.Repeat([]string{cloneConfig.InternalName}, len(tc.expectCalls)),
+				tc.driver.volumeNames, "every driver call must target the clone, never the source")
+			if !tc.assertErr(t, err, "CloneVolume must return the validation or driver failure") || err != nil {
+				assert.Nil(t, vol, "a failed clone must not return a volume")
+				return
+			}
+			assert.Equal(t, tc.expectPool, vol.Pool, "the clone must use the given pool or UnsetPool")
+		})
+	}
+}
+
+// TestStorageBackend_CloneVolume_ReadOnly pins that a read-only clone is gated by ACP and skips the Get check.
+func TestStorageBackend_CloneVolume_ReadOnly(t *testing.T) {
+	previousACP := acp.API()
+	t.Cleanup(func() { acp.SetAPI(previousACP) })
+
+	mockCtrl := gomock.NewController(t)
+	mockACP := mockacp.NewMockTridentACP(mockCtrl)
+	acp.SetAPI(mockACP)
+	mockACP.EXPECT().IsFeatureEnabled(gomock.Any(), acp.FeatureReadOnlyClone).Return(nil).Times(1)
+
+	driver := &stubDriver{}
+	backend := newStubBackend(driver, Online)
+	cloneConfig := &VolumeConfig{
+		Name: "clone", InternalName: "internal_clone", CloneSourceVolumeInternal: "internal_src", ReadOnlyClone: true,
+	}
+
+	vol, err := backend.CloneVolume(context.Background(), &VolumeConfig{Name: "src"}, cloneConfig, nil, false)
+
+	assert.NoError(t, err, "an enabled read-only clone must succeed")
+	assert.NotNil(t, vol, "a successful read-only clone must return a volume")
+	assert.Equal(t, []string{"CreateClone", "CreateFollowup"}, driver.calls, "read-only clones skip the Get check")
+}
+
+// TestStorageBackend_CloneVolume_ReadOnlyNotEnabled pins that a read-only clone is refused with the ACP error when
+// the feature is not enabled, before the driver is called.
+func TestStorageBackend_CloneVolume_ReadOnlyNotEnabled(t *testing.T) {
+	previousACP := acp.API()
+	t.Cleanup(func() { acp.SetAPI(previousACP) })
+
+	acpErr := errors.UnsupportedError("read-only clone is not enabled")
+	mockCtrl := gomock.NewController(t)
+	mockACP := mockacp.NewMockTridentACP(mockCtrl)
+	acp.SetAPI(mockACP)
+	ctx := context.Background()
+	mockACP.EXPECT().IsFeatureEnabled(ctx, acp.FeatureReadOnlyClone).Return(acpErr).Times(1)
+
+	driver := &stubDriver{}
+	backend := newStubBackend(driver, Online)
+	cloneConfig := &VolumeConfig{
+		Name: "clone", InternalName: "internal_clone", CloneSourceVolumeInternal: "internal_src", ReadOnlyClone: true,
+	}
+
+	vol, err := backend.CloneVolume(ctx, &VolumeConfig{Name: "src"}, cloneConfig, nil, false)
+
+	assert.ErrorIs(t, err, acpErr, "the ACP refusal must be returned")
+	assert.Nil(t, vol, "a refused read-only clone must not return a volume")
+	assert.Empty(t, driver.calls, "the driver must not be called when the read-only clone is refused")
+}
+
+// TestStorageBackend_PublishVolume pins that publish requires an online or deleting backend and runs
+// CreateFollowup before Publish, returning either failure.
+func TestStorageBackend_PublishVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name        string
+		state       BackendState
+		driver      *stubDriver
+		assertErr   assert.ErrorAssertionFunc
+		expectCalls []string
+	}{
+		{
+			name:      "backend offline",
+			state:     Offline,
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online or Deleting"),
+		},
+		{
+			name:        "followup fails",
+			state:       Online,
+			driver:      &stubDriver{followupErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"CreateFollowup"},
+		},
+		{
+			name:        "publish fails",
+			state:       Deleting,
+			driver:      &stubDriver{publishErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"CreateFollowup", "Publish"},
+		},
+		{
+			name:        "success",
+			state:       Online,
+			driver:      &stubDriver{},
+			assertErr:   assert.NoError,
+			expectCalls: []string{"CreateFollowup", "Publish"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+
+			err := backend.PublishVolume(ctx, &VolumeConfig{Name: "vol"}, &models.VolumePublishInfo{})
+
+			tc.assertErr(t, err, "PublishVolume must return the state check or driver failure")
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+		})
+	}
+}
+
+// TestStorageBackend_UnpublishVolume pins that unpublish requires an online or deleting backend, stamps the
+// backend UUID on the publish info and calls the driver only when it can unpublish.
+func TestStorageBackend_UnpublishVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name      string
+		state     BackendState
+		driver    Driver
+		assertErr assert.ErrorAssertionFunc
+		expectSet bool
+	}{
+		{
+			name:      "backend offline",
+			state:     Failed,
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online or Deleting"),
+		},
+		{
+			name:      "driver without unpublisher",
+			state:     Online,
+			driver:    &stubDriver{},
+			assertErr: assert.NoError,
+			expectSet: true,
+		},
+		{
+			name:      "unpublisher fails",
+			state:     Online,
+			driver:    &featureDriver{stubDriver: stubDriver{opErr: driverErr}},
+			assertErr: errIs(driverErr),
+			expectSet: true,
+		},
+		{
+			name:      "unpublisher succeeds",
+			state:     Deleting,
+			driver:    &featureDriver{},
+			assertErr: assert.NoError,
+			expectSet: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+			publishInfo := &models.VolumePublishInfo{}
+
+			err := backend.UnpublishVolume(ctx, &VolumeConfig{Name: "vol"}, publishInfo)
+
+			tc.assertErr(t, err, "UnpublishVolume must return the state check or driver failure")
+			expectUUID := ""
+			if tc.expectSet {
+				expectUUID = "stub-uuid"
+			}
+			assert.Equal(t, expectUUID, publishInfo.BackendUUID, "the backend UUID is set only past the state check")
+		})
+	}
+}
+
+// TestStorageBackend_GetVolumeForImport pins that import lookup requires an online backend, wraps the driver
+// error and stamps the backend name and UUID on the result.
+func TestStorageBackend_GetVolumeForImport(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name      string
+		state     BackendState
+		driver    *stubDriver
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "backend offline", state: Offline, driver: &stubDriver{}, assertErr: errContains("not Online")},
+		{
+			name:      "driver error",
+			state:     Online,
+			driver:    &stubDriver{opErr: errors.New("not found")},
+			assertErr: errContains("error seeking volume for import"),
+		},
+		{
+			name:      "success",
+			state:     Online,
+			driver:    &stubDriver{volumeExternal: &VolumeExternal{Config: &VolumeConfig{Name: "vol"}}},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+
+			volExternal, err := backend.GetVolumeForImport(ctx, "vol")
+
+			if !tc.assertErr(t, err, "GetVolumeForImport must return the state check or wrapped driver error") ||
+				err != nil {
+				assert.Nil(t, volExternal, "a failed lookup must not return a volume")
+				return
+			}
+			assert.Equal(t, "stub-backend", volExternal.Backend, "the backend name must be stamped on the result")
+			assert.Equal(t, "stub-uuid", volExternal.BackendUUID, "the backend UUID must be stamped on the result")
+		})
+	}
+}
+
+// TestStorageBackend_ImportVolume pins the ImportVolume flow: offline and suspended backends are refused, managed
+// imports run CreatePrepare (keeping the original name only with ImportNoRename), unmanaged imports keep the
+// original name, driver failures are wrapped, and the snapshot reserve is cleared.
+func TestStorageBackend_ImportVolume(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name               string
+		state              BackendState
+		userState          UserBackendState
+		volConfig          *VolumeConfig
+		driver             *stubDriver
+		assertErr          assert.ErrorAssertionFunc
+		expectInternalName string
+		expectCalls        []string
+	}{
+		{
+			name:      "backend offline",
+			state:     Offline,
+			volConfig: &VolumeConfig{Name: "vol", ImportOriginalName: "orig"},
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online"),
+		},
+		{
+			name:      "backend suspended",
+			state:     Online,
+			userState: UserSuspended,
+			volConfig: &VolumeConfig{Name: "vol", ImportOriginalName: "orig"},
+			driver:    &stubDriver{},
+			assertErr: errContains("volume is not imported because the backend stub-backend is suspended"),
+		},
+		{
+			name:        "driver import fails",
+			state:       Online,
+			volConfig:   &VolumeConfig{Name: "vol", ImportOriginalName: "orig"},
+			driver:      &stubDriver{importErr: errors.New("boom")},
+			assertErr:   errContains("driver import volume failed"),
+			expectCalls: []string{"CreatePrepare", "Import"},
+		},
+		{
+			name:        "followup fails",
+			state:       Online,
+			volConfig:   &VolumeConfig{Name: "vol", ImportOriginalName: "orig"},
+			driver:      &stubDriver{followupErr: errors.New("boom")},
+			assertErr:   errContains("failed post import volume operations"),
+			expectCalls: []string{"CreatePrepare", "Import", "CreateFollowup"},
+		},
+		{
+			name:               "managed import is renamed",
+			state:              Online,
+			volConfig:          &VolumeConfig{Name: "vol", ImportOriginalName: "orig", SnapshotReserve: "10"},
+			driver:             &stubDriver{},
+			assertErr:          assert.NoError,
+			expectInternalName: "prepared_vol",
+			expectCalls:        []string{"CreatePrepare", "Import", "CreateFollowup"},
+		},
+		{
+			name:               "managed import without rename keeps original name",
+			state:              Online,
+			volConfig:          &VolumeConfig{Name: "vol", ImportOriginalName: "orig", ImportNoRename: true},
+			driver:             &stubDriver{},
+			assertErr:          assert.NoError,
+			expectInternalName: "orig",
+			expectCalls:        []string{"CreatePrepare", "Import", "CreateFollowup"},
+		},
+		{
+			name:               "unmanaged import keeps original name",
+			state:              Online,
+			volConfig:          &VolumeConfig{Name: "vol", ImportOriginalName: "orig", ImportNotManaged: true},
+			driver:             &stubDriver{},
+			assertErr:          assert.NoError,
+			expectInternalName: "orig",
+			expectCalls:        []string{"Import", "CreateFollowup"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+			if tc.userState != "" {
+				backend.userState = tc.userState
+			}
+
+			vol, err := backend.ImportVolume(ctx, tc.volConfig)
+
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+			if !tc.assertErr(t, err, "ImportVolume must return the refusal or the wrapped driver failure") ||
+				err != nil {
+				assert.Nil(t, vol, "a failed import must not return a volume")
+				return
+			}
+			assert.Equal(t, tc.expectInternalName, vol.Config.InternalName, "the internal name must follow the mode")
+			assert.Empty(t, vol.Config.SnapshotReserve, "an imported volume must not keep a snapshot reserve")
+			assert.Equal(t, drivers.UnsetPool, vol.Pool, "an imported volume has no pool")
+		})
+	}
+}
+
+// TestStorageBackend_ResizeVolume pins that resize requires an online backend and a parseable size, and passes
+// the size in bytes to the driver.
+func TestStorageBackend_ResizeVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name        string
+		state       BackendState
+		newSize     string
+		driver      *stubDriver
+		assertErr   assert.ErrorAssertionFunc
+		expectCalls []string
+		expectBytes uint64
+	}{
+		{
+			name:      "backend offline",
+			state:     Offline,
+			newSize:   "1Gi",
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online"),
+		},
+		{
+			name:      "unparseable size",
+			state:     Online,
+			newSize:   "lots",
+			driver:    &stubDriver{},
+			assertErr: errContains("could not convert volume size lots"),
+		},
+		{
+			name:        "driver fails",
+			state:       Online,
+			newSize:     "1Gi",
+			driver:      &stubDriver{resizeErr: driverErr},
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"Resize"},
+			expectBytes: 1073741824,
+		},
+		{
+			name:        "success",
+			state:       Online,
+			newSize:     "2Gi",
+			driver:      &stubDriver{},
+			assertErr:   assert.NoError,
+			expectCalls: []string{"Resize"},
+			expectBytes: 2147483648,
+		},
+		{
+			name:      "negative size",
+			state:     Online,
+			newSize:   "-1Gi",
+			driver:    &stubDriver{},
+			assertErr: errContains("-1Gi is an invalid volume size"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+
+			err := backend.ResizeVolume(ctx, &VolumeConfig{Name: "vol", InternalName: "internal_vol"}, tc.newSize)
+
+			tc.assertErr(t, err, "ResizeVolume must return the refusal, parse error or driver failure")
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+			assert.Equal(t, tc.expectBytes, tc.driver.resizeBytes, "the driver must receive the size in bytes")
+		})
+	}
+}
+
+// TestStorageBackend_RenameVolume pins that rename refuses unmanaged volumes and offline backends, checks the
+// volume exists, and passes the old internal name and the new name to the driver.
+func TestStorageBackend_RenameVolume(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name             string
+		state            BackendState
+		volConfig        *VolumeConfig
+		driver           *stubDriver
+		assertErr        assert.ErrorAssertionFunc
+		expectCalls      []string
+		expectRenameArgs []string
+	}{
+		{
+			name:      "not managed",
+			state:     Online,
+			volConfig: &VolumeConfig{InternalName: "old", ImportNotManaged: true},
+			driver:    &stubDriver{},
+			assertErr: errContains("is not managed by Trident"),
+		},
+		{
+			name:      "backend offline",
+			state:     Offline,
+			volConfig: &VolumeConfig{InternalName: "old"},
+			driver:    &stubDriver{},
+			assertErr: errContains("not Online"),
+		},
+		{
+			name:        "volume not found",
+			state:       Online,
+			volConfig:   &VolumeConfig{InternalName: "old"},
+			driver:      &stubDriver{getErr: errors.New("missing")},
+			assertErr:   errContains("volume old not found on backend stub-backend"),
+			expectCalls: []string{"Get"},
+		},
+		{
+			name:             "rename fails",
+			state:            Online,
+			volConfig:        &VolumeConfig{InternalName: "old"},
+			driver:           &stubDriver{renameErr: errors.New("busy")},
+			assertErr:        errContains("error attempting to rename volume old"),
+			expectCalls:      []string{"Get", "Rename"},
+			expectRenameArgs: []string{"old", "new"},
+		},
+		{
+			name:             "success",
+			state:            Online,
+			volConfig:        &VolumeConfig{InternalName: "old"},
+			driver:           &stubDriver{},
+			assertErr:        assert.NoError,
+			expectCalls:      []string{"Get", "Rename"},
+			expectRenameArgs: []string{"old", "new"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+
+			err := backend.RenameVolume(ctx, tc.volConfig, "new")
+
+			tc.assertErr(t, err, "RenameVolume must return the refusal or the wrapped driver failure")
+			assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+			assert.Equal(t, tc.expectRenameArgs, tc.driver.renameArgs, "the driver must rename old to new")
+		})
+	}
+}
+
+// TestStorageBackend_RemoveVolume pins that a volume stays cached when the backend is offline or the destroy
+// fails, and is uncached after a successful destroy on a deleting backend.
+func TestStorageBackend_RemoveVolume(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name         string
+		state        BackendState
+		driver       *stubDriver
+		assertErr    assert.ErrorAssertionFunc
+		expectCached bool
+	}{
+		{
+			name:         "backend offline",
+			state:        Offline,
+			driver:       &stubDriver{},
+			assertErr:    errContains("not Online or Deleting"),
+			expectCached: true,
+		},
+		{
+			name:         "destroy fails",
+			state:        Online,
+			driver:       &stubDriver{destroyErr: driverErr},
+			assertErr:    errIs(driverErr),
+			expectCached: true,
+		},
+		{name: "success while deleting", state: Deleting, driver: &stubDriver{}, assertErr: assert.NoError},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(tc.driver, tc.state)
+			volConfig := &VolumeConfig{Name: "vol", InternalName: "internal_vol"}
+			backend.volumes.Store("vol", NewVolume(volConfig, "stub-uuid", "pool", false, VolumeStateOnline))
+
+			err := backend.RemoveVolume(ctx, volConfig)
+
+			tc.assertErr(t, err, "RemoveVolume must return the state check or destroy failure")
+			_, cached := backend.volumes.Load("vol")
+			assert.Equal(t, tc.expectCached, cached, "only a successful destroy may uncache the volume")
+		})
+	}
+}
+
+// TestStorageBackend_SnapshotLifecycle pins the snapshot wrappers: CanSnapshot and GetSnapshot(s) pass driver
+// results through (a missing snapshot is NotFound), CreateSnapshot reuses an existing snapshot, RestoreSnapshot
+// needs an online backend, and DeleteSnapshot skips a snapshot that is already gone.
+func TestStorageBackend_SnapshotLifecycle(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+	existing := &Snapshot{Config: &SnapshotConfig{Name: "snap"}}
+
+	newSnapConfig := func() *SnapshotConfig {
+		return &SnapshotConfig{Name: "snap", VolumeName: "vol", InternalName: "internal_snap"}
+	}
+	volConfig := &VolumeConfig{Name: "vol", InternalName: "internal_vol"}
+
+	t.Run("CanSnapshot", func(t *testing.T) {
+		assert.NoError(t, newStubBackend(&stubDriver{}, Online).CanSnapshot(ctx, newSnapConfig(), volConfig),
+			"a driver that can snapshot must be reported as able")
+		assert.ErrorIs(t,
+			newStubBackend(&stubDriver{opErr: driverErr}, Online).CanSnapshot(ctx, newSnapConfig(), volConfig),
+			driverErr, "the driver's refusal must be returned")
+	})
+
+	t.Run("GetSnapshot", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			driver         *stubDriver
+			expectSnapshot *Snapshot
+			assertErr      assert.ErrorAssertionFunc
+		}{
+			{name: "driver error", driver: &stubDriver{snapshotErr: driverErr}, assertErr: errIs(driverErr)},
+			{
+				name:   "not found",
+				driver: &stubDriver{},
+				assertErr: func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+					return assert.True(t, errors.IsNotFoundError(err), msgAndArgs...)
+				},
+			},
+			{
+				name:           "found",
+				driver:         &stubDriver{snapshot: existing},
+				expectSnapshot: existing,
+				assertErr:      assert.NoError,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				snapshot, err := newStubBackend(tc.driver, Online).GetSnapshot(ctx, newSnapConfig(), volConfig)
+				assert.Equal(t, tc.expectSnapshot, snapshot, "the driver's snapshot must be returned, or nil")
+				tc.assertErr(t, err, "a driver error or a missing snapshot must be reported")
+			})
+		}
+	})
+
+	t.Run("GetSnapshots", func(t *testing.T) {
+		snapshots, err := newStubBackend(&stubDriver{snapshot: existing}, Online).GetSnapshots(ctx, volConfig)
+		assert.NoError(t, err, "listing snapshots must succeed")
+		assert.Equal(t, []*Snapshot{existing}, snapshots, "the driver's snapshots must be returned")
+	})
+
+	t.Run("CreateSnapshot", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			driver       *stubDriver
+			assertErr    assert.ErrorAssertionFunc
+			expectCalls  []string
+			expectResult func(t *testing.T, snapshot *Snapshot)
+		}{
+			{
+				name:        "lookup fails",
+				driver:      &stubDriver{snapshotErr: driverErr},
+				assertErr:   errIs(driverErr),
+				expectCalls: []string{"GetSnapshot"},
+			},
+			{
+				name:        "already exists",
+				driver:      &stubDriver{snapshot: existing},
+				assertErr:   assert.NoError,
+				expectCalls: []string{"GetSnapshot"},
+				expectResult: func(t *testing.T, snapshot *Snapshot) {
+					assert.Same(t, existing, snapshot, "an existing snapshot must be returned instead of a new one")
+				},
+			},
+			{
+				name:        "create fails",
+				driver:      &stubDriver{opErr: driverErr},
+				assertErr:   errIs(driverErr),
+				expectCalls: []string{"GetSnapshot", "CreateSnapshot"},
+			},
+			{
+				name:        "created",
+				driver:      &stubDriver{},
+				assertErr:   assert.NoError,
+				expectCalls: []string{"GetSnapshot", "CreateSnapshot"},
+				expectResult: func(t *testing.T, snapshot *Snapshot) {
+					assert.Equal(t, "snap", snapshot.Config.InternalName, "the new snapshot must use the snapshot name")
+				},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				snapConfig := newSnapConfig()
+				snapshot, err := newStubBackend(tc.driver, Online).CreateSnapshot(ctx, snapConfig, volConfig)
+
+				assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+				assert.Equal(t, "snap", snapConfig.InternalName, "the internal name must be set to the snapshot name")
+				assert.ElementsMatch(t, slices.Repeat([]string{"snap"}, len(tc.expectCalls)), tc.driver.snapshotNames,
+					"the internal name must be set before any driver call")
+				if !tc.assertErr(t, err, "CreateSnapshot must return the lookup or create failure") || err != nil {
+					assert.Nil(t, snapshot, "a failed create must not return a snapshot")
+					return
+				}
+				tc.expectResult(t, snapshot)
+			})
+		}
+	})
+
+	t.Run("RestoreSnapshot", func(t *testing.T) {
+		assert.ErrorContains(t,
+			newStubBackend(&stubDriver{}, Offline).RestoreSnapshot(ctx, newSnapConfig(), volConfig), "not Online",
+			"restoring must require an online backend")
+
+		driver := &stubDriver{}
+		assert.NoError(t, newStubBackend(driver, Online).RestoreSnapshot(ctx, newSnapConfig(), volConfig),
+			"restoring on an online backend must succeed")
+		assert.Equal(t, []string{"RestoreSnapshot"}, driver.calls, "the restore must reach the driver")
+		assert.Equal(t, []string{"internal_snap"}, driver.snapshotNames, "the restore must target the snapshot")
+	})
+
+	t.Run("DeleteSnapshot", func(t *testing.T) {
+		tests := []struct {
+			name        string
+			driver      *stubDriver
+			assertErr   assert.ErrorAssertionFunc
+			expectCalls []string
+		}{
+			{
+				name:        "lookup fails",
+				driver:      &stubDriver{snapshotErr: driverErr},
+				assertErr:   errIs(driverErr),
+				expectCalls: []string{"GetSnapshot"},
+			},
+			{
+				name:        "already gone",
+				driver:      &stubDriver{},
+				assertErr:   assert.NoError,
+				expectCalls: []string{"GetSnapshot"},
+			},
+			{
+				name:        "delete fails",
+				driver:      &stubDriver{snapshot: existing, opErr: driverErr},
+				assertErr:   errIs(driverErr),
+				expectCalls: []string{"GetSnapshot", "DeleteSnapshot"},
+			},
+			{
+				name:        "deleted",
+				driver:      &stubDriver{snapshot: existing},
+				assertErr:   assert.NoError,
+				expectCalls: []string{"GetSnapshot", "DeleteSnapshot"},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				err := newStubBackend(tc.driver, Deleting).DeleteSnapshot(ctx, newSnapConfig(), volConfig)
+
+				assert.Equal(t, tc.expectCalls, tc.driver.calls, "the driver must see exactly the expected calls")
+				assert.ElementsMatch(t, slices.Repeat([]string{"internal_snap"}, len(tc.expectCalls)),
+					tc.driver.snapshotNames, "every driver call must target the snapshot")
+				tc.assertErr(t, err, "DeleteSnapshot must return the lookup or delete failure")
+			})
+		}
+	})
+}
+
+// TestStorageBackend_ReconcileNodeAccess_DriverCalls pins that node and volume access reconciliation reach the
+// driver only for an online backend whose access is out of date, that the backend and Trident UUIDs are passed in
+// that order, and that the driver error is returned.
+func TestStorageBackend_ReconcileNodeAccess_DriverCalls(t *testing.T) {
+	ctx := context.Background()
+	driverErr := errors.New("driver error")
+
+	tests := []struct {
+		name               string
+		state              BackendState
+		nodeAccessUpToDate bool
+		driverErr          error
+		assertErr          assert.ErrorAssertionFunc
+		expectCalls        []string
+		expectArgs         []string
+	}{
+		{
+			name:        "driver fails",
+			state:       Online,
+			driverErr:   driverErr,
+			assertErr:   errIs(driverErr),
+			expectCalls: []string{"ReconcileNodeAccess", "ReconcileVolumeNodeAccess"},
+			expectArgs:  []string{"stub-uuid", "trident-uuid"},
+		},
+		{
+			name:        "driver succeeds",
+			state:       Online,
+			assertErr:   assert.NoError,
+			expectCalls: []string{"ReconcileNodeAccess", "ReconcileVolumeNodeAccess"},
+			expectArgs:  []string{"stub-uuid", "trident-uuid"},
+		},
+		{
+			name:               "node access up to date skips the driver",
+			state:              Online,
+			nodeAccessUpToDate: true,
+			driverErr:          driverErr,
+			assertErr:          assert.NoError,
+		},
+		{
+			name:      "offline backend skips the driver",
+			state:     Offline,
+			driverErr: driverErr,
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &stubDriver{opErr: tc.driverErr}
+			backend := newStubBackend(driver, tc.state)
+			backend.nodeAccessUpToDate = tc.nodeAccessUpToDate
+
+			nodeErr := backend.ReconcileNodeAccess(ctx, []*models.Node{}, "trident-uuid")
+			volErr := backend.ReconcileVolumeNodeAccess(ctx, &VolumeConfig{Name: "vol"}, []*models.Node{})
+
+			tc.assertErr(t, nodeErr, "node access reconciliation must return the driver error when it runs")
+			tc.assertErr(t, volErr, "volume access reconciliation must return the driver error when it runs")
+			assert.Equal(t, tc.expectCalls, driver.calls, "the driver must be called only when reconciliation runs")
+			assert.Equal(t, tc.expectArgs, driver.reconcileArgs, "the driver must get the backend then Trident UUID")
+		})
+	}
+}
+
+// TestStorageBackend_Terminate pins that only an initialized driver is terminated.
+func TestStorageBackend_Terminate(t *testing.T) {
+	tests := []struct {
+		name        string
+		initialized bool
+		expectCalls []string
+	}{
+		{name: "uninitialized driver is not terminated"},
+		{name: "initialized driver is terminated", initialized: true, expectCalls: []string{"Terminate"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &stubDriver{name: "stub", initialized: tc.initialized}
+
+			newStubBackend(driver, Online).Terminate(context.Background())
+
+			assert.Equal(t, tc.expectCalls, driver.calls, "Terminate must reach the driver only when initialized")
+		})
+	}
+}
+
+// TestStorageBackend_GetUpdateTypeWithDriver pins that a changed backend name is reported as a rename.
+func TestStorageBackend_GetUpdateTypeWithDriver(t *testing.T) {
+	ctx := context.Background()
+	backend := newStubBackend(&stubDriver{}, Online)
+
+	same := newStubBackend(&stubDriver{}, Online)
+	assert.False(t, backend.GetUpdateType(ctx, same).Contains(BackendRename), "the same name is not a rename")
+
+	renamed := newStubBackend(&stubDriver{}, Online)
+	renamed.name = "other-backend"
+	assert.True(t, backend.GetUpdateType(ctx, renamed).Contains(BackendRename), "a new name must be a rename")
+}
+
+// TestStorageBackend_GetBackendState_StateGetterChanges pins how GetBackendState turns a StateGetter driver's
+// reason and change map into backend state changes, including flagging an offline backend with no reason.
+func TestStorageBackend_GetBackendState_StateGetterChanges(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name             string
+		state            BackendState
+		currentReason    string
+		driverReason     string
+		driverChanges    *roaring.Bitmap
+		expectNilChanges bool
+		expectReason     bool
+		expectPools      bool
+	}{
+		{
+			name:             "no change",
+			state:            Online,
+			expectNilChanges: true,
+		},
+		{
+			name:         "reason changed with nil change map",
+			state:        Online,
+			driverReason: "SVM unreachable",
+			expectReason: true,
+		},
+		{
+			name:          "offline backend with empty reason needs update",
+			state:         Offline,
+			currentReason: "",
+			driverChanges: roaring.BitmapOf(BackendStatePoolsChange),
+			expectReason:  true,
+			expectPools:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			driver := &featureDriver{stateReason: tc.driverReason, stateChange: tc.driverChanges}
+			backend := newStubBackend(driver, tc.state)
+			backend.stateReason = tc.currentReason
+
+			reason, changes := backend.GetBackendState(ctx)
+
+			assert.Equal(t, tc.driverReason, reason, "the driver's reason must be returned")
+			if tc.expectNilChanges {
+				assert.Nil(t, changes, "an unchanged state must report no changes")
+				return
+			}
+			assert.Equal(t, tc.expectReason, changes.Contains(BackendStateReasonChange),
+				"a reason change must be flagged when the reason differs or an offline backend has none")
+			assert.Equal(t, tc.expectPools, changes.Contains(BackendStatePoolsChange),
+				"the driver's pool change must be kept")
+		})
+	}
+}
+
+// TestStorageBackend_UpdateBackendState pins that a non-empty reason takes the backend offline and an empty
+// reason brings it back online.
+func TestStorageBackend_UpdateBackendState(t *testing.T) {
+	backend := newStubBackend(&stubDriver{}, Online)
+
+	backend.UpdateBackendState(context.Background(), "unreachable")
+	assert.Equal(t, Offline, backend.State(), "a reason must take the backend offline")
+	assert.False(t, backend.Online(), "an offline backend must not report online")
+	assert.Equal(t, "unreachable", backend.StateReason(), "the reason must be stored")
+
+	backend.UpdateBackendState(context.Background(), "")
+	assert.Equal(t, Online, backend.State(), "an empty reason must bring the backend online")
+	assert.True(t, backend.Online(), "an online backend must report online")
+	assert.Empty(t, backend.StateReason(), "the reason must be cleared")
+}
+
+// TestStorageBackend_ConstructExternalWithDriver pins the external view of a backend, with the pools' own storage
+// classes and with an overriding pool map.
+func TestStorageBackend_ConstructExternalWithDriver(t *testing.T) {
+	ctx := context.Background()
+	config := map[string]string{"key": "value"}
+	backend := newStubBackend(&stubDriver{externalConfig: config}, Online)
+	backend.configRef = "ref"
+	pool := NewStoragePool(backend, "pool1")
+	pool.SetStorageClasses([]string{"gold"})
+	backend.AddStoragePool(pool)
+	backend.volumes.Store("vol1",
+		NewVolume(&VolumeConfig{Name: "vol1"}, "stub-uuid", "pool1", false, VolumeStateOnline))
+
+	external := backend.ConstructExternal(ctx)
+	assert.Equal(t, "stub-backend", external.Name, "the external name must be the backend name")
+	assert.Equal(t, "stub-uuid", external.BackendUUID, "the external UUID must be the backend UUID")
+	assert.Equal(t, tridentconfig.File, external.Protocol, "the external protocol must be the driver's")
+	assert.Equal(t, config, external.Config, "the external config must be the driver's external config")
+	assert.Equal(t, "ref", external.ConfigRef, "the config ref must be kept")
+	assert.Equal(t, []string{"vol1"}, external.Volumes, "every cached volume must be listed")
+	assert.Equal(t, []string{"gold"}, external.Storage["pool1"].(*PoolExternal).StorageClasses,
+		"the pool must list its own storage classes")
+
+	withPoolMap := backend.ConstructExternalWithPoolMap(ctx, map[string][]string{"pool1": {"silver"}})
+	assert.Equal(t, "stub-backend", withPoolMap.Name, "the external name must be the backend name")
+	assert.Equal(t, []string{"vol1"}, withPoolMap.Volumes, "every cached volume must be listed")
+	assert.Equal(t, []string{"silver"}, withPoolMap.Storage["pool1"].(*PoolExternal).StorageClasses,
+		"the pool map must override the pool's storage classes")
+}
+
+// TestStorageBackend_GetDebugTraceFlags_FromExternalConfig pins that the debug trace flags come from the driver's
+// external config and are nil when unset, of the wrong type, or when the config has no such field.
+func TestStorageBackend_GetDebugTraceFlags_FromExternalConfig(t *testing.T) {
+	ctx := context.Background()
+
+	type withFlags struct{ DebugTraceFlags map[string]bool }
+	type wrongType struct{ DebugTraceFlags map[string]string }
+	type noFlags struct{ Other string }
+
+	tests := []struct {
+		name   string
+		config interface{}
+		expect map[string]bool
+	}{
+		{
+			name:   "flags set",
+			config: withFlags{DebugTraceFlags: map[string]bool{"method": true}},
+			expect: map[string]bool{"method": true},
+		},
+		{name: "flags unset", config: withFlags{}},
+		{name: "flags of wrong type", config: wrongType{DebugTraceFlags: map[string]string{"method": "yes"}}},
+		{name: "config without flags field recovers from panic", config: noFlags{}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(&stubDriver{externalConfig: tc.config}, Online)
+			assert.Equal(t, tc.expect, backend.GetDebugTraceFlags(ctx), "only boolean trace flags may be returned")
+		})
+	}
+}
+
+// TestStorageBackend_GetDebugTraceFlags_NilBackend pins that a nil backend reports no debug trace flags instead of
+// panicking.
+func TestStorageBackend_GetDebugTraceFlags_NilBackend(t *testing.T) {
+	var backend *StorageBackend
+
+	assert.Nil(t, backend.GetDebugTraceFlags(context.Background()), "a nil backend must report no trace flags")
+}
+
+// TestNewStorageBackend_SpecsError pins that NewStorageBackend fails when the driver cannot report its specs.
+func TestNewStorageBackend_SpecsError(t *testing.T) {
+	backend, err := NewStorageBackend(context.Background(), &stubDriver{opErr: errors.New("specs failed")})
+	assert.ErrorContains(t, err, "specs failed", "the specs error must be returned")
+	assert.Nil(t, backend, "no backend may be returned when the specs fail")
+}
+
+// TestStorageBackend_IsCredentialsFieldSetWithDriver pins that the credentials field is set only when the
+// driver's common config has credentials.
+func TestStorageBackend_IsCredentialsFieldSetWithDriver(t *testing.T) {
+	tests := []struct {
+		name         string
+		commonConfig *drivers.CommonStorageDriverConfig
+		expected     bool
+	}{
+		{name: "no common config"},
+		{name: "no credentials", commonConfig: &drivers.CommonStorageDriverConfig{}},
+		{
+			name: "credentials set",
+			commonConfig: &drivers.CommonStorageDriverConfig{
+				Credentials: map[string]string{drivers.KeyName: "secret"},
+			},
+			expected: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newStubBackend(&stubDriver{commonConfig: tc.commonConfig}, Online)
+			assert.Equal(t, tc.expected, backend.IsCredentialsFieldSet(context.Background()),
+				"the credentials field is set only when the common config has credentials")
+		})
+	}
+}
+
+// TestPersistentStorageBackendConfig_GetDriverConfigAndMarshal pins that each known driver config is returned and
+// marshalled, and that an empty config is rejected by both.
+func TestPersistentStorageBackendConfig_GetDriverConfigAndMarshal(t *testing.T) {
+	common := func() *drivers.CommonStorageDriverConfig {
+		return &drivers.CommonStorageDriverConfig{StorageDriverName: "test"}
+	}
+
+	tests := []struct {
+		name      string
+		config    PersistentStorageBackendConfig
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "ontap",
+			config: PersistentStorageBackendConfig{
+				OntapConfig: &drivers.OntapStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "solidfire",
+			config: PersistentStorageBackendConfig{
+				SolidfireConfig: &drivers.SolidfireStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "azure",
+			config: PersistentStorageBackendConfig{
+				AzureConfig: &drivers.AzureNASStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "gcnv",
+			config: PersistentStorageBackendConfig{
+				GCNVConfig: &drivers.GCNVStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "fake",
+			config: PersistentStorageBackendConfig{
+				FakeStorageDriverConfig: &drivers.FakeStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+			assertErr: assert.NoError,
+		},
+		{name: "unknown", assertErr: errContains("unknown backend type")},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			driverConfig, err := tc.config.GetDriverConfig()
+			persistent := &BackendPersistent{Name: "backend", Config: tc.config}
+			marshaled, marshalErr := persistent.MarshalConfig()
+
+			if !tc.assertErr(t, err, "only an empty config may be rejected") || err != nil {
+				assert.Nil(t, driverConfig, "a rejected config must not return a driver config")
+				assert.ErrorContains(t, marshalErr, "no recognized config found for backend backend",
+					"marshalling an empty config must fail")
+				assert.Empty(t, marshaled, "a failed marshal must return nothing")
+				return
+			}
+			assert.NotNil(t, driverConfig, "a known config must return its driver config")
+			assert.NoError(t, marshalErr, "a known config must marshal")
+			assert.Contains(t, marshaled, `"storageDriverName":"test"`, "the marshalled config must keep the driver")
+		})
+	}
+}
+
+// TestBackendPersistent_MarshalConfig_InvalidRawMessage pins that every driver config returns the marshal error,
+// and no partial JSON, when a raw JSON field holds invalid JSON.
+func TestBackendPersistent_MarshalConfig_InvalidRawMessage(t *testing.T) {
+	common := func() *drivers.CommonStorageDriverConfig {
+		return &drivers.CommonStorageDriverConfig{StorageDriverName: "test", StoragePrefixRaw: json.RawMessage("{")}
+	}
+
+	tests := []struct {
+		name   string
+		config PersistentStorageBackendConfig
+	}{
+		{
+			name: "ontap",
+			config: PersistentStorageBackendConfig{
+				OntapConfig: &drivers.OntapStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+		},
+		{
+			name: "solidfire",
+			config: PersistentStorageBackendConfig{
+				SolidfireConfig: &drivers.SolidfireStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+		},
+		{
+			name: "azure",
+			config: PersistentStorageBackendConfig{
+				AzureConfig: &drivers.AzureNASStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+		},
+		{
+			name: "gcnv",
+			config: PersistentStorageBackendConfig{
+				GCNVConfig: &drivers.GCNVStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+		},
+		{
+			name: "fake",
+			config: PersistentStorageBackendConfig{
+				FakeStorageDriverConfig: &drivers.FakeStorageDriverConfig{CommonStorageDriverConfig: common()},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			persistent := &BackendPersistent{Name: "backend", Config: tc.config}
+
+			marshaled, err := persistent.MarshalConfig()
+
+			assert.ErrorContains(t, err, "error calling MarshalJSON",
+				"the marshal error for the raw field must be returned")
+			assert.Empty(t, marshaled, "a failed marshal must return nothing")
+		})
+	}
+}
+
+// TestBackendPersistent_Secrets pins credential lookup, secret extraction and injection: an unknown config fails
+// all three, an invalid credentials field fails extraction, and the secret map is returned only when Trident owns
+// the secret.
+func TestBackendPersistent_Secrets(t *testing.T) {
+	newFakePersistent := func(credentials map[string]string) *BackendPersistent {
+		return &BackendPersistent{
+			Name: "backend",
+			Config: PersistentStorageBackendConfig{
+				FakeStorageDriverConfig: &drivers.FakeStorageDriverConfig{
+					CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{Credentials: credentials},
+					Username:                  "user",
+					Password:                  "pass",
+				},
+			},
+		}
+	}
+
+	t.Run("credentials of unknown backend type", func(t *testing.T) {
+		persistent := &BackendPersistent{Name: "backend"}
+
+		_, _, err := persistent.GetBackendCredentials()
+		assert.ErrorContains(t, err, "cannot get credentials", "an unknown config has no credentials")
+
+		_, _, _, err = persistent.ExtractBackendSecrets("tbe-uuid")
+		assert.ErrorContains(t, err, "cannot get credentials", "secrets cannot be extracted from an unknown config")
+
+		assert.ErrorContains(t, persistent.InjectBackendSecrets(map[string]string{}), "cannot inject secrets",
+			"secrets cannot be injected into an unknown config")
+	})
+
+	t.Run("invalid credentials field", func(t *testing.T) {
+		persistent := newFakePersistent(map[string]string{"bogus": "value"})
+
+		_, _, _, err := persistent.ExtractBackendSecrets("tbe-uuid")
+		assert.ErrorContains(t, err, "invalid fields", "an invalid credentials field must be rejected")
+	})
+
+	tests := []struct {
+		name               string
+		credentials        map[string]string
+		secretName         string
+		expectSecretMap    bool
+		expectTridentOwned bool
+		expectCredName     string
+	}{
+		{
+			name:            "no credentials field uses trident secret map",
+			secretName:      "tbe-uuid",
+			expectSecretMap: true,
+		},
+		{
+			name:           "user-provided credentials",
+			credentials:    map[string]string{drivers.KeyName: "user-secret"},
+			secretName:     "tbe-uuid",
+			expectCredName: "user-secret",
+		},
+		{
+			name:               "credentials pointing at trident secret",
+			credentials:        map[string]string{drivers.KeyName: "tbe-uuid"},
+			secretName:         "tbe-uuid",
+			expectTridentOwned: true,
+			expectCredName:     "tbe-uuid",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			persistent := newFakePersistent(tc.credentials)
+
+			credName, _, err := persistent.GetBackendCredentials()
+			assert.NoError(t, err, "a fake config must report its credentials")
+			assert.Equal(t, tc.expectCredName, credName, "the credentials name must come from the config")
+
+			clone, secretMap, tridentOwned, err := persistent.ExtractBackendSecrets(tc.secretName)
+			assert.NoError(t, err, "a valid config must extract its secrets")
+			assert.NotNil(t, clone, "extraction must return a redacted copy")
+			assert.NotSame(t, persistent, clone, "the redacted copy must not be the original")
+			assert.Equal(t, tc.expectSecretMap, secretMap != nil, "a secret map is returned only without credentials")
+			assert.Equal(t, tc.expectTridentOwned, tridentOwned, "only the tbe-<uuid> secret is Trident owned")
+
+			assert.NoError(t, persistent.InjectBackendSecrets(map[string]string{}), "injecting secrets must succeed")
+			assert.Empty(t, persistent.Config.FakeStorageDriverConfig.Username, "injection must reset the username")
+			assert.Empty(t, persistent.Config.FakeStorageDriverConfig.Password, "injection must reset the password")
+		})
+	}
 }

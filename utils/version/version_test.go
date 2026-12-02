@@ -445,3 +445,188 @@ func TestMustParseMajorMinorVersion(t *testing.T) {
 	assert.Panics(t, func() { MustParseMajorMinorVersion(majorOnly) }, "a version consisting of only the"+
 		" major version should cause a panic")
 }
+
+// TestMustParseGeneric pins that MustParseGeneric returns the parsed version and panics on an unparsable string.
+func TestMustParseGeneric(t *testing.T) {
+	assert.Equal(t, "1.2.3", MustParseGeneric("1.2.3").String(), "a valid generic version must round-trip")
+	assert.Panics(t, func() { MustParseGeneric("bob") }, "an unparsable generic version must panic")
+}
+
+// TestMustParseDate pins that MustParseDate returns the parsed version and panics on an out-of-range month.
+func TestMustParseDate(t *testing.T) {
+	assert.Equal(t, "17.07.1", MustParseDate("17.07.1").String(), "a valid date version must keep its two-digit month")
+	assert.Panics(t, func() { MustParseDate("17.13.1") }, "a date version with month 13 must panic")
+}
+
+// TestVersionAccessors pins the string and component accessors for semantic, generic and date versions.
+func TestVersionAccessors(t *testing.T) {
+	tests := []struct {
+		name             string
+		version          *Version
+		majorString      string
+		minorString      string
+		patch            uint
+		preRelease       string
+		buildMetadata    string
+		shortString      string
+		shortWithRelease string
+		majorMinorString string
+	}{
+		{
+			name:             "semantic with pre-release and metadata",
+			version:          MustParseSemantic("1.2.3-alpha.1+build.5"),
+			majorString:      "1",
+			minorString:      "2",
+			patch:            3,
+			preRelease:       "alpha.1",
+			buildMetadata:    "build.5",
+			shortString:      "1.2.3",
+			shortWithRelease: "1.2.3-alpha.1",
+			majorMinorString: "1.2",
+		},
+		{
+			name:             "generic without patch",
+			version:          MustParseGeneric("4.5"),
+			majorString:      "4",
+			minorString:      "5",
+			patch:            0,
+			shortString:      "4.5",
+			shortWithRelease: "4.5",
+			majorMinorString: "4.5",
+		},
+		{
+			name:             "date version",
+			version:          MustParseDate("21.01.0-custom"),
+			majorString:      "21",
+			minorString:      "1",
+			patch:            0,
+			preRelease:       "custom",
+			shortString:      "21.01.0",
+			shortWithRelease: "21.01.0-custom",
+			majorMinorString: "21.1",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.majorString, tc.version.MajorVersionString(),
+				"the major string must be the first component")
+			assert.Equal(t, tc.minorString, tc.version.MinorVersionString(),
+				"the minor string must be the second component without leading zeroes")
+			assert.Equal(t, tc.patch, tc.version.PatchVersion(), "the patch must be the third component or 0")
+			assert.Equal(t, tc.preRelease, tc.version.PreRelease(), "the pre-release must be the text after '-'")
+			assert.Equal(t, tc.buildMetadata, tc.version.BuildMetadata(),
+				"the build metadata must be the text after '+'")
+			assert.Equal(t, tc.shortString, tc.version.ShortString(),
+				"the short string must hold only the numeric components")
+			assert.Equal(t, tc.shortWithRelease, tc.version.ShortStringWithRelease(),
+				"the short string with release must add the pre-release but not the metadata")
+			assert.Equal(t, tc.majorMinorString, tc.version.ToMajorMinorString(),
+				"the major-minor string must hold the first two numeric components")
+		})
+	}
+}
+
+// TestVersionComparisons pins LessThan, GreaterThan and AtLeast across patch, major, pre-release and extra
+// component differences.
+func TestVersionComparisons(t *testing.T) {
+	tests := []struct {
+		name        string
+		v           *Version
+		other       *Version
+		lessThan    bool
+		greaterThan bool
+		atLeast     bool
+	}{
+		{"equal semantic", MustParseSemantic("1.2.3"), MustParseSemantic("1.2.3"), false, false, true},
+		{"lower patch", MustParseSemantic("1.2.3"), MustParseSemantic("1.2.4"), true, false, false},
+		{"higher major", MustParseSemantic("2.0.0"), MustParseSemantic("1.9.9"), false, true, true},
+		{"release beats pre-release", MustParseSemantic("1.0.0"), MustParseSemantic("1.0.0-rc.1"), false, true, true},
+		{"pre-release below release", MustParseSemantic("1.0.0-rc.1"), MustParseSemantic("1.0.0"), true, false, false},
+		{"numeric pre-release", MustParseSemantic("1.0.0-rc.2"), MustParseSemantic("1.0.0-rc.10"), true, false, false},
+		{"longer pre-release", MustParseSemantic("1.0.0-rc.1.1"), MustParseSemantic("1.0.0-rc.1"), false, true, true},
+		{"alpha pre-release", MustParseSemantic("1.0.0-beta"), MustParseSemantic("1.0.0-alpha"), false, true, true},
+		{"alpha below beta", MustParseSemantic("1.0.0-alpha"), MustParseSemantic("1.0.0-beta"), true, false, false},
+		{"extra nonzero component", MustParseGeneric("1.2.1"), MustParseGeneric("1.2"), false, true, true},
+		{"extra zero component", MustParseGeneric("1.2.0"), MustParseGeneric("1.2"), false, false, true},
+		{"generic ignores pre-release", MustParseGeneric("1.2.3"), MustParseSemantic("1.2.3-rc.1"), false, false, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.lessThan, tc.v.LessThan(tc.other), "LessThan must match the expected ordering")
+			assert.Equal(t, tc.greaterThan, tc.v.GreaterThan(tc.other), "GreaterThan must match the expected ordering")
+			assert.Equal(t, tc.atLeast, tc.v.AtLeast(tc.other), "AtLeast must match the expected ordering")
+		})
+	}
+}
+
+// TestCompare_ParseError pins that Compare returns a parse error for an unparsable other version.
+func TestCompare_ParseError(t *testing.T) {
+	cmp, err := MustParseSemantic("1.2.3").Compare("not-a-version")
+	assert.ErrorContains(t, err, "could not parse", "an unparsable version must be reported as a parse error")
+	assert.Zero(t, cmp, "a failed comparison must return 0")
+}
+
+// TestParse_NumericOverflow pins that a numeric component too large for uint64 is rejected with a parse error
+// instead of wrapping or truncating, for every version flavour.
+func TestParse_NumericOverflow(t *testing.T) {
+	const overflow = "99999999999999999999"
+
+	tests := []struct {
+		name      string
+		parse     func(string) (*Version, error)
+		version   string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{"generic major overflows", ParseGeneric, overflow + ".2", assert.Error},
+		{"generic minor overflows", ParseGeneric, "1." + overflow, assert.Error},
+		{"semantic patch overflows", ParseSemantic, "1.2." + overflow, assert.Error},
+		{"date year overflows", ParseDate, overflow + ".01.1", assert.Error},
+		{"largest uint64 component parses", ParseGeneric, "18446744073709551615.2", assert.NoError},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := tc.parse(tc.version)
+			tc.assertErr(t, err, "the parse result must match whether the component fits in uint64")
+			if err != nil {
+				assert.ErrorContains(t, err, "illegal non-numeric version component",
+					"an overflowing component must be reported as a non-numeric component")
+				assert.Nil(t, v, "no version may be returned for an overflowing component")
+				return
+			}
+			assert.Equal(t, uint(18446744073709551615), v.MajorVersion(), "the largest uint64 must be kept intact")
+		})
+	}
+}
+
+// SUSPECTED BUG: compareInternal returns 0 when the receiver's pre-release is a strict prefix of the other's
+//   (1.0.0-alpha vs 1.0.0-alpha.1).
+// Expected: -1, so LessThan is true and AtLeast is false; semver 2.0 item 11 says a larger set of pre-release fields
+//   has higher precedence, and the reverse comparison already returns 1.
+// Today: 0, so 1.0.0-alpha.LessThan(1.0.0-alpha.1) is false and AtLeast is true, while
+//   1.0.0-alpha.1.GreaterThan(1.0.0-alpha) is also true.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestCompareInternal_SuspectedBug_ShorterPreReleasePrefixIsLower(t *testing.T) {
+// 	tests := []struct {
+// 		name    string
+// 		parse   func(string) *Version
+// 		shorter string
+// 		longer  string
+// 	}{
+// 		{"alpha below alpha.1", MustParseSemantic, "1.0.0-alpha", "1.0.0-alpha.1"},
+// 		{"rc.1 below rc.1.1", MustParseSemantic, "1.0.0-rc.1", "1.0.0-rc.1.1"},
+// 		{"date pre-release prefix", MustParseDate, "26.02.0-test", "26.02.0-test.1"},
+// 	}
+//
+// 	for _, tc := range tests {
+// 		t.Run(tc.name, func(t *testing.T) {
+// 			shorter, longer := tc.parse(tc.shorter), tc.parse(tc.longer)
+//
+// 			assert.True(t, shorter.LessThan(longer), "the shorter pre-release prefix must be less than the longer one")
+// 			assert.False(t, shorter.AtLeast(longer), "the shorter pre-release prefix must not be at least the longer")
+// 		})
+// 	}
+// }

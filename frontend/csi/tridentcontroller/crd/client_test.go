@@ -4,8 +4,12 @@ package crd
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,12 +18,16 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	clientfeatures "k8s.io/client-go/features"
+	clientfeaturestesting "k8s.io/client-go/features/testing"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/netapp/trident/config"
 	tridentv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
 	tridentfake "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned/fake"
 	tridentv1client "github.com/netapp/trident/persistent_store/crd/client/clientset/versioned/typed/netapp/v1"
+	"github.com/netapp/trident/pkg/convert"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -504,4 +512,501 @@ func TestClient_GetDesiredPublications_BadRequestOnPagedListIsReturned(t *testin
 	require.Error(t, err)
 	assert.True(t, apierrors.IsBadRequest(err))
 	assert.Nil(t, desired)
+}
+
+// errContains returns an ErrorAssertionFunc that requires the error to contain fragment.
+func errContains(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+		return assert.ErrorContains(t, err, fragment, msgAndArgs...)
+	}
+}
+
+// serveWatchFromTracker makes client serve watches on resource straight from its object tracker and
+// returns a channel that is closed once the first such watch is registered. Writes issued after the
+// channel closes are guaranteed to reach the informer's watch.
+func serveWatchFromTracker(client *tridentfake.Clientset, resource string) <-chan struct{} {
+	started := make(chan struct{})
+	var once sync.Once
+	client.PrependWatchReactor(resource, func(action k8stesting.Action) (bool, watch.Interface, error) {
+		w, err := client.Tracker().Watch(action.GetResource(), action.GetNamespace())
+		once.Do(func() { close(started) })
+		return true, w, err
+	})
+	return started
+}
+
+// TestNewClient pins that NewClient records the kubeconfig path and defers building the clientset.
+func TestNewClient(t *testing.T) {
+	c := NewClient("/path/to/kubeconfig")
+
+	require.NotNil(t, c, "NewClient must return a client")
+	assert.Equal(t, "/path/to/kubeconfig", c.kubeConfigPath, "the kubeconfig path must be kept for later use")
+	assert.Nil(t, c.tridentClient, "the Trident clientset must not be built until first use")
+}
+
+// newUnbuildableClient returns a Client whose Kubernetes clients cannot be built: its kubeconfig does not exist and
+// the in-cluster service environment is cleared, so client creation fails the same way in and out of a pod.
+func newUnbuildableClient(t *testing.T) *Client {
+	t.Helper()
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+	return NewClient(filepath.Join(t.TempDir(), "missing-kubeconfig"))
+}
+
+// TestClient_KubeClientCreationFails pins that every Client method returns the client-creation error and leaves the
+// client unbuilt so the next call tries again.
+func TestClient_KubeClientCreationFails(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name string
+		call func(t *testing.T, c *Client) error
+	}{
+		{
+			name: "RegisterNode",
+			call: func(t *testing.T, c *Client) error {
+				info, err := c.RegisterNode(ctx, &models.Node{Name: "worker-1"}, time.Second)
+				assert.Nil(t, info, "no registration info may be returned without a client")
+				return err
+			},
+		},
+		{
+			name: "GetDesiredPublications",
+			call: func(t *testing.T, c *Client) error {
+				pubs, err := c.GetDesiredPublications(ctx, "worker-1")
+				assert.Nil(t, pubs, "no publications may be returned without a client")
+				return err
+			},
+		},
+		{
+			name: "GetNodeCleanupStatus",
+			call: func(t *testing.T, c *Client) error {
+				state, err := c.GetNodeCleanupStatus(ctx, "worker-1")
+				assert.Empty(t, state, "no cleanup state may be returned without a client")
+				return err
+			},
+		},
+		{
+			name: "MarkNodeCleanupComplete",
+			call: func(t *testing.T, c *Client) error {
+				return c.MarkNodeCleanupComplete(ctx, "worker-1")
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newUnbuildableClient(t)
+
+			assert.Error(t, tc.call(t, c), "a client that cannot be built must fail the call")
+			assert.Nil(t, c.tridentClient, "a failed build must not leave a Trident clientset behind")
+			assert.Empty(t, c.tridentNamespace, "a failed build must not record a namespace")
+			assert.Error(t, tc.call(t, c), "the next call must try to build the client again and fail again")
+		})
+	}
+}
+
+// TestRandomOffsetUpTo pins that randomOffsetUpTo stays within [0, max), returns 0 for a
+// non-positive max, and spreads its draws over the range when the range allows it.
+func TestRandomOffsetUpTo(t *testing.T) {
+	const draws = 100
+
+	tests := []struct {
+		name       string
+		max        time.Duration
+		wantVaried bool
+	}{
+		{name: "negative", max: -time.Second},
+		{name: "zero", max: 0},
+		{name: "one nanosecond", max: time.Nanosecond},
+		{name: "one second", max: time.Second, wantVaried: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := make(map[time.Duration]struct{}, draws)
+			for i := 0; i < draws; i++ {
+				offset := randomOffsetUpTo(tc.max)
+				assert.GreaterOrEqual(t, offset, time.Duration(0), "the offset must never be negative")
+				if tc.max > 0 {
+					assert.Less(t, offset, tc.max, "the offset must stay below max")
+				} else {
+					assert.Equal(t, time.Duration(0), offset, "a non-positive max must yield no offset")
+				}
+				seen[offset] = struct{}{}
+			}
+			if tc.wantVaried {
+				assert.Greater(t, len(seen), 1, "repeated draws over a wide range must not all return the same offset")
+			} else {
+				assert.Len(t, seen, 1, "a range with a single possible value must always return it")
+			}
+		})
+	}
+}
+
+// TestRandomOffsetUpTo_RandFailure pins that randomOffsetUpTo falls back to no offset when crypto/rand fails,
+// which keeps the backup poll interval at its minimum instead of failing registration.
+func TestRandomOffsetUpTo_RandFailure(t *testing.T) {
+	prev := rand.Reader
+	t.Cleanup(func() { rand.Reader = prev })
+	rand.Reader = failingRandReader{}
+
+	assert.Equal(t, time.Duration(0), randomOffsetUpTo(time.Second), "a crypto/rand failure must yield no offset")
+
+	origBase, origJitter := backupAckPollBase, backupAckPollJitter
+	t.Cleanup(func() { backupAckPollBase, backupAckPollJitter = origBase, origJitter })
+	backupAckPollBase, backupAckPollJitter = time.Minute, 10*time.Second
+	assert.Equal(t, 50*time.Second, (&Client{}).nextBackupAckPollInterval(),
+		"without jitter the poll interval must be the base minus the jitter")
+}
+
+// failingRandReader is a crypto/rand source that always fails.
+type failingRandReader struct{}
+
+func (failingRandReader) Read([]byte) (int, error) {
+	return 0, errors.New("simulated crypto/rand failure")
+}
+
+// TestClient_RegisterNode pins that RegisterNode creates or updates the TridentNode, waits for the
+// controller's acknowledgement and returns its registration info, and surfaces API and timeout errors.
+func TestClient_RegisterNode(t *testing.T) {
+	const (
+		ns       = "trident"
+		nodeName = "worker-1"
+	)
+
+	ackedNode := func() *tridentv1.TridentNode {
+		n := testRegistrationTridentNode(nodeName, ns, 0, true)
+		n.Status.TopologyLabels = map[string]string{"topology.kubernetes.io/zone": "us-east-1a"}
+		n.Status.LogLevel = "debug"
+		n.Status.LogWorkflows = "core=all"
+		n.Status.LogLayers = "csi_frontend"
+		return n
+	}
+
+	tests := []struct {
+		name        string
+		existing    *tridentv1.TridentNode
+		reactors    map[string]k8stesting.ReactionFunc
+		timeout     time.Duration
+		assertErr   assert.ErrorAssertionFunc
+		verifyStore func(t *testing.T, stored *tridentv1.TridentNode)
+	}{
+		{
+			name: "create acknowledged by backup poll",
+			reactors: map[string]k8stesting.ReactionFunc{
+				"get": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, ackedNode(), nil
+				},
+			},
+			assertErr: assert.NoError,
+			verifyStore: func(t *testing.T, stored *tridentv1.TridentNode) {
+				require.NotNil(t, stored.Spec.ProvisionerReady, "a new node must record ProvisionerReady")
+				assert.False(t, *stored.Spec.ProvisionerReady, "a new node must not be provisioner-ready yet")
+				assert.Equal(t, "iqn.new", stored.Spec.IQN, "the created node must carry the local IQN")
+				assert.False(t, stored.Status.Registered, "the node must not mark itself registered")
+			},
+		},
+		{
+			name: "existing node is updated and acknowledged",
+			existing: func() *tridentv1.TridentNode {
+				n := ackedNode()
+				n.Spec.IQN = "iqn.old"
+				n.Spec.ProvisionerReady = convert.ToPtr(true)
+				return n
+			}(),
+			assertErr: assert.NoError,
+			verifyStore: func(t *testing.T, stored *tridentv1.TridentNode) {
+				assert.Equal(t, "iqn.new", stored.Spec.IQN, "the update must replace the stale spec IQN")
+				assert.Equal(t, "iqn.new", stored.IQN, "the root IQN must be synced from the spec")
+				require.NotNil(t, stored.Spec.ProvisionerReady, "the update must keep ProvisionerReady")
+				assert.True(t, *stored.Spec.ProvisionerReady, "the update must not reset ProvisionerReady")
+			},
+		},
+		{
+			name: "create fails",
+			reactors: map[string]k8stesting.ReactionFunc{
+				"create": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, fmt.Errorf("create failed")
+				},
+			},
+			assertErr: errContains("create failed"),
+		},
+		{
+			name:     "get of existing node fails",
+			existing: testRegistrationTridentNode(nodeName, ns, 0, false),
+			reactors: map[string]k8stesting.ReactionFunc{
+				"get": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, fmt.Errorf("get failed")
+				},
+			},
+			assertErr: errContains("get failed"),
+		},
+		{
+			name:     "update of existing node fails",
+			existing: testRegistrationTridentNode(nodeName, ns, 0, false),
+			reactors: map[string]k8stesting.ReactionFunc{
+				"update": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, fmt.Errorf("update failed")
+				},
+			},
+			assertErr: errContains("update failed"),
+		},
+		{
+			name:    "acknowledgement times out",
+			timeout: 50 * time.Millisecond,
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorIs(t, err, context.DeadlineExceeded, msgAndArgs...)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			withFastRegistrationInfoPoll(t)
+
+			objects := []k8sruntime.Object{}
+			if tc.existing != nil {
+				objects = append(objects, tc.existing)
+			}
+			tridentClient := tridentfake.NewSimpleClientset(objects...)
+			for verb, reactor := range tc.reactors {
+				tridentClient.PrependReactor(verb, "tridentnodes", reactor)
+			}
+			c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+			info, err := c.RegisterNode(context.Background(), &models.Node{Name: nodeName, IQN: "iqn.new"}, tc.timeout)
+			tc.assertErr(t, err, "RegisterNode must return the expected outcome")
+			if err != nil {
+				assert.Nil(t, info, "a failed registration must not return registration info")
+				return
+			}
+			require.NotNil(t, info, "a successful registration must return registration info")
+			assert.Equal(t, map[string]string{"topology.kubernetes.io/zone": "us-east-1a"}, info.TopologyLabels,
+				"the topology labels must come from the acknowledged node")
+			assert.Equal(t, "debug", info.LogLevel, "the log level must come from the acknowledged node")
+			assert.Equal(t, "core=all", info.LogWorkflows, "the log workflows must come from the acknowledged node")
+			assert.Equal(t, "csi_frontend", info.LogLayers, "the log layers must come from the acknowledged node")
+
+			if tc.verifyStore != nil {
+				obj, err := tridentClient.Tracker().Get(
+					tridentv1.SchemeGroupVersion.WithResource("tridentnodes"), ns, nodeName)
+				require.NoError(t, err, "the TridentNode must be stored")
+				tc.verifyStore(t, obj.(*tridentv1.TridentNode))
+			}
+		})
+	}
+}
+
+// TestClient_GetNodeCleanupStatus pins that the status publication state wins over the root field
+// and that API errors are returned with an empty state.
+func TestClient_GetNodeCleanupStatus(t *testing.T) {
+	const (
+		ns       = "trident"
+		nodeName = "worker-1"
+	)
+
+	tests := []struct {
+		name      string
+		node      *tridentv1.TridentNode
+		getErr    error
+		wantState models.NodePublicationState
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "status publication state",
+			node: func() *tridentv1.TridentNode {
+				n := testRegistrationTridentNode(nodeName, ns, 1, true)
+				n.Status.PublicationState = string(models.NodeCleanable)
+				n.PublicationState = string(models.NodeDirty)
+				return n
+			}(),
+			wantState: models.NodeCleanable,
+			assertErr: assert.NoError,
+		},
+		{
+			name: "falls back to root publication state",
+			node: func() *tridentv1.TridentNode {
+				n := testRegistrationTridentNode(nodeName, ns, 1, true)
+				n.PublicationState = string(models.NodeDirty)
+				return n
+			}(),
+			wantState: models.NodeDirty,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "no publication state",
+			node:      testRegistrationTridentNode(nodeName, ns, 1, true),
+			wantState: "",
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "get fails",
+			node:      testRegistrationTridentNode(nodeName, ns, 1, true),
+			getErr:    fmt.Errorf("apiserver unavailable"),
+			assertErr: errContains("apiserver unavailable"),
+		},
+		{
+			name: "node not found",
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.True(t, apierrors.IsNotFound(err), "expected NotFound, got: %v", err)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := []k8sruntime.Object{}
+			if tc.node != nil {
+				objects = append(objects, tc.node)
+			}
+			tridentClient := tridentfake.NewSimpleClientset(objects...)
+			if tc.getErr != nil {
+				tridentClient.PrependReactor("get", "tridentnodes",
+					func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+						return true, nil, tc.getErr
+					})
+			}
+			c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+			state, err := c.GetNodeCleanupStatus(context.Background(), nodeName)
+			tc.assertErr(t, err, "GetNodeCleanupStatus must return the expected error")
+			assert.Equal(t, tc.wantState, state, "the cleanup state must come from the TridentNode")
+		})
+	}
+}
+
+// TestClient_MarkNodeCleanupComplete pins that MarkNodeCleanupComplete sets ProvisionerReady and
+// surfaces get and update failures.
+func TestClient_MarkNodeCleanupComplete(t *testing.T) {
+	const (
+		ns       = "trident"
+		nodeName = "worker-1"
+	)
+
+	tests := []struct {
+		name      string
+		node      *tridentv1.TridentNode
+		reactors  map[string]k8stesting.ReactionFunc
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "marks provisioner ready",
+			node: func() *tridentv1.TridentNode {
+				n := testRegistrationTridentNode(nodeName, ns, 1, true)
+				n.Spec.ProvisionerReady = convert.ToPtr(false)
+				return n
+			}(),
+			assertErr: assert.NoError,
+		},
+		{
+			name: "node not found",
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.True(t, apierrors.IsNotFound(err), "expected NotFound, got: %v", err)
+			},
+		},
+		{
+			name: "get fails",
+			node: testRegistrationTridentNode(nodeName, ns, 1, true),
+			reactors: map[string]k8stesting.ReactionFunc{
+				"get": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, fmt.Errorf("get failed")
+				},
+			},
+			assertErr: errContains("get failed"),
+		},
+		{
+			name: "update fails",
+			node: testRegistrationTridentNode(nodeName, ns, 1, true),
+			reactors: map[string]k8stesting.ReactionFunc{
+				"update": func(k8stesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, fmt.Errorf("update failed")
+				},
+			},
+			assertErr: errContains("update failed"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := []k8sruntime.Object{}
+			if tc.node != nil {
+				objects = append(objects, tc.node)
+			}
+			tridentClient := tridentfake.NewSimpleClientset(objects...)
+			for verb, reactor := range tc.reactors {
+				tridentClient.PrependReactor(verb, "tridentnodes", reactor)
+			}
+			c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+			err := c.MarkNodeCleanupComplete(context.Background(), nodeName)
+			tc.assertErr(t, err, "MarkNodeCleanupComplete must return the expected outcome")
+			if err != nil {
+				return
+			}
+			stored, err := tridentClient.TridentV1().TridentNodes(ns).Get(context.Background(), nodeName,
+				metav1.GetOptions{})
+			require.NoError(t, err, "the TridentNode must still be stored")
+			require.NotNil(t, stored.Spec.ProvisionerReady, "ProvisionerReady must be set")
+			assert.True(t, *stored.Spec.ProvisionerReady, "cleanup completion must mark the provisioner ready")
+		})
+	}
+}
+
+// TestWaitForRegistrationInfo_InformerEvents pins that waitForRegistrationInfo returns the
+// acknowledged node from the informer, both when it is already acknowledged at list time (add) and
+// when the acknowledgement arrives on the watch (update).
+func TestWaitForRegistrationInfo_InformerEvents(t *testing.T) {
+	const ns = "trident"
+
+	tests := []struct {
+		name      string
+		seedAcked bool
+		ackLater  bool
+	}{
+		{name: "acknowledged on informer add", seedAcked: true},
+		{name: "acknowledged on informer update", ackLater: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clientfeaturestesting.SetFeatureDuringTest(t, clientfeatures.WatchListClient, false)
+			withSlowBackupAckPoll(t)
+
+			pending := testRegistrationTridentNode("worker-1", ns, 1, tc.seedAcked)
+			tridentClient := tridentfake.NewSimpleClientset(pending.DeepCopy())
+			watchStarted := serveWatchFromTracker(tridentClient, "tridentnodes")
+			c := &Client{tridentClient: tridentClient, tridentNamespace: ns}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			var updateErr chan error
+			if tc.ackLater {
+				// Acknowledge only once the informer watches, so the ack must arrive as an update event.
+				updateErr = make(chan error, 1)
+				acked := testRegistrationTridentNode("worker-1", ns, 1, true)
+				go func() {
+					select {
+					case <-watchStarted:
+					case <-ctx.Done():
+						updateErr <- ctx.Err()
+						return
+					}
+					_, err := tridentClient.TridentV1().TridentNodes(ns).
+						UpdateStatus(ctx, acked, metav1.UpdateOptions{})
+					updateErr <- err
+				}()
+			}
+
+			ack, err := c.waitForRegistrationInfo(ctx, pending, 0)
+			require.NoError(t, err, "the acknowledgement must be observed through the informer")
+			require.NotNil(t, ack, "the acknowledged node must be returned")
+			assert.True(t, isRegistrationComplete(ack), "the returned node must be acknowledged")
+
+			if updateErr != nil {
+				require.NoError(t, <-updateErr, "the acknowledging status update must succeed")
+			}
+		})
+	}
 }

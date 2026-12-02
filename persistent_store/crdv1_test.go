@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,6 +29,7 @@ import (
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
 	"github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
+	mockk8sclient "github.com/netapp/trident/mocks/mock_cli/mock_k8s_client"
 	"github.com/netapp/trident/object"
 	objectfake "github.com/netapp/trident/object/drivers/fake"
 	netappv1 "github.com/netapp/trident/persistent_store/crd/apis/netapp/v1"
@@ -42,6 +44,7 @@ import (
 	"github.com/netapp/trident/storage_drivers/ontap"
 	"github.com/netapp/trident/storage_drivers/solidfire"
 	tridenttesting "github.com/netapp/trident/testing"
+	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -911,7 +914,7 @@ func TestKubernetesBucketPersistence(t *testing.T) {
 	p, _ := GetTestKubernetesClient()
 	bucket := &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-a"}
 
-	require.NoError(t, p.UpsertBucket(context.Background(), bucket))
+	require.NoError(t, p.UpsertBucket(context.Background(), bucket), "seeding must succeed")
 	tb, err := p.crdClient.TridentV1().TridentBuckets(p.namespace).Get(
 		context.Background(), netappv1.NameFix(bucket.Name), metav1.GetOptions{},
 	)
@@ -924,7 +927,7 @@ func TestKubernetesBucketPersistence(t *testing.T) {
 	assert.Equal(t, bucket, listed[0])
 
 	bucket.StoreUUID = "uuid-b"
-	require.NoError(t, p.UpsertBucket(context.Background(), bucket))
+	require.NoError(t, p.UpsertBucket(context.Background(), bucket), "seeding must succeed")
 	tb, err = p.crdClient.TridentV1().TridentBuckets(p.namespace).Get(
 		context.Background(), netappv1.NameFix(bucket.Name), metav1.GetOptions{},
 	)
@@ -942,7 +945,7 @@ func TestKubernetesBucketAccessPersistence(t *testing.T) {
 		StoreUUID: "uuid-a",
 	}
 
-	require.NoError(t, p.UpsertBucketAccess(context.Background(), access))
+	require.NoError(t, p.UpsertBucketAccess(context.Background(), access), "seeding must succeed")
 	tba, err := p.crdClient.TridentV1().TridentBucketAccesses(p.namespace).Get(
 		context.Background(), netappv1.NameFix(access.Name), metav1.GetOptions{},
 	)
@@ -955,7 +958,7 @@ func TestKubernetesBucketAccessPersistence(t *testing.T) {
 	assert.Equal(t, access, listed[0])
 
 	access.StoreUUID = "uuid-b"
-	require.NoError(t, p.UpsertBucketAccess(context.Background(), access))
+	require.NoError(t, p.UpsertBucketAccess(context.Background(), access), "seeding must succeed")
 	tba, err = p.crdClient.TridentV1().TridentBucketAccesses(p.namespace).Get(
 		context.Background(), netappv1.NameFix(access.Name), metav1.GetOptions{},
 	)
@@ -2151,6 +2154,22 @@ func TestCRDClientV1_AddVolumePublication_Success(t *testing.T) {
 	assert.Equal(t, volumePublication.NodeName, retrieved.NodeName)
 }
 
+// TestCRDClientV1_AddVolumePublication_AlreadyExists pins that adding a publication twice returns an AlreadyExists
+// error the core can recognise, and keeps the first publication.
+func TestCRDClientV1_AddVolumePublication_AlreadyExists(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+	first := &models.VolumePublication{Name: "pub1", VolumeName: "vol1", NodeName: "node1", ReadOnly: true}
+	require.NoError(t, p.AddVolumePublication(ctx(), first), "seeding the publication must succeed")
+
+	err := p.AddVolumePublication(ctx(), &models.VolumePublication{Name: "pub1", VolumeName: "vol1", NodeName: "node1"})
+
+	assert.True(t, IsAlreadyExistsError(err), "a repeated add must return an AlreadyExists error")
+	assert.ErrorContains(t, err, "TridentVolumePublication pub1 already exists", "the error must name the publication")
+	got, getErr := p.GetVolumePublication(ctx(), "pub1")
+	require.NoError(t, getErr, "the first publication must still be found")
+	assert.True(t, got.ReadOnly, "the first publication must be kept")
+}
+
 func TestCRDClientV1_UpdateVolumePublication_Success(t *testing.T) {
 	crdClient, _ := GetTestKubernetesClient()
 
@@ -2370,6 +2389,27 @@ func TestCRDClientV1_AddGroupSnapshot_Success(t *testing.T) {
 	assert.Equal(t, groupSnapshot.ID(), retrieved.ID())
 }
 
+// SUSPECTED BUG: AddGroupSnapshot returns at once on AlreadyExists ("err != nil || !IsAlreadyExists(err)").
+// Expected: a leftover CR is replaced, as AddSnapshot does with "err == nil || !IsAlreadyExists(err)".
+// Today: AddGroupSnapshot returns the AlreadyExists error and its replace path is unreachable.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestCRDClientV1_AddGroupSnapshot_SuspectedBug_ExistingGroupSnapshotIsReplaced(t *testing.T) {
+// 	p, _ := GetTestKubernetesClient()
+// 	stale := newTestGroupSnapshot("groupsnapshot-1")
+// 	stale.SnapshotIDs = []string{"vol1/stale"}
+// 	require.NoError(t, p.AddGroupSnapshot(ctx(), stale), "seeding the stale group snapshot must succeed")
+// 	fresh := newTestGroupSnapshot("groupsnapshot-1")
+// 	fresh.SnapshotIDs = []string{"vol1/fresh"}
+//
+// 	err := p.AddGroupSnapshot(ctx(), fresh)
+//
+// 	require.NoError(t, err, "a leftover group snapshot CR must be replaced, not reported as existing")
+// 	got, err := p.GetGroupSnapshot(ctx(), fresh.ID())
+// 	require.NoError(t, err, "the replaced group snapshot must be found")
+// 	assert.Equal(t, []string{"vol1/fresh"}, got.GetSnapshotIDs(), "the new group snapshot must replace the old one")
+// }
+
 func TestCRDClientV1_GetGroupSnapshot_Success(t *testing.T) {
 	crdClient, _ := GetTestKubernetesClient()
 
@@ -2568,4 +2608,2235 @@ func TestCRDClientV1_DeleteGroupSnapshots_Empty(t *testing.T) {
 
 	err := crdClient.DeleteGroupSnapshots(ctx())
 	assert.NoError(t, err) // Should not error even if no group snapshots exist
+}
+
+// failCRDCalls makes the fake Trident clientset return err for matching calls. A zero failOn fails
+// every matching call; otherwise only the failOn-th matching call fails.
+func failCRDCalls(p *CRDClientV1, verb, resource string, failOn int, err error) {
+	calls := 0
+	p.crdClient.(*Clientset).PrependReactor(verb, resource,
+		func(clientgotesting.Action) (bool, runtime.Object, error) {
+			calls++
+			if failOn == 0 || calls == failOn {
+				return true, nil, err
+			}
+			return false, nil, nil
+		})
+}
+
+func newTestNASBackend(name string, credentials map[string]string) storage.Backend {
+	backend := storage.NewTestStorageBackend()
+	backend.SetDriver(&ontap.NASStorageDriver{
+		Config: drivers.OntapStorageDriverConfig{
+			CommonStorageDriverConfig: &drivers.CommonStorageDriverConfig{
+				StorageDriverName: config.OntapNASStorageDriverName,
+				Credentials:       credentials,
+			},
+			ManagementLIF: "10.0.0.4",
+			DataLIF:       "10.0.0.100",
+			SVM:           "svm1",
+			Username:      "admin",
+			Password:      "netapp",
+		},
+	})
+	backend.SetName(name)
+	backend.SetBackendUUID(uuid.New().String())
+	return backend
+}
+
+func newTestCRDClientWithMockK8s(t *testing.T) (*CRDClientV1, *mockk8sclient.MockKubernetesClient) {
+	p, _ := GetTestKubernetesClient()
+	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+	p.k8sClient = mockK8s
+	return p, mockK8s
+}
+
+func newTestVolume(name string) *storage.Volume {
+	return &storage.Volume{
+		Config: &storage.VolumeConfig{
+			Version:      config.OrchestratorAPIVersion,
+			Name:         name,
+			Size:         "1GB",
+			Protocol:     config.File,
+			StorageClass: "gold",
+		},
+		BackendUUID: "backend-uuid",
+		Pool:        storagePool,
+	}
+}
+
+func newTestSnapshot(volumeName, name string) *storage.Snapshot {
+	return &storage.Snapshot{
+		Config: &storage.SnapshotConfig{
+			Version:    config.OrchestratorAPIVersion,
+			Name:       name,
+			VolumeName: volumeName,
+		},
+		Created:   time.Now().UTC().Format(time.RFC3339),
+		SizeBytes: 1000,
+		State:     storage.SnapshotStateOnline,
+	}
+}
+
+func newTestGroupSnapshot(name string) *storage.GroupSnapshot {
+	return &storage.GroupSnapshot{
+		GroupSnapshotConfig: &storage.GroupSnapshotConfig{
+			Version:     config.OrchestratorAPIVersion,
+			Name:        name,
+			VolumeNames: []string{"vol1"},
+		},
+		SnapshotIDs: []string{"vol1/snap1"},
+		Created:     time.Now().UTC().Format(time.RFC3339),
+	}
+}
+
+// TestCRDClientV1_APIErrors pins that every CRDClientV1 method returns the Kubernetes API error when all CRD calls
+// fail.
+func TestCRDClientV1_APIErrors(t *testing.T) {
+	apiErr := errors.NewInternalError(fmt.Errorf("api unavailable"))
+	backend := newTestNASBackend("backend1", nil)
+	luksNames := []string{"luks-a"}
+	txn := func() *storage.VolumeTransaction {
+		return &storage.VolumeTransaction{Config: newTestVolume("vol1").Config, Op: storage.AddVolume}
+	}
+	pub := func() *models.VolumePublication {
+		return &models.VolumePublication{Name: "pub1", VolumeName: "vol1", NodeName: "node1"}
+	}
+	objectStore := func(t *testing.T) object.Store {
+		store, err := objectfake.NewObjectDriver(context.Background(),
+			[]byte(`{"user":"alice","password":"secret"}`),
+			[]byte(`{"objectStoreName":"store-a","endpoint":"https://localhost"}`))
+		require.NoError(t, err, "the fake object driver must build")
+		require.NoError(t, store.Initialize(context.Background()), "the fake object driver must initialize")
+		return store
+	}
+
+	tests := []struct {
+		name string
+		call func(t *testing.T, p *CRDClientV1) error
+	}{
+		{"GetTridentUUID", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetTridentUUID(ctx()); return err }},
+		{"GetVersion", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetVersion(ctx()); return err }},
+		{"SetVersion", func(_ *testing.T, p *CRDClientV1) error { return p.SetVersion(ctx(), p.version) }},
+		{"AddBackend", func(_ *testing.T, p *CRDClientV1) error { return p.AddBackend(ctx(), backend) }},
+		{"HasBackends", func(_ *testing.T, p *CRDClientV1) error { _, err := p.HasBackends(ctx()); return err }},
+		{"GetBackend", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetBackend(ctx(), "backend1")
+			return err
+		}},
+		{"UpdateBackend", func(_ *testing.T, p *CRDClientV1) error { return p.UpdateBackend(ctx(), backend) }},
+		{"DeleteBackend", func(_ *testing.T, p *CRDClientV1) error { return p.DeleteBackend(ctx(), backend) }},
+		{"GetBackends", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetBackends(ctx()); return err }},
+		{"DeleteBackends", func(_ *testing.T, p *CRDClientV1) error { return p.DeleteBackends(ctx()) }},
+		{"ReplaceBackendAndUpdateVolumes", func(_ *testing.T, p *CRDClientV1) error {
+			return p.ReplaceBackendAndUpdateVolumes(ctx(), backend, backend)
+		}},
+		{"AddVolume", func(_ *testing.T, p *CRDClientV1) error { return p.AddVolume(ctx(), newTestVolume("vol1")) }},
+		{"HasVolumes", func(_ *testing.T, p *CRDClientV1) error { _, err := p.HasVolumes(ctx()); return err }},
+		{"GetVolume", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetVolume(ctx(), "vol1"); return err }},
+		{"UpdateVolume", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateVolume(ctx(), newTestVolume("vol1"))
+		}},
+		{"UpdateVolumeNodeConfig", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateVolumeNodeConfig(ctx(), "vol1", &models.NodeVolumeUpdate{LUKSPassphraseNames: &luksNames})
+		}},
+		{"DeleteVolume", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteVolume(ctx(), newTestVolume("vol1"))
+		}},
+		{"GetVolumes", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetVolumes(ctx()); return err }},
+		{"DeleteVolumes", func(_ *testing.T, p *CRDClientV1) error { return p.DeleteVolumes(ctx()) }},
+		{"AddVolumeTransaction", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddVolumeTransaction(ctx(), txn())
+		}},
+		{"HasVolumeTransactions", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.HasVolumeTransactions(ctx())
+			return err
+		}},
+		{"GetVolumeTransactions", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetVolumeTransactions(ctx())
+			return err
+		}},
+		{"UpdateVolumeTransaction", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateVolumeTransaction(ctx(), txn())
+		}},
+		{"GetVolumeTransaction", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetVolumeTransaction(ctx(), txn())
+			return err
+		}},
+		{"DeleteVolumeTransaction", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteVolumeTransaction(ctx(), txn())
+		}},
+		{"GetVolumeMoves", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetVolumeMoves(ctx()); return err }},
+		{"AddStorageClass", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"}))
+		}},
+		{"UpdateStorageClass", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"}))
+		}},
+		{"HasStorageClasses", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.HasStorageClasses(ctx())
+			return err
+		}},
+		{"GetStorageClass", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetStorageClass(ctx(), "gold")
+			return err
+		}},
+		{"GetStorageClasses", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetStorageClasses(ctx())
+			return err
+		}},
+		{"DeleteStorageClass", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"}))
+		}},
+		{"AddOrUpdateNode", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddOrUpdateNode(ctx(), &models.Node{Name: "node1"})
+		}},
+		{"GetNode", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetNode(ctx(), "node1"); return err }},
+		{"GetNodes", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetNodes(ctx()); return err }},
+		{"DeleteNode", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteNode(ctx(), &models.Node{Name: "node1"})
+		}},
+		{"AddVolumePublication", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddVolumePublication(ctx(), pub())
+		}},
+		{"UpdateVolumePublication", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateVolumePublication(ctx(), pub())
+		}},
+		{"GetVolumePublication", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetVolumePublication(ctx(), "pub1")
+			return err
+		}},
+		{"GetVolumePublications", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetVolumePublications(ctx())
+			return err
+		}},
+		{"DeleteVolumePublication", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteVolumePublication(ctx(), &models.VolumePublication{Name: "pub1"})
+		}},
+		{"AddSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddSnapshot(ctx(), newTestSnapshot("vol1", "snap1"))
+		}},
+		{"GetSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetSnapshot(ctx(), "vol1", "snap1")
+			return err
+		}},
+		{"GetSnapshots", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetSnapshots(ctx()); return err }},
+		{"UpdateSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateSnapshot(ctx(), newTestSnapshot("vol1", "snap1"))
+		}},
+		{"DeleteSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteSnapshot(ctx(), newTestSnapshot("vol1", "snap1"))
+		}},
+		{"DeleteSnapshots", func(_ *testing.T, p *CRDClientV1) error { return p.DeleteSnapshots(ctx()) }},
+		{"AddGroupSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.AddGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+		}},
+		{"GetGroupSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetGroupSnapshot(ctx(), "groupsnapshot-1")
+			return err
+		}},
+		{"GetGroupSnapshots", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetGroupSnapshots(ctx())
+			return err
+		}},
+		{"UpdateGroupSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpdateGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+		}},
+		{"DeleteGroupSnapshot", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+		}},
+		{"DeleteGroupSnapshots", func(_ *testing.T, p *CRDClientV1) error { return p.DeleteGroupSnapshots(ctx()) }},
+		{"GetAutogrowPolicy", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetAutogrowPolicy(ctx(), "ag1")
+			return err
+		}},
+		{"GetAutogrowPolicies", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetAutogrowPolicies(ctx())
+			return err
+		}},
+		{"GetObjectStore", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetObjectStore(ctx(), "store-a")
+			return err
+		}},
+		{"GetObjectStores", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetObjectStores(ctx())
+			return err
+		}},
+		{"AddObjectStore", func(t *testing.T, p *CRDClientV1) error { return p.AddObjectStore(ctx(), objectStore(t)) }},
+		{"UpdateObjectStore", func(t *testing.T, p *CRDClientV1) error {
+			return p.UpdateObjectStore(ctx(), objectStore(t))
+		}},
+		{"DeleteObjectStore", func(t *testing.T, p *CRDClientV1) error {
+			return p.DeleteObjectStore(ctx(), objectStore(t))
+		}},
+		{"GetBuckets", func(_ *testing.T, p *CRDClientV1) error { _, err := p.GetBuckets(ctx()); return err }},
+		{"UpsertBucket", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpsertBucket(ctx(), &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-a"})
+		}},
+		{"DeleteBucket", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteBucket(ctx(), &object.Bucket{Name: "bucket-a"})
+		}},
+		{"GetBucketAccesses", func(_ *testing.T, p *CRDClientV1) error {
+			_, err := p.GetBucketAccesses(ctx())
+			return err
+		}},
+		{"UpsertBucketAccess", func(_ *testing.T, p *CRDClientV1) error {
+			return p.UpsertBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"})
+		}},
+		{"DeleteBucketAccess", func(_ *testing.T, p *CRDClientV1) error {
+			return p.DeleteBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"})
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			failCRDCalls(p, "*", "*", 0, apiErr)
+
+			err := tc.call(t, p)
+
+			assert.ErrorContains(t, err, "api unavailable", "the Kubernetes API error must be returned to the caller")
+		})
+	}
+}
+
+// assertTridentNotFound checks that err is a Trident NotFound error.
+func assertTridentNotFound(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+	return assert.True(t, tridenterrors.IsNotFoundError(err), msgAndArgs...)
+}
+
+// assertKeyNotFound checks that err is a persistent store KeyNotFound error.
+func assertKeyNotFound(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+	return assert.True(t, MatchKeyNotFoundErr(err), msgAndArgs...)
+}
+
+// errIs returns an assertErr that checks err wraps target.
+func errIs(target error) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		return assert.ErrorIs(t, err, target, msgAndArgs...)
+	}
+}
+
+// errContains returns an assertErr that checks err carries the given fragment of the product message.
+func errContains(fragment string) assert.ErrorAssertionFunc {
+	return func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		return assert.ErrorContains(t, err, fragment, msgAndArgs...)
+	}
+}
+
+// TestCRDClientV1_NotFoundHandling pins how each method treats a Kubernetes NotFound: deletes ignore it, lookups
+// report nothing or a typed not-found error, and AddOrUpdateNode falls back to creating the node.
+func TestCRDClientV1_NotFoundHandling(t *testing.T) {
+	notFound := errors.NewNotFound(netappv1.Resource("tridentvolume"), "missing")
+	luksNames := []string{"luks-a"}
+	node := &models.Node{Name: "node1", IQN: "iqn.2026-01.com.netapp:node1"}
+
+	tests := []struct {
+		name      string
+		verb      string
+		resource  string
+		failOn    int
+		call      func(t *testing.T, p *CRDClientV1) error
+		assertErr assert.ErrorAssertionFunc
+		verify    func(t *testing.T, p *CRDClientV1)
+	}{
+		{
+			name: "UpdateVolumeNodeConfig returns not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.UpdateVolumeNodeConfig(ctx(), "vol1",
+					&models.NodeVolumeUpdate{LUKSPassphraseNames: &luksNames})
+			},
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name:      "DeleteVolume ignores not found",
+			call:      func(_ *testing.T, p *CRDClientV1) error { return p.DeleteVolume(ctx(), newTestVolume("vol1")) },
+			assertErr: assert.NoError,
+		},
+		{
+			name: "GetVolumeTransaction returns nothing when not found",
+			call: func(t *testing.T, p *CRDClientV1) error {
+				txn, err := p.GetVolumeTransaction(ctx(),
+					&storage.VolumeTransaction{Config: newTestVolume("vol1").Config})
+				assert.Nil(t, txn, "a missing transaction must be reported as nil")
+				return err
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "DeleteVolumeTransaction ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteVolumeTransaction(ctx(),
+					&storage.VolumeTransaction{Config: newTestVolume("vol1").Config})
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "DeleteStorageClass ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"}))
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "AddOrUpdateNode creates node when not found",
+			verb:      "get",
+			resource:  "tridentnodes",
+			failOn:    1,
+			call:      func(_ *testing.T, p *CRDClientV1) error { return p.AddOrUpdateNode(ctx(), node) },
+			assertErr: assert.NoError,
+			verify: func(t *testing.T, p *CRDClientV1) {
+				got, err := p.GetNode(ctx(), node.Name)
+				require.NoError(t, err, "the node created after a NotFound lookup must be readable")
+				assert.Equal(t, node.IQN, got.IQN, "the created node must carry the requested IQN")
+			},
+		},
+		{
+			name: "DeleteNode ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteNode(ctx(), &models.Node{Name: "node1"})
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "DeleteSnapshot ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteSnapshot(ctx(), newTestSnapshot("vol1", "snap1"))
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "GetGroupSnapshots wraps not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				_, err := p.GetGroupSnapshots(ctx())
+				return err
+			},
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name: "UpdateGroupSnapshot wraps not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.UpdateGroupSnapshot(ctx(), newTestGroupSnapshot("gs-1"))
+			},
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name: "DeleteGroupSnapshot wraps not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteGroupSnapshot(ctx(), newTestGroupSnapshot("gs-1"))
+			},
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name:      "DeleteGroupSnapshots wraps not found",
+			call:      func(_ *testing.T, p *CRDClientV1) error { return p.DeleteGroupSnapshots(ctx()) },
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name: "GetObjectStore returns key not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				_, err := p.GetObjectStore(ctx(), "store-a")
+				return err
+			},
+			assertErr: assertKeyNotFound,
+		},
+		{
+			name: "DeleteBucket ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteBucket(ctx(), &object.Bucket{Name: "bucket-a"})
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "DeleteBucketAccess ignores not found",
+			call: func(_ *testing.T, p *CRDClientV1) error {
+				return p.DeleteBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"})
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			verb, resource := "*", "*"
+			if tc.verb != "" {
+				verb, resource = tc.verb, tc.resource
+			}
+			failCRDCalls(p, verb, resource, tc.failOn, notFound)
+
+			tc.assertErr(t, tc.call(t, p), "a Kubernetes NotFound must be handled as the method documents")
+			if tc.verify != nil {
+				tc.verify(t, p)
+			}
+		})
+	}
+}
+
+// TestCRDClientV1_InputValidation pins that nil or unnamed object store, bucket and bucket access inputs, backends
+// without a UUID and backends with invalid credentials are rejected before any API call.
+func TestCRDClientV1_InputValidation(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+
+	tests := []struct {
+		name      string
+		call      func() error
+		errorText string
+	}{
+		{"AddObjectStore nil", func() error { return p.AddObjectStore(ctx(), nil) }, "object store is nil"},
+		{"UpdateObjectStore nil", func() error { return p.UpdateObjectStore(ctx(), nil) }, "object store is nil"},
+		{"DeleteObjectStore nil", func() error { return p.DeleteObjectStore(ctx(), nil) }, "object store is nil"},
+		{"UpsertBucket nil", func() error { return p.UpsertBucket(ctx(), nil) }, "bucket name is required"},
+		{
+			"UpsertBucket unnamed",
+			func() error { return p.UpsertBucket(ctx(), &object.Bucket{}) },
+			"bucket name is required",
+		},
+		{"DeleteBucket nil", func() error { return p.DeleteBucket(ctx(), nil) }, "bucket is nil"},
+		{
+			"UpsertBucketAccess nil",
+			func() error { return p.UpsertBucketAccess(ctx(), nil) },
+			"bucket access name is required",
+		},
+		{"DeleteBucketAccess nil", func() error { return p.DeleteBucketAccess(ctx(), nil) }, "bucket access is nil"},
+		{"AddBackend without UUID", func() error {
+			backend := newTestNASBackend("no-uuid", nil)
+			backend.SetBackendUUID("")
+			return p.AddBackend(ctx(), backend)
+		}, "does not have a UUID set"},
+		{"UpdateBackend without UUID", func() error {
+			backend := newTestNASBackend("no-uuid", nil)
+			backend.SetBackendUUID("")
+			return p.UpdateBackend(ctx(), backend)
+		}, "does not have a UUID set"},
+		{"AddBackend with invalid credentials", func() error {
+			return p.AddBackend(ctx(), newTestNASBackend("bad-creds", map[string]string{"bogus": "x"}))
+		}, "invalid fields"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ErrorContains(t, tc.call(), tc.errorText, "invalid input must be rejected with its own message")
+		})
+	}
+}
+
+// TestCRDClientV1_VersionLifecycle pins that the version is missing until SetVersion creates it, that a second
+// SetVersion updates it in place, and that the Trident UUID is then readable.
+func TestCRDClientV1_VersionLifecycle(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+
+	_, err := p.GetTridentUUID(ctx())
+	assert.True(t, MatchKeyNotFoundErr(err), "the Trident UUID must be missing before a version is stored")
+	_, err = p.GetVersion(ctx())
+	assert.True(t, MatchKeyNotFoundErr(err), "the version must be missing before it is stored")
+
+	require.NoError(t, p.SetVersion(ctx(), &config.PersistentStateVersion{
+		PersistentStoreVersion: string(CRDV1Store), OrchestratorAPIVersion: "1",
+	}), "the first SetVersion must create the version")
+	version, err := p.GetVersion(ctx())
+	require.NoError(t, err, "a stored version must be readable")
+	assert.Equal(t, "1", version.OrchestratorAPIVersion, "GetVersion must return the stored version")
+
+	require.NoError(t, p.SetVersion(ctx(), &config.PersistentStateVersion{
+		PersistentStoreVersion: string(CRDV1Store), OrchestratorAPIVersion: "2",
+	}), "a second SetVersion must update the version")
+	version, err = p.GetVersion(ctx())
+	require.NoError(t, err, "an updated version must be readable")
+	assert.Equal(t, "2", version.OrchestratorAPIVersion, "GetVersion must return the updated version")
+
+	_, err = p.GetTridentUUID(ctx())
+	assert.NoError(t, err, "the Trident UUID must be readable once a version is stored")
+}
+
+// TestCRDClientV1_VersionErrors pins that a missing version CRD reads as KeyNotFound and that SetVersion returns
+// create and update failures.
+func TestCRDClientV1_VersionErrors(t *testing.T) {
+	missingResource := fmt.Errorf("the server could not find the requested resource")
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name      string
+		seed      bool
+		verb      string
+		err       error
+		call      func(p *CRDClientV1) error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "GetTridentUUID with missing CRD",
+			verb: "list",
+			err:  missingResource,
+			call: func(p *CRDClientV1) error {
+				_, err := p.GetTridentUUID(ctx())
+				return err
+			},
+			assertErr: assertKeyNotFound,
+		},
+		{
+			name: "GetVersion with missing CRD",
+			verb: "list",
+			err:  missingResource,
+			call: func(p *CRDClientV1) error {
+				_, err := p.GetVersion(ctx())
+				return err
+			},
+			assertErr: assertKeyNotFound,
+		},
+		{
+			name:      "SetVersion create fails",
+			verb:      "create",
+			err:       apiErr,
+			call:      func(p *CRDClientV1) error { return p.SetVersion(ctx(), p.version) },
+			assertErr: errIs(apiErr),
+		},
+		{
+			name:      "SetVersion update fails",
+			seed:      true,
+			verb:      "update",
+			err:       apiErr,
+			call:      func(p *CRDClientV1) error { return p.SetVersion(ctx(), p.version) },
+			assertErr: errIs(apiErr),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			if tc.seed {
+				require.NoError(t, p.SetVersion(ctx(), p.version), "seeding the version must succeed")
+			}
+			failCRDCalls(p, tc.verb, "tridentversions", 0, tc.err)
+
+			tc.assertErr(t, tc.call(p), "a version CRD failure must be reported as documented")
+		})
+	}
+}
+
+// TestCRDClientV1_AddVolume_AlreadyExists pins that adding an existing volume replaces it, that get, finalizer
+// removal and delete failures on that path are returned, and that a volume that vanished before the get is recreated.
+func TestCRDClientV1_AddVolume_AlreadyExists(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+	alreadyExists := errors.NewAlreadyExists(netappv1.Resource("tridentvolume"), "vol1")
+	notFound := errors.NewNotFound(netappv1.Resource("tridentvolume"), "vol1")
+
+	tests := []struct {
+		name      string
+		seed      bool
+		verb      string
+		failOn    int
+		err       error
+		expectErr error
+	}{
+		{name: "existing volume is replaced", seed: true},
+		{name: "get fails", seed: true, verb: "get", err: apiErr, expectErr: apiErr},
+		{name: "finalizer removal fails", seed: true, verb: "update", err: apiErr, expectErr: apiErr},
+		{name: "delete fails", seed: true, verb: "delete", err: apiErr, expectErr: apiErr},
+		{name: "volume vanished before get", verb: "create", failOn: 1, err: alreadyExists},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			if tc.seed {
+				require.NoError(t, p.AddVolume(ctx(), newTestVolume("vol1")), "seeding the volume must succeed")
+			}
+			if tc.verb != "" {
+				failCRDCalls(p, tc.verb, "tridentvolumes", tc.failOn, tc.err)
+			}
+			if tc.verb == "create" {
+				failCRDCalls(p, "get", "tridentvolumes", 0, notFound)
+			}
+
+			err := p.AddVolume(ctx(), newTestVolume("vol1"))
+
+			if tc.expectErr != nil {
+				assert.ErrorIs(t, err, tc.expectErr, "the failing call's error must be returned")
+				return
+			}
+			assert.NoError(t, err, "an existing or vanished object must be replaced without error")
+		})
+	}
+}
+
+// TestCRDClientV1_AddSnapshot_AlreadyExists pins that adding an existing snapshot replaces it, that get, finalizer
+// removal and delete failures on that path are returned, and that a snapshot that vanished before the get is recreated.
+func TestCRDClientV1_AddSnapshot_AlreadyExists(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+	alreadyExists := errors.NewAlreadyExists(netappv1.Resource("tridentsnapshot"), "snap1")
+	notFound := errors.NewNotFound(netappv1.Resource("tridentsnapshot"), "snap1")
+
+	tests := []struct {
+		name      string
+		seed      bool
+		verb      string
+		failOn    int
+		err       error
+		expectErr error
+	}{
+		{name: "existing snapshot is replaced", seed: true},
+		{name: "get fails", seed: true, verb: "get", err: apiErr, expectErr: apiErr},
+		{name: "finalizer removal fails", seed: true, verb: "update", err: apiErr, expectErr: apiErr},
+		{name: "delete fails", seed: true, verb: "delete", err: apiErr, expectErr: apiErr},
+		{name: "snapshot vanished before get", verb: "create", failOn: 1, err: alreadyExists},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			if tc.seed {
+				require.NoError(t, p.AddSnapshot(ctx(), newTestSnapshot("vol1", "snap1")),
+					"seeding the snapshot must succeed")
+			}
+			if tc.verb != "" {
+				failCRDCalls(p, tc.verb, "tridentsnapshots", tc.failOn, tc.err)
+			}
+			if tc.verb == "create" {
+				failCRDCalls(p, "get", "tridentsnapshots", 0, notFound)
+			}
+
+			err := p.AddSnapshot(ctx(), newTestSnapshot("vol1", "snap1"))
+
+			if tc.expectErr != nil {
+				assert.ErrorIs(t, err, tc.expectErr, "the failing call's error must be returned")
+				return
+			}
+			assert.NoError(t, err, "an existing or vanished object must be replaced without error")
+		})
+	}
+}
+
+// TestCRDClientV1_GroupSnapshotUpdateAndDeleteErrors pins that group snapshot update and delete return every API
+// failure and wrap an update NotFound as a Trident NotFound error.
+func TestCRDClientV1_GroupSnapshotUpdateAndDeleteErrors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+	notFound := errors.NewNotFound(netappv1.Resource("tridentgroupsnapshot"), "groupsnapshot-1")
+
+	tests := []struct {
+		name      string
+		verb      string
+		failOn    int
+		err       error
+		call      func(p *CRDClientV1) error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "update fails",
+			verb: "update",
+			err:  apiErr,
+			call: func(p *CRDClientV1) error {
+				return p.UpdateGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "update reports not found",
+			verb: "update",
+			err:  notFound,
+			call: func(p *CRDClientV1) error {
+				return p.UpdateGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+			},
+			assertErr: assertTridentNotFound,
+		},
+		{
+			name: "delete fails",
+			verb: "delete",
+			err:  apiErr,
+			call: func(p *CRDClientV1) error {
+				return p.DeleteGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "get after delete fails",
+			verb: "get",
+			err:  apiErr,
+			call: func(p *CRDClientV1) error {
+				return p.DeleteGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name:   "second delete fails",
+			verb:   "delete",
+			failOn: 2,
+			err:    apiErr,
+			call: func(p *CRDClientV1) error {
+				return p.DeleteGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1"))
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name:      "delete all fails",
+			verb:      "delete",
+			err:       apiErr,
+			call:      func(p *CRDClientV1) error { return p.DeleteGroupSnapshots(ctx()) },
+			assertErr: errIs(apiErr),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			require.NoError(t, p.AddGroupSnapshot(ctx(), newTestGroupSnapshot("groupsnapshot-1")),
+				"seeding the group snapshot must succeed")
+			failCRDCalls(p, tc.verb, "tridentgroupsnapshots", tc.failOn, tc.err)
+
+			tc.assertErr(t, tc.call(p), "a group snapshot API failure must be returned")
+		})
+	}
+}
+
+// TestCRDClientV1_SecondaryCallErrors pins that a failure of the second API call of an update, upsert or bulk
+// delete (after the lookup succeeded) is returned.
+func TestCRDClientV1_SecondaryCallErrors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+	seedVolume := func(t *testing.T, p *CRDClientV1) {
+		require.NoError(t, p.AddVolume(ctx(), newTestVolume("vol1")), "seeding the volume must succeed")
+	}
+
+	tests := []struct {
+		name     string
+		seed     func(t *testing.T, p *CRDClientV1)
+		verb     string
+		resource string
+		call     func(p *CRDClientV1) error
+	}{
+		{
+			name:     "UpdateVolume update fails",
+			seed:     seedVolume,
+			verb:     "update",
+			resource: "tridentvolumes",
+			call:     func(p *CRDClientV1) error { return p.UpdateVolume(ctx(), newTestVolume("vol1")) },
+		},
+		{
+			name:     "DeleteVolumes delete fails",
+			seed:     seedVolume,
+			verb:     "delete",
+			resource: "tridentvolumes",
+			call:     func(p *CRDClientV1) error { return p.DeleteVolumes(ctx()) },
+		},
+		{
+			name: "UpdateVolumeTransaction update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddVolumeTransaction(ctx(),
+					&storage.VolumeTransaction{Config: newTestVolume("vol1").Config, Op: storage.AddVolume}),
+					"seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridenttransactions",
+			call: func(p *CRDClientV1) error {
+				return p.UpdateVolumeTransaction(ctx(),
+					&storage.VolumeTransaction{Config: newTestVolume("vol1").Config, Op: storage.AddVolume})
+			},
+		},
+		{
+			name: "UpdateStorageClass update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"})),
+					"seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentstorageclasses",
+			call: func(p *CRDClientV1) error {
+				return p.UpdateStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "gold"}))
+			},
+		},
+		{
+			name: "AddOrUpdateNode update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddOrUpdateNode(ctx(), &models.Node{Name: "node1"}), "seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentnodes",
+			call:     func(p *CRDClientV1) error { return p.AddOrUpdateNode(ctx(), &models.Node{Name: "node1"}) },
+		},
+		{
+			name:     "AddOrUpdateNode create fails",
+			seed:     func(*testing.T, *CRDClientV1) {},
+			verb:     "create",
+			resource: "tridentnodes",
+			call:     func(p *CRDClientV1) error { return p.AddOrUpdateNode(ctx(), &models.Node{Name: "node1"}) },
+		},
+		{
+			name: "UpdateVolumePublication update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddVolumePublication(ctx(),
+					&models.VolumePublication{Name: "pub1", VolumeName: "vol1", NodeName: "node1"}),
+					"seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentvolumepublications",
+			call: func(p *CRDClientV1) error {
+				return p.UpdateVolumePublication(ctx(),
+					&models.VolumePublication{Name: "pub1", VolumeName: "vol1", NodeName: "node1"})
+			},
+		},
+		{
+			name: "UpdateSnapshot update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddSnapshot(ctx(), newTestSnapshot("vol1", "snap1")), "seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentsnapshots",
+			call:     func(p *CRDClientV1) error { return p.UpdateSnapshot(ctx(), newTestSnapshot("vol1", "snap1")) },
+		},
+		{
+			name: "DeleteSnapshots delete fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.AddSnapshot(ctx(), newTestSnapshot("vol1", "snap1")), "seeding must succeed")
+			},
+			verb:     "delete",
+			resource: "tridentsnapshots",
+			call:     func(p *CRDClientV1) error { return p.DeleteSnapshots(ctx()) },
+		},
+		{
+			name:     "UpsertBucket create fails",
+			seed:     func(*testing.T, *CRDClientV1) {},
+			verb:     "create",
+			resource: "tridentbuckets",
+			call: func(p *CRDClientV1) error {
+				return p.UpsertBucket(ctx(), &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-a"})
+			},
+		},
+		{
+			name: "UpsertBucket update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.UpsertBucket(ctx(), &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-a"}),
+					"seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentbuckets",
+			call: func(p *CRDClientV1) error {
+				return p.UpsertBucket(ctx(), &object.Bucket{Name: "bucket-a", StoreUUID: "uuid-b"})
+			},
+		},
+		{
+			name:     "UpsertBucketAccess create fails",
+			seed:     func(*testing.T, *CRDClientV1) {},
+			verb:     "create",
+			resource: "tridentbucketaccesses",
+			call: func(p *CRDClientV1) error {
+				return p.UpsertBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"})
+			},
+		},
+		{
+			name: "UpsertBucketAccess update fails",
+			seed: func(t *testing.T, p *CRDClientV1) {
+				require.NoError(t, p.UpsertBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"}),
+					"seeding must succeed")
+			},
+			verb:     "update",
+			resource: "tridentbucketaccesses",
+			call: func(p *CRDClientV1) error {
+				return p.UpsertBucketAccess(ctx(), &object.BucketAccess{Name: "access-a"})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			tc.seed(t, p)
+			failCRDCalls(p, tc.verb, tc.resource, 0, apiErr)
+
+			assert.ErrorIs(t, tc.call(p), apiErr, "the failing secondary call's error must be returned")
+		})
+	}
+}
+
+// TestCRDClientV1_MalformedResources pins that a CR whose stored spec is not valid JSON makes the getters fail
+// with the decode error.
+func TestCRDClientV1_MalformedResources(t *testing.T) {
+	badJSON := runtime.RawExtension{Raw: []byte(`{"bad"`)}
+	assertSyntaxErr := func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+		var syntaxErr *json.SyntaxError
+		return assert.ErrorAs(t, err, &syntaxErr, msgAndArgs...)
+	}
+	badVolume := &netappv1.TridentVolume{ObjectMeta: metav1.ObjectMeta{Name: "vol1"}, Config: badJSON}
+
+	tests := []struct {
+		name      string
+		seed      func(p *CRDClientV1) error
+		call      func(p *CRDClientV1) error
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "GetVolume",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentVolumes(p.namespace).Create(ctx(), badVolume,
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetVolume(ctx(), "vol1"); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetVolumes",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentVolumes(p.namespace).Create(ctx(), badVolume,
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetVolumes(ctx()); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetVolumeTransactions",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentTransactions(p.namespace).Create(ctx(),
+					&netappv1.TridentTransaction{ObjectMeta: metav1.ObjectMeta{Name: "vol1"}, Transaction: badJSON},
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetVolumeTransactions(ctx()); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetVolumeTransaction",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentTransactions(p.namespace).Create(ctx(),
+					&netappv1.TridentTransaction{ObjectMeta: metav1.ObjectMeta{Name: "vol1"}, Transaction: badJSON},
+					metav1.CreateOptions{})
+				return err
+			},
+			call: func(p *CRDClientV1) error {
+				_, err := p.GetVolumeTransaction(ctx(),
+					&storage.VolumeTransaction{Config: newTestVolume("vol1").Config})
+				return err
+			},
+			assertErr: errContains("error parsing volumeTransaction"),
+		},
+		{
+			name: "GetStorageClass",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentStorageClasses(p.namespace).Create(ctx(),
+					&netappv1.TridentStorageClass{ObjectMeta: metav1.ObjectMeta{Name: "gold"}, Spec: badJSON},
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetStorageClass(ctx(), "gold"); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetStorageClasses",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentStorageClasses(p.namespace).Create(ctx(),
+					&netappv1.TridentStorageClass{ObjectMeta: metav1.ObjectMeta{Name: "gold"}, Spec: badJSON},
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetStorageClasses(ctx()); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetSnapshot",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentSnapshots(p.namespace).Create(ctx(),
+					&netappv1.TridentSnapshot{
+						ObjectMeta: metav1.ObjectMeta{Name: netappv1.NameFix(storage.MakeSnapshotID("vol1", "snap1"))},
+						Spec:       badJSON,
+					}, metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetSnapshot(ctx(), "vol1", "snap1"); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetSnapshots",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentSnapshots(p.namespace).Create(ctx(),
+					&netappv1.TridentSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "snap1"}, Spec: badJSON},
+					metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetSnapshots(ctx()); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetBackend",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentBackends(p.namespace).Create(ctx(),
+					&netappv1.TridentBackend{
+						ObjectMeta: metav1.ObjectMeta{Name: "tbe-1"}, BackendName: "backend1", Config: badJSON,
+					}, metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetBackend(ctx(), "backend1"); return err },
+			assertErr: assertSyntaxErr,
+		},
+		{
+			name: "GetBackends",
+			seed: func(p *CRDClientV1) error {
+				_, err := p.crdClient.TridentV1().TridentBackends(p.namespace).Create(ctx(),
+					&netappv1.TridentBackend{
+						ObjectMeta: metav1.ObjectMeta{Name: "tbe-1"}, BackendName: "backend1", Config: badJSON,
+					}, metav1.CreateOptions{})
+				return err
+			},
+			call:      func(p *CRDClientV1) error { _, err := p.GetBackends(ctx()); return err },
+			assertErr: assertSyntaxErr,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			require.NoError(t, tc.seed(p), "seeding the malformed CR must succeed")
+
+			tc.assertErr(t, tc.call(p), "a malformed CR spec must fail with the decode error")
+		})
+	}
+}
+
+// TestCRDClientV1_ListsSkipDeletingResources pins that every list skips a CR that is being deleted and returns the
+// live ones, and that a single transaction being deleted reads as absent.
+func TestCRDClientV1_ListsSkipDeletingResources(t *testing.T) {
+	deleting := func(name string) metav1.ObjectMeta {
+		now := metav1.Now()
+		return metav1.ObjectMeta{Name: name, DeletionTimestamp: &now, Finalizers: netappv1.GetTridentFinalizers()}
+	}
+	txnFor := func(name string) *storage.VolumeTransaction {
+		return &storage.VolumeTransaction{Config: newTestVolume(name).Config, Op: storage.AddVolume}
+	}
+
+	tests := []struct {
+		name string
+		seed func(p *CRDClientV1) error
+		list func(p *CRDClientV1) ([]string, error)
+	}{
+		{
+			name: "GetNodes",
+			seed: func(p *CRDClientV1) error {
+				if err := p.AddOrUpdateNode(ctx(), &models.Node{Name: "live"}); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentNodes(p.namespace).Create(ctx(),
+					&netappv1.TridentNode{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				nodes, err := p.GetNodes(ctx())
+				names := make([]string, 0, len(nodes))
+				for _, n := range nodes {
+					names = append(names, n.Name)
+				}
+				return names, err
+			},
+		},
+		{
+			name: "GetVolumeTransactions",
+			seed: func(p *CRDClientV1) error {
+				if err := p.AddVolumeTransaction(ctx(), txnFor("live")); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentTransactions(p.namespace).Create(ctx(),
+					&netappv1.TridentTransaction{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				txns, err := p.GetVolumeTransactions(ctx())
+				names := make([]string, 0, len(txns))
+				for _, txn := range txns {
+					names = append(names, txn.Name())
+				}
+				return names, err
+			},
+		},
+		{
+			name: "GetStorageClasses",
+			seed: func(p *CRDClientV1) error {
+				if err := p.AddStorageClass(ctx(), storageclass.New(&storageclass.Config{Name: "live"})); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentStorageClasses(p.namespace).Create(ctx(),
+					&netappv1.TridentStorageClass{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				classes, err := p.GetStorageClasses(ctx())
+				names := make([]string, 0, len(classes))
+				for _, c := range classes {
+					names = append(names, c.Config.Name)
+				}
+				return names, err
+			},
+		},
+		{
+			name: "GetVolumePublications",
+			seed: func(p *CRDClientV1) error {
+				pub := &models.VolumePublication{Name: "live", VolumeName: "vol1", NodeName: "node1"}
+				if err := p.AddVolumePublication(ctx(), pub); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentVolumePublications(p.namespace).Create(ctx(),
+					&netappv1.TridentVolumePublication{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				pubs, err := p.GetVolumePublications(ctx())
+				names := make([]string, 0, len(pubs))
+				for _, pub := range pubs {
+					names = append(names, pub.Name)
+				}
+				return names, err
+			},
+		},
+		{
+			name: "GetBuckets",
+			seed: func(p *CRDClientV1) error {
+				if err := p.UpsertBucket(ctx(), &object.Bucket{Name: "live", StoreUUID: "uuid-1"}); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentBuckets(p.namespace).Create(ctx(),
+					&netappv1.TridentBucket{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				buckets, err := p.GetBuckets(ctx())
+				names := make([]string, 0, len(buckets))
+				for _, b := range buckets {
+					names = append(names, b.Name)
+				}
+				return names, err
+			},
+		},
+		{
+			name: "GetBucketAccesses",
+			seed: func(p *CRDClientV1) error {
+				access := &object.BucketAccess{Name: "live", StoreUUID: "uuid-1"}
+				if err := p.UpsertBucketAccess(ctx(), access); err != nil {
+					return err
+				}
+				_, err := p.crdClient.TridentV1().TridentBucketAccesses(p.namespace).Create(ctx(),
+					&netappv1.TridentBucketAccess{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+				return err
+			},
+			list: func(p *CRDClientV1) ([]string, error) {
+				accesses, err := p.GetBucketAccesses(ctx())
+				names := make([]string, 0, len(accesses))
+				for _, a := range accesses {
+					names = append(names, a.Name)
+				}
+				return names, err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			require.NoError(t, tc.seed(p), "seeding a live and a deleting CR must succeed")
+
+			names, err := tc.list(p)
+
+			require.NoError(t, err, "listing must not fail")
+			assert.Equal(t, []string{"live"}, names, "only the live CR may be listed")
+		})
+	}
+
+	t.Run("GetVolumeTransaction", func(t *testing.T) {
+		p, _ := GetTestKubernetesClient()
+		_, err := p.crdClient.TridentV1().TridentTransactions(p.namespace).Create(ctx(),
+			&netappv1.TridentTransaction{ObjectMeta: deleting("gone")}, metav1.CreateOptions{})
+		require.NoError(t, err, "seeding the deleting transaction must succeed")
+
+		txn, err := p.GetVolumeTransaction(ctx(), txnFor("gone"))
+
+		assert.NoError(t, err, "a transaction being deleted must not be an error")
+		assert.Nil(t, txn, "a transaction being deleted must read as absent")
+	})
+}
+
+// TestCRDClientV1_GetBackendSecret pins that a failed existence check or get is returned, a missing secret yields
+// nil, and Data and StringData are merged with lower-cased keys.
+func TestCRDClientV1_GetBackendSecret(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name      string
+		setup     func(m *mockk8sclient.MockKubernetesClient)
+		expected  map[string]string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "check fails",
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("tbe-1").Return(false, apiErr).Times(1)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "secret missing",
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("tbe-1").Return(false, nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "get fails",
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("tbe-1").Return(true, nil).Times(1)
+				m.EXPECT().GetSecret("tbe-1").Return(nil, apiErr).Times(1)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "data and string data merged with lowercase keys",
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("tbe-1").Return(true, nil).Times(1)
+				m.EXPECT().GetSecret("tbe-1").Return(&corev1.Secret{
+					Data:       map[string][]byte{"Username": []byte("admin")},
+					StringData: map[string]string{"PASSWORD": "secret"},
+				}, nil).Times(1)
+			},
+			expected:  map[string]string{"username": "admin", "password": "secret"},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, mockK8s := newTestCRDClientWithMockK8s(t)
+			tc.setup(mockK8s)
+
+			secretMap, err := p.GetBackendSecret(ctx(), "tbe-1")
+
+			tc.assertErr(t, err, "only a failed secret check or get may fail")
+			assert.Equal(t, tc.expected, secretMap, "the secret must be returned with lower-cased keys, or nil")
+		})
+	}
+}
+
+// testBackendSecretNamespace is the namespace of the backend secret GetSecret returns, so an UpdateSecret matcher
+// can tell the fetched secret apart from a newly made one.
+const testBackendSecretNamespace = "trident"
+
+// backendSecretFor matches a CreateSecret/UpdateSecret argument named secretName in namespace that carries exactly
+// the test backend's sensitive fields.
+func backendSecretFor(secretName, namespace string) gomock.Matcher {
+	wantData := map[string]string{"Username": "admin", "Password": "netapp", "ClientPrivateKey": ""}
+	return gomock.Cond(func(secret *corev1.Secret) bool {
+		return secret != nil && secret.Name == secretName && secret.Namespace == namespace &&
+			reflect.DeepEqual(wantData, secret.StringData)
+	})
+}
+
+// TestCRDClientV1_AddBackend_SecretHandling pins that AddBackend returns secret check, stale secret delete,
+// backend create and secret create failures, and that a secret create failure deletes the new backend CR.
+func TestCRDClientV1_AddBackend_SecretHandling(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name           string
+		setup          func(t *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string)
+		expectErr      error
+		expectBackends int
+		expectDeleting bool
+	}{
+		{
+			name: "secret check fails",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, apiErr).Times(1)
+			},
+			expectErr: apiErr,
+		},
+		{
+			name: "stale secret delete fails",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().DeleteSecretDefault(secretName).Return(apiErr).Times(1)
+			},
+			expectErr: apiErr,
+		},
+		{
+			name: "backend create fails",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
+				failCRDCalls(p, "create", "tridentbackends", 0, apiErr)
+			},
+			expectErr: apiErr,
+		},
+		{
+			name: "secret create fails and backend is rolled back",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().DeleteSecretDefault(secretName).Return(nil).Times(1)
+				m.EXPECT().CreateSecret(backendSecretFor(secretName, p.namespace)).Return(nil, apiErr).Times(1)
+			},
+			expectErr:      apiErr,
+			expectBackends: 1,
+			expectDeleting: true,
+		},
+		{
+			name: "secret create fails and backend rollback fails",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
+				m.EXPECT().CreateSecret(backendSecretFor(secretName, p.namespace)).Return(nil, apiErr).Times(1)
+				failCRDCalls(p, "delete", "tridentbackends", 0, fmt.Errorf("delete failed"))
+			},
+			expectErr:      apiErr,
+			expectBackends: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, mockK8s := newTestCRDClientWithMockK8s(t)
+			backend := newTestNASBackend("backend1", nil)
+			tc.setup(t, p, mockK8s, "tbe-"+backend.BackendUUID())
+
+			err := p.AddBackend(ctx(), backend)
+
+			assert.ErrorIs(t, err, tc.expectErr, "the failing call's error must be returned")
+			list, listErr := p.crdClient.TridentV1().TridentBackends(p.namespace).List(ctx(), metav1.ListOptions{})
+			require.NoError(t, listErr, "listing backend CRs must succeed")
+			require.Len(t, list.Items, tc.expectBackends, "only a backend CR whose rollback was attempted may remain")
+			if tc.expectBackends > 0 {
+				assert.Equal(t, tc.expectDeleting, list.Items[0].DeletionTimestamp != nil,
+					"a rolled back backend CR must be marked for deletion")
+			}
+		})
+	}
+}
+
+// TestCRDClientV1_AddBackend_AlreadyExists pins that adding a backend whose name is already persisted fails.
+func TestCRDClientV1_AddBackend_AlreadyExists(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+	backend := newTestNASBackend("backend1", nil)
+	require.NoError(t, p.AddBackend(ctx(), backend), "the first AddBackend must succeed")
+
+	assert.ErrorContains(t, p.AddBackend(ctx(), backend), "backend backend1 already exists",
+		"a second AddBackend with the same name must be rejected")
+}
+
+// TestCRDClientV1_GetBackend_Credentials pins that GetBackend skips the secret lookup for a non-Kubernetes
+// credential store, returns the backend when the user secret is missing and returns a failed secret check.
+func TestCRDClientV1_GetBackend_Credentials(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name        string
+		credentials map[string]string
+		setup       func(m *mockk8sclient.MockKubernetesClient)
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name: "non-kubernetes secret store skips secret lookup",
+			credentials: map[string]string{
+				drivers.KeyName: "arn:aws:secret", drivers.KeyType: string(drivers.CredentialStoreAWSARN),
+			},
+			setup:     func(*mockk8sclient.MockKubernetesClient) {},
+			assertErr: assert.NoError,
+		},
+		{
+			name:        "user secret missing returns backend unmodified",
+			credentials: map[string]string{drivers.KeyName: "user-secret"},
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("user-secret").Return(false, nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:        "user secret check fails",
+			credentials: map[string]string{drivers.KeyName: "user-secret"},
+			setup: func(m *mockk8sclient.MockKubernetesClient) {
+				m.EXPECT().CheckSecretExists("user-secret").Return(false, apiErr).Times(1)
+			},
+			assertErr: errIs(apiErr),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			require.NoError(t, p.AddBackend(ctx(), newTestNASBackend("backend1", tc.credentials)),
+				"seeding the backend must succeed")
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(mockK8s)
+
+			backend, err := p.GetBackend(ctx(), "backend1")
+
+			if !tc.assertErr(t, err, "only a failed user secret check may fail") || err != nil {
+				assert.Nil(t, backend, "a failed lookup must not return a backend")
+				return
+			}
+			assert.Equal(t, "backend1", backend.Name, "the persisted backend must be returned")
+		})
+	}
+}
+
+// TestCRDClientV1_AddSecretToBackend pins that an invalid credentials field is refused before any secret lookup, and
+// that a CHAP backend gets its CHAP secrets from the backend secret, or fails naming the missing field without
+// echoing any secret value.
+func TestCRDClientV1_AddSecretToBackend(t *testing.T) {
+	const (
+		password        = "netapp-password"
+		initiatorSecret = "chap-initiator-secret"
+		targetSecret    = "chap-target-secret"
+	)
+	chapData := func(withInitiatorSecret bool) map[string][]byte {
+		data := map[string][]byte{
+			"username": []byte("admin"), "password": []byte(password), "chapusername": []byte("chap-user"),
+			"chaptargetusername": []byte("chap-target"), "chaptargetinitiatorsecret": []byte(targetSecret),
+		}
+		if withInitiatorSecret {
+			data["chapinitiatorsecret"] = []byte(initiatorSecret)
+		}
+		return data
+	}
+
+	tests := []struct {
+		name        string
+		credentials map[string]string
+		secretData  map[string][]byte
+		assertErr   assert.ErrorAssertionFunc
+		wantCHAP    string
+	}{
+		{
+			name:        "invalid credentials field",
+			credentials: map[string]string{drivers.KeyName: "user-secret", "bogus": "value"},
+			assertErr:   errContains("credentials field contains invalid fields"),
+		},
+		{
+			name:       "CHAP secret missing a field",
+			secretData: chapData(false),
+			assertErr:  errContains("ChapInitiatorSecret field missing from backend secrets"),
+		},
+		{
+			name:       "CHAP secrets injected",
+			secretData: chapData(true),
+			assertErr:  assert.NoError,
+			wantCHAP:   initiatorSecret,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, mockK8s := newTestCRDClientWithMockK8s(t)
+			backend := newTestNASBackend("backend1", tc.credentials)
+			backend.Driver().(*ontap.NASStorageDriver).Config.UseCHAP = true
+			persistent := backend.ConstructPersistent(ctx())
+			secretName := "tbe-" + backend.BackendUUID()
+			if tc.secretData != nil {
+				mockK8s.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				mockK8s.EXPECT().GetSecret(secretName).Return(&corev1.Secret{Data: tc.secretData}, nil).Times(1)
+			}
+
+			got, err := p.addSecretToBackend(ctx(), persistent)
+
+			if !tc.assertErr(t, err, "only an invalid credentials field or an incomplete CHAP secret may fail") ||
+				err != nil {
+				assert.Nil(t, got, "a failed injection must not return a backend")
+				for _, secret := range []string{password, initiatorSecret, targetSecret} {
+					assert.NotContains(t, err.Error(), secret, "the error must not echo a secret value")
+				}
+				return
+			}
+			assert.Equal(t, tc.wantCHAP, got.Config.OntapConfig.ChapInitiatorSecret,
+				"the CHAP initiator secret must come from the backend secret")
+			assert.Equal(t, targetSecret, got.Config.OntapConfig.ChapTargetInitiatorSecret,
+				"the CHAP target secret must come from the backend secret")
+			assert.Equal(t, password, got.Config.OntapConfig.Password, "the password must come from the backend secret")
+		})
+	}
+}
+
+// TestCRDClientV1_GetBackend_NotFound pins that GetBackend reports KeyNotFound with no backends and with only
+// other backends persisted.
+func TestCRDClientV1_GetBackend_NotFound(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+
+	_, err := p.GetBackend(ctx(), "backend1")
+	assert.True(t, MatchKeyNotFoundErr(err), "an empty store must report KeyNotFound")
+
+	require.NoError(t, p.AddBackend(ctx(), newTestNASBackend("backend1", nil)), "seeding the backend must succeed")
+	_, err = p.GetBackend(ctx(), "backend2")
+	assert.True(t, MatchKeyNotFoundErr(err), "a different backend name must report KeyNotFound")
+}
+
+// TestCRDClientV1_UpdateBackend_SecretHandling pins that UpdateBackend returns backend update and secret check
+// failures, creates a missing secret, updates an existing one and deletes the Trident secret when the backend
+// switches to the credentials field. Rows where a secret create/get/update fails are left out: the product returns
+// nil there (crdv1.go:579 returns err instead of secretError).
+func TestCRDClientV1_UpdateBackend_SecretHandling(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name        string
+		credentials map[string]string
+		setup       func(t *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string)
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name: "backend update fails",
+			setup: func(_ *testing.T, p *CRDClientV1, _ *mockk8sclient.MockKubernetesClient, _ string) {
+				failCRDCalls(p, "update", "tridentbackends", 0, apiErr)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "secret check fails",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, apiErr).Times(1)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "missing secret is created",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
+				m.EXPECT().CreateSecret(backendSecretFor(secretName, p.namespace)).
+					Return(&corev1.Secret{}, nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "existing secret is updated",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
+				}, nil).Times(1)
+				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
+					Return(&corev1.Secret{}, nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name:        "switch to credentials field deletes trident secret",
+			credentials: map[string]string{drivers.KeyName: "user-secret"},
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().DeleteSecretDefault(secretName).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(t, p, mockK8s, "tbe-"+backend.BackendUUID())
+			if tc.credentials != nil {
+				backend.Driver().(*ontap.NASStorageDriver).Config.Credentials = tc.credentials
+			}
+
+			err := p.UpdateBackend(ctx(), backend)
+
+			tc.assertErr(t, err, "only a failed backend update or secret check may fail")
+		})
+	}
+}
+
+// TestCRDClientV1_UpdateBackend_ConversionErrors pins that an invalid credentials field or a driver config that
+// cannot be marshalled fails UpdateBackend before any secret is touched, leaving the backend CR unchanged.
+func TestCRDClientV1_UpdateBackend_ConversionErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		change    func(d *ontap.NASStorageDriver)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "invalid credentials field",
+			change: func(d *ontap.NASStorageDriver) {
+				d.Config.Credentials = map[string]string{drivers.KeyName: "user-secret", "bogus": "value"}
+			},
+			assertErr: errContains("credentials field contains invalid fields"),
+		},
+		{
+			name: "config cannot be marshalled",
+			change: func(d *ontap.NASStorageDriver) {
+				d.Config.StoragePrefixRaw = json.RawMessage("{")
+			},
+			assertErr: errContains("error calling MarshalJSON"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			before, err := p.getBackendCRD(ctx(), "backend1")
+			require.NoError(t, err, "the seeded backend CR must be found")
+			p.k8sClient = mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			tc.change(backend.Driver().(*ontap.NASStorageDriver))
+
+			err = p.UpdateBackend(ctx(), backend)
+
+			tc.assertErr(t, err, "the conversion error must be returned")
+			after, getErr := p.getBackendCRD(ctx(), "backend1")
+			require.NoError(t, getErr, "the backend CR must still exist")
+			assert.Equal(t, before.Config.Raw, after.Config.Raw, "a failed update must not change the backend CR")
+		})
+	}
+}
+
+// SUSPECTED BUG: updateBackendPersistent returns the shadowed, nil err instead of secretError.
+// Expected: UpdateBackend returns the secret create, get or update error after restoring the CR.
+// Today: the CR is rolled back but UpdateBackend returns nil, so the new credentials look stored.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestCRDClientV1_UpdateBackend_SuspectedBug_SecretFailureIsReturned(t *testing.T) {
+// 	apiErr := fmt.Errorf("secret api unavailable")
+//
+// 	tests := []struct {
+// 		name  string
+// 		setup func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string)
+// 	}{
+// 		{
+// 			name: "secret create fails",
+// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string) {
+// 				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
+// 				m.EXPECT().CreateSecret(backendSecretFor(secretName, namespace)).
+// 					Return(nil, apiErr).Times(1)
+// 			},
+// 		},
+// 		{
+// 			name: "secret get fails",
+// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
+// 				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+// 				m.EXPECT().GetSecret(secretName).Return(nil, apiErr).Times(1)
+// 			},
+// 		},
+// 		{
+// 			name: "secret update fails",
+// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
+// 				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+// 				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
+// 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
+// 				}, nil).Times(1)
+// 				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
+// 					Return(nil, apiErr).Times(1)
+// 			},
+// 		},
+// 	}
+//
+// 	for _, tc := range tests {
+// 		t.Run(tc.name, func(t *testing.T) {
+// 			p, _ := GetTestKubernetesClient()
+// 			backend := newTestNASBackend("backend1", nil)
+// 			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+// 			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+// 			p.k8sClient = mockK8s
+// 			tc.setup(mockK8s, "tbe-"+backend.BackendUUID(), p.namespace)
+// 			backend.SetState(storage.Offline)
+//
+// 			err := p.UpdateBackend(ctx(), backend)
+//
+// 			assert.ErrorIs(t, err, apiErr, "the secret failure must be returned")
+// 			after, getErr := p.getBackendCRD(ctx(), "backend1")
+// 			require.NoError(t, getErr, "the backend CR must still exist")
+// 			assert.Equal(t, string(storage.Online), after.State, "the backend CR must be restored after the failure")
+// 		})
+// 	}
+// }
+
+// TestCRDClientV1_UpdateBackend_NotFound pins that updating a backend that was never persisted reports KeyNotFound.
+func TestCRDClientV1_UpdateBackend_NotFound(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+
+	err := p.UpdateBackend(ctx(), newTestNASBackend("backend1", nil))
+
+	assert.True(t, MatchKeyNotFoundErr(err), "updating a missing backend must report KeyNotFound")
+}
+
+// TestCRDClientV1_DeleteBackend_Errors pins that DeleteBackend deletes the Trident secret even when the backend CR
+// is missing, ignores a missing secret, returns secret and backend delete failures and combines a finalizer removal
+// failure with the secret error. A finalizer lookup failure is left out: the product drops it when nothing else
+// failed (crdv1.go:637-642).
+func TestCRDClientV1_DeleteBackend_Errors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name      string
+		seed      bool
+		setup     func(p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string)
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name: "missing backend still deletes secret",
+			setup: func(_ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().DeleteSecretDefault(secretName).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "secret not found is ignored",
+			seed: true,
+			setup: func(_ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().DeleteSecretDefault(secretName).
+					Return(errors.NewNotFound(corev1.Resource("secret"), secretName)).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "secret delete fails",
+			seed: true,
+			setup: func(_ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().DeleteSecretDefault(secretName).Return(apiErr).Times(1)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "backend delete fails",
+			seed: true,
+			setup: func(p *CRDClientV1, _ *mockk8sclient.MockKubernetesClient, _ string) {
+				failCRDCalls(p, "delete", "tridentbackends", 0, apiErr)
+			},
+			assertErr: errIs(apiErr),
+		},
+		{
+			name: "finalizer removal failure is combined with secret error",
+			seed: true,
+			setup: func(p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				failCRDCalls(p, "delete", "tridentbackends", 0, nil)
+				failCRDCalls(p, "update", "tridentbackends", 0, fmt.Errorf("update failed"))
+				m.EXPECT().DeleteSecretDefault(secretName).Return(apiErr).Times(1)
+			},
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...interface{}) bool {
+				return assert.ErrorContains(t, err, "unable to remove backend finalizer: update failed",
+					msgAndArgs...) &&
+					assert.ErrorContains(t, err, "api unavailable", msgAndArgs...)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			if tc.seed {
+				require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			}
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(p, mockK8s, "tbe-"+backend.BackendUUID())
+
+			err := p.DeleteBackend(ctx(), backend)
+
+			tc.assertErr(t, err, "DeleteBackend must return every secret, delete and finalizer failure")
+		})
+	}
+}
+
+// TestCRDClientV1_DeleteBackend_FinalizerLookupFailure pins that a failed finalizer lookup after the backend CR is
+// deleted is combined with the secret delete failure.
+func TestCRDClientV1_DeleteBackend_FinalizerLookupFailure(t *testing.T) {
+	secretErr := fmt.Errorf("secret api unavailable")
+	listErr := fmt.Errorf("list failed")
+	p, _ := GetTestKubernetesClient()
+	backend := newTestNASBackend("backend1", nil)
+	require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+	p.k8sClient = mockK8s
+	failCRDCalls(p, "list", "tridentbackends", 2, listErr)
+	mockK8s.EXPECT().DeleteSecretDefault("tbe-" + backend.BackendUUID()).Return(secretErr).Times(1)
+
+	err := p.DeleteBackend(ctx(), backend)
+
+	assert.ErrorContains(t, err, "unable to remove backend finalizer: list failed",
+		"the finalizer lookup failure must be reported")
+	assert.ErrorContains(t, err, "secret api unavailable", "the secret delete failure must be reported")
+}
+
+// SUSPECTED BUG: DeleteBackend drops a finalizer removal failure when nothing else failed.
+// Expected: the deferred handler returns the finalizer error, which it already formats, so a stuck CR is reported.
+// Today: DeleteBackend returns nil and the backend CR stays terminating with the Trident finalizer.
+// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
+//
+// func TestCRDClientV1_DeleteBackend_SuspectedBug_FinalizerFailureIsReturned(t *testing.T) {
+// 	p, _ := GetTestKubernetesClient()
+// 	backend := newTestNASBackend("backend1", nil)
+// 	require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+// 	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+// 	p.k8sClient = mockK8s
+// 	failCRDCalls(p, "delete", "tridentbackends", 0, nil)
+// 	failCRDCalls(p, "update", "tridentbackends", 0, fmt.Errorf("update failed"))
+// 	mockK8s.EXPECT().DeleteSecretDefault("tbe-"+backend.BackendUUID()).Return(nil).Times(1)
+//
+// 	err := p.DeleteBackend(ctx(), backend)
+//
+// 	assert.ErrorContains(t, err, "unable to remove backend finalizer: update failed",
+// 		"a finalizer removal failure must be returned so the backend is not left terminating unnoticed")
+// }
+
+// TestCRDClientV1_RemoveBackendFinalizer pins that a missing backend and a backend without finalizers need no
+// update, and that a failed lookup is returned.
+func TestCRDClientV1_RemoveBackendFinalizer(t *testing.T) {
+	listErr := fmt.Errorf("list failed")
+
+	tests := []struct {
+		name      string
+		seed      bool
+		strip     bool
+		failList  bool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "missing backend", assertErr: assert.NoError},
+		{name: "backend without finalizers", seed: true, strip: true, assertErr: assert.NoError},
+		{name: "lookup fails", seed: true, failList: true, assertErr: errIs(listErr)},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			if tc.seed {
+				require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			}
+			if tc.strip {
+				crd, err := p.getBackendCRD(ctx(), "backend1")
+				require.NoError(t, err, "the seeded backend CR must be found")
+				crd.RemoveTridentFinalizers()
+				_, err = p.crdClient.TridentV1().TridentBackends(p.namespace).Update(ctx(), crd, metav1.UpdateOptions{})
+				require.NoError(t, err, "stripping the finalizers must succeed")
+			}
+			if tc.failList {
+				failCRDCalls(p, "list", "tridentbackends", 0, listErr)
+			}
+			// Any update means the method changed a CR it should have left alone.
+			failCRDCalls(p, "update", "tridentbackends", 0, fmt.Errorf("unexpected update"))
+
+			err := p.removeBackendFinalizer(ctx(), backend)
+
+			tc.assertErr(t, err, "only a failed lookup may fail, and no update may be made")
+		})
+	}
+}
+
+// TestCRDClientV1_DeleteBackends_Errors pins that DeleteBackends returns a backend CR delete failure and a Trident
+// secret delete failure.
+func TestCRDClientV1_DeleteBackends_Errors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name  string
+		setup func(p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string)
+	}{
+		{
+			name: "backend delete fails",
+			setup: func(p *CRDClientV1, _ *mockk8sclient.MockKubernetesClient, _ string) {
+				failCRDCalls(p, "delete", "tridentbackends", 0, apiErr)
+			},
+		},
+		{
+			name: "secret delete fails",
+			setup: func(_ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().DeleteSecretDefault(secretName).Return(apiErr).Times(1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(p, mockK8s, "tbe-"+backend.BackendUUID())
+
+			assert.ErrorIs(t, p.DeleteBackends(ctx()), apiErr, "the failing delete's error must be returned")
+		})
+	}
+}
+
+// TestCRDClientV1_IsBackendDeleting pins that a failed lookup reports not deleting and a CR with a deletion
+// timestamp reports deleting.
+func TestCRDClientV1_IsBackendDeleting(t *testing.T) {
+	t.Run("list fails", func(t *testing.T) {
+		p, _ := GetTestKubernetesClient()
+		failCRDCalls(p, "list", "tridentbackends", 0, fmt.Errorf("api unavailable"))
+
+		assert.False(t, p.IsBackendDeleting(ctx(), newTestNASBackend("backend1", nil)),
+			"a failed lookup must not report the backend as deleting")
+	})
+
+	t.Run("deletion timestamp set", func(t *testing.T) {
+		p, _ := GetTestKubernetesClient()
+		now := metav1.Now()
+		_, err := p.crdClient.TridentV1().TridentBackends(p.namespace).Create(ctx(), &netappv1.TridentBackend{
+			ObjectMeta:  metav1.ObjectMeta{Name: "tbe-1", DeletionTimestamp: &now, Finalizers: []string{"trident"}},
+			BackendName: "backend1",
+		}, metav1.CreateOptions{})
+		require.NoError(t, err, "seeding the deleting backend CR must succeed")
+
+		assert.True(t, p.IsBackendDeleting(ctx(), newTestNASBackend("backend1", nil)),
+			"a backend CR with a deletion timestamp must report deleting")
+	})
+}
+
+// TestCRDClientV1_ReplaceBackendAndUpdateVolumes_Errors pins that ReplaceBackendAndUpdateVolumes uses the original
+// backend's tbe-<UUID> secret, returns secret get, backend update and secret update failures, restores the original
+// CR when the secret update fails, and deletes the Trident secret when the new backend uses the credentials field.
+func TestCRDClientV1_ReplaceBackendAndUpdateVolumes_Errors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+
+	tests := []struct {
+		name        string
+		credentials map[string]string
+		setup       func(t *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string)
+		assertErr   assert.ErrorAssertionFunc
+		// expectRestored is true when the CR must end with the original config, false when it keeps the new one.
+		// Nil skips the check.
+		expectRestored *bool
+	}{
+		{
+			name: "secret get fails",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().GetSecret(secretName).Return(nil, apiErr).Times(1)
+			},
+			assertErr:      errIs(apiErr),
+			expectRestored: new(true),
+		},
+		{
+			name: "backend update fails",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{}, nil).Times(1)
+				failCRDCalls(p, "update", "tridentbackends", 0, apiErr)
+			},
+			assertErr:      errIs(apiErr),
+			expectRestored: new(true),
+		},
+		{
+			name: "secret update fails and backend is rolled back",
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
+				}, nil).Times(1)
+				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
+					Return(nil, apiErr).Times(1)
+			},
+			assertErr:      errIs(apiErr),
+			expectRestored: new(true),
+		},
+		{
+			name: "secret update fails and rollback fails",
+			setup: func(_ *testing.T, p *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
+				}, nil).Times(1)
+				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
+					Return(nil, apiErr).Times(1)
+				failCRDCalls(p, "update", "tridentbackends", 2, apiErr)
+			},
+			assertErr:      errIs(apiErr),
+			expectRestored: new(false),
+		},
+		{
+			name:        "switch to credentials field deletes trident secret",
+			credentials: map[string]string{drivers.KeyName: "user-secret"},
+			setup: func(_ *testing.T, _ *CRDClientV1, m *mockk8sclient.MockKubernetesClient, secretName string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().DeleteSecretDefault(secretName).Return(nil).Times(1)
+			},
+			assertErr: assert.NoError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			origBackend := newTestNASBackend("backend1", nil)
+			require.NoError(t, p.AddBackend(ctx(), origBackend), "seeding the original backend must succeed")
+			before, err := p.getBackendCRD(ctx(), "backend1")
+			require.NoError(t, err, "the seeded backend CR must be readable")
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(t, p, mockK8s, "tbe-"+origBackend.BackendUUID())
+			newBackend := newTestNASBackend("backend1", tc.credentials)
+			newBackend.Driver().(*ontap.NASStorageDriver).Config.SVM = "svm2"
+
+			err = p.ReplaceBackendAndUpdateVolumes(ctx(), origBackend, newBackend)
+
+			tc.assertErr(t, err, "every secret and backend update failure must be returned")
+			if tc.expectRestored == nil {
+				return
+			}
+			after, getErr := p.getBackendCRD(ctx(), "backend1")
+			require.NoError(t, getErr, "the backend CR must still be readable")
+			if *tc.expectRestored {
+				assert.JSONEq(t, string(before.Config.Raw), string(after.Config.Raw),
+					"a failed replace must leave or restore the original backend config")
+			} else {
+				redacted, _, _, extractErr := newBackend.ConstructPersistent(ctx()).ExtractBackendSecrets(
+					"tbe-" + origBackend.BackendUUID())
+				require.NoError(t, extractErr, "redacting the new backend config must succeed")
+				expected := before.DeepCopy()
+				require.NoError(t, expected.Apply(ctx(), redacted), "applying the new backend config must succeed")
+				assert.JSONEq(t, string(expected.Config.Raw), string(after.Config.Raw),
+					"a failed rollback must leave the new redacted backend config in place")
+			}
+		})
+	}
+
+	t.Run("original backend missing", func(t *testing.T) {
+		p, _ := GetTestKubernetesClient()
+		backend := newTestNASBackend("backend1", nil)
+
+		assert.True(t, MatchKeyNotFoundErr(p.ReplaceBackendAndUpdateVolumes(ctx(), backend, backend)),
+			"replacing a backend that was never persisted must report KeyNotFound")
+	})
+
+	t.Run("original backend without UUID", func(t *testing.T) {
+		p, _ := GetTestKubernetesClient()
+		_, err := p.crdClient.TridentV1().TridentBackends(p.namespace).Create(ctx(), &netappv1.TridentBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "tbe-1"}, BackendName: "backend1",
+		}, metav1.CreateOptions{})
+		require.NoError(t, err, "seeding the backend CR without a UUID must succeed")
+		backend := newTestNASBackend("backend1", nil)
+
+		assert.ErrorContains(t, p.ReplaceBackendAndUpdateVolumes(ctx(), backend, backend), "does not have a UUID set",
+			"a persisted backend without a UUID must be rejected")
+	})
+}
+
+// TestCRDClientV1_ObjectStoreErrors pins that object store create, adopt, status update and delete failures are
+// returned, and that a store whose status update fails after create is removed again.
+func TestCRDClientV1_ObjectStoreErrors(t *testing.T) {
+	apiErr := fmt.Errorf("api unavailable")
+	newStore := func(t *testing.T) object.Store {
+		store, err := objectfake.NewObjectDriver(context.Background(),
+			[]byte(`{"user":"alice","password":"secret"}`),
+			[]byte(`{"objectStoreName":"store-a","endpoint":"https://localhost"}`))
+		require.NoError(t, err, "the fake object driver must build")
+		require.NoError(t, store.Initialize(context.Background()), "the fake object driver must initialize")
+		return store
+	}
+	failStatusUpdates := func(p *CRDClientV1) {
+		p.crdClient.(*Clientset).PrependReactor("update", "tridentobjectstores",
+			func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() == "status" {
+					return true, nil, apiErr
+				}
+				return false, nil, nil
+			})
+	}
+
+	tests := []struct {
+		name         string
+		seed         bool
+		setup        func(p *CRDClientV1)
+		call         func(t *testing.T, p *CRDClientV1) error
+		expectStores int
+	}{
+		{
+			name:  "create fails",
+			setup: func(p *CRDClientV1) { failCRDCalls(p, "create", "tridentobjectstores", 0, apiErr) },
+			call:  func(t *testing.T, p *CRDClientV1) error { return p.AddObjectStore(ctx(), newStore(t)) },
+		},
+		{
+			name:  "status update after create fails and store is removed",
+			setup: failStatusUpdates,
+			call:  func(t *testing.T, p *CRDClientV1) error { return p.AddObjectStore(ctx(), newStore(t)) },
+		},
+		{
+			name:         "adopting existing store fails to add finalizer",
+			seed:         true,
+			setup:        func(p *CRDClientV1) { failCRDCalls(p, "update", "tridentobjectstores", 0, apiErr) },
+			call:         func(t *testing.T, p *CRDClientV1) error { return p.AddObjectStore(ctx(), newStore(t)) },
+			expectStores: 1,
+		},
+		{
+			name:         "adopting existing store fails to update status",
+			seed:         true,
+			setup:        failStatusUpdates,
+			call:         func(t *testing.T, p *CRDClientV1) error { return p.AddObjectStore(ctx(), newStore(t)) },
+			expectStores: 1,
+		},
+		{
+			name:         "update status fails",
+			seed:         true,
+			setup:        failStatusUpdates,
+			call:         func(t *testing.T, p *CRDClientV1) error { return p.UpdateObjectStore(ctx(), newStore(t)) },
+			expectStores: 1,
+		},
+		{
+			name:         "finalizer removal on delete fails",
+			seed:         true,
+			setup:        func(p *CRDClientV1) { failCRDCalls(p, "update", "tridentobjectstores", 0, apiErr) },
+			call:         func(t *testing.T, p *CRDClientV1) error { return p.DeleteObjectStore(ctx(), newStore(t)) },
+			expectStores: 1,
+		},
+		{
+			name:         "delete fails",
+			seed:         true,
+			setup:        func(p *CRDClientV1) { failCRDCalls(p, "delete", "tridentobjectstores", 0, apiErr) },
+			call:         func(t *testing.T, p *CRDClientV1) error { return p.DeleteObjectStore(ctx(), newStore(t)) },
+			expectStores: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			if tc.seed {
+				require.NoError(t, p.AddObjectStore(ctx(), newStore(t)), "seeding the object store must succeed")
+			}
+			tc.setup(p)
+
+			assert.ErrorIs(t, tc.call(t, p), apiErr, "the failing call's error must be returned")
+			list, err := p.crdClient.TridentV1().TridentObjectStores(p.namespace).List(ctx(), metav1.ListOptions{})
+			require.NoError(t, err, "listing object store CRs must succeed")
+			assert.Len(t, list.Items, tc.expectStores, "a failed create must not leave a store; failed updates keep it")
+		})
+	}
+}
+
+// TestCRDClientV1_GetObjectStores_SecretHandling pins that a store whose secret is missing is skipped and a store
+// that cannot be rebuilt from its spec fails the whole listing.
+func TestCRDClientV1_GetObjectStores_SecretHandling(t *testing.T) {
+	tests := []struct {
+		name         string
+		createSecret bool
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{name: "store with missing secret is skipped", assertErr: assert.NoError},
+		{
+			name:         "store that cannot be reconstructed fails",
+			createSecret: true,
+			assertErr:    errContains("endpoint is required"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, kubeClient := GetTestKubernetesClient()
+			spec := []byte(`{"objectStoreDriver":"fake","objectStoreName":"store-a",` +
+				`"credentials":{"secretName":"store-a-creds"}}`)
+			store := &netappv1.TridentObjectStore{
+				ObjectMeta: metav1.ObjectMeta{Name: "store-a"},
+				Spec:       netappv1.TridentObjectStoreSpec{RawExtension: runtime.RawExtension{Raw: spec}},
+			}
+			_, err := p.crdClient.TridentV1().TridentObjectStores(p.namespace).Create(ctx(), store,
+				metav1.CreateOptions{})
+			require.NoError(t, err, "seeding the object store CR must succeed")
+			if tc.createSecret {
+				_, err = kubeClient.CreateSecret(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "store-a-creds"}})
+				require.NoError(t, err, "seeding the object store secret must succeed")
+			}
+
+			stores, err := p.GetObjectStores(ctx())
+
+			tc.assertErr(t, err, "only a store that cannot be rebuilt may fail the listing")
+			assert.Empty(t, stores, "neither a skipped nor a failed store may be returned")
+		})
+	}
+}
+
+// TestCRDClientV1_GetVolumeMoves_Empty pins that an empty store returns no volume moves and no error.
+func TestCRDClientV1_GetVolumeMoves_Empty(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+
+	moves, err := p.GetVolumeMoves(ctx())
+
+	assert.NoError(t, err, "listing volume moves in an empty store must succeed")
+	assert.Empty(t, moves, "an empty store has no volume moves")
 }

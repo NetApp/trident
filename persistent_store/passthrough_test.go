@@ -3,10 +3,15 @@
 package persistentstore
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/netapp/trident/config"
 	"github.com/netapp/trident/pkg/convert"
@@ -1049,5 +1054,203 @@ func TestPassthroughClient_GetAutogrowPolicies_MultipleCallsConsistent(t *testin
 		if len(policies) != 0 {
 			t.Errorf("Call %d: Expected empty slice but got %d policies", i+1, len(policies))
 		}
+	}
+}
+
+// TestPassthroughClient_Initialize pins that the passthrough store needs an existing config path, loads every
+// regular file in a directory while skipping subdirectories, and fails on a file it cannot convert.
+func TestPassthroughClient_Initialize(t *testing.T) {
+	backendJSON, err := getFakeBackend().ConstructPersistent(ctx()).MarshalConfig()
+	require.NoError(t, err, "the fake backend config must marshal")
+
+	tests := []struct {
+		name         string
+		path         func(t *testing.T) string
+		wantBackends int
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "empty path",
+			path:      func(*testing.T) string { return "" },
+			assertErr: errContains("config path must be specified"),
+		},
+		{
+			name:      "missing path",
+			path:      func(t *testing.T) string { return filepath.Join(t.TempDir(), "missing") },
+			assertErr: errContains("config path does not exist"),
+		},
+		{
+			name: "directory with a subdirectory",
+			path: func(t *testing.T) string {
+				dir := t.TempDir()
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "subdir"), 0o755), "the subdirectory must be created")
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "backend1"), []byte(backendJSON), 0o600),
+					"the backend file must be written")
+				return dir
+			},
+			wantBackends: 1,
+			assertErr:    assert.NoError,
+		},
+		{
+			name: "directory with an unknown driver",
+			path: func(t *testing.T) string {
+				dir := t.TempDir()
+				contents := []byte(`{"version":1,"storageDriverName":"not-a-driver"}`)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "backend1"), contents, 0o600),
+					"the backend file must be written")
+				return dir
+			},
+			assertErr: errContains("unknown storage driver: not-a-driver"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newPassthroughClient()
+
+			err := client.initialize(ctx(), tc.path(t))
+
+			tc.assertErr(t, err, "only a missing path or an unconvertible file may fail")
+			assert.Len(t, client.bootBackends, tc.wantBackends, "every regular config file must become a boot backend")
+			assert.NotEmpty(t, client.uuid, "the store must always get a UUID")
+		})
+	}
+}
+
+// TestPassthroughClient_UnmarshalConfig pins that each supported driver's config is wrapped under its persistent
+// config key, and that invalid YAML, a config that fails validation and an unknown driver are refused.
+func TestPassthroughClient_UnmarshalConfig(t *testing.T) {
+	configFor := func(driver string) string {
+		return `{"version":1,"storageDriverName":"` + driver + `"}`
+	}
+
+	tests := []struct {
+		name      string
+		contents  string
+		wantKey   string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "ontap-nas",
+			contents:  configFor(config.OntapNASStorageDriverName),
+			wantKey:   `"ontap_config":`,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "solidfire-san",
+			contents:  configFor(config.SolidfireSANStorageDriverName),
+			wantKey:   `"solidfire_config":`,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "azure-netapp-files",
+			contents:  configFor(config.AzureNASStorageDriverName),
+			wantKey:   `"azure_config":`,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "google-cloud-netapp-volumes",
+			contents:  configFor(config.GCNVNASStorageDriverName),
+			wantKey:   `"gcnv_config":`,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "fake",
+			contents:  configFor(config.FakeStorageDriverName),
+			wantKey:   `"fake_config":`,
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "YAML config",
+			contents:  "version: 1\nstorageDriverName: fake\n",
+			wantKey:   `"fake_config":`,
+			assertErr: assert.NoError,
+		},
+		{name: "invalid YAML", contents: "version: [1", assertErr: assert.Error},
+		{
+			name:      "fails validation",
+			contents:  `{"version":2,"storageDriverName":"fake"}`,
+			assertErr: errContains("input failed validation"),
+		},
+		{
+			name:      "unknown driver",
+			contents:  configFor("not-a-driver"),
+			assertErr: errContains("unknown storage driver: not-a-driver"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backendJSON, err := newPassthroughClient().unmarshalConfig(ctx(), []byte(tc.contents))
+
+			if !tc.assertErr(t, err, "only a supported, valid config may convert") || err != nil {
+				assert.Empty(t, backendJSON, "a refused config must not produce a backend")
+				return
+			}
+			assert.Contains(t, backendJSON, `"config":{`+tc.wantKey, "the config must sit under its driver key")
+			var backend storage.BackendPersistent
+			require.NoError(t, json.Unmarshal([]byte(backendJSON), &backend), "the backend JSON must be valid")
+			assert.Equal(t, storage.Online, backend.State, "a boot backend must start online")
+		})
+	}
+}
+
+// TestPassthroughClient_StoresNothing pins that the passthrough store accepts every write without storing it, reads
+// back nothing, and refuses ReplaceBackendAndUpdateVolumes as unsupported.
+func TestPassthroughClient_StoresNothing(t *testing.T) {
+	p := newPassthroughClient()
+	p.uuid = "passthrough-uuid"
+
+	pub := &models.VolumePublication{}
+	writes := map[string]func() error{
+		"UpdateVolumeTransaction": func() error { return p.UpdateVolumeTransaction(ctx(), getFakeVolumeTransaction()) },
+		"UpdateStorageClass":      func() error { return p.UpdateStorageClass(ctx(), getFakeStorageClass()) },
+		"AddVolumePublication":    func() error { return p.AddVolumePublication(ctx(), pub) },
+		"UpdateVolumePublication": func() error { return p.UpdateVolumePublication(ctx(), pub) },
+		"DeleteVolumePublication": func() error { return p.DeleteVolumePublication(ctx(), pub) },
+		"UpdateSnapshot":          func() error { return p.UpdateSnapshot(ctx(), getFakeSnapshot()) },
+		"AddGroupSnapshot":        func() error { return p.AddGroupSnapshot(ctx(), &storage.GroupSnapshot{}) },
+		"UpdateGroupSnapshot":     func() error { return p.UpdateGroupSnapshot(ctx(), &storage.GroupSnapshot{}) },
+		"DeleteGroupSnapshot":     func() error { return p.DeleteGroupSnapshot(ctx(), &storage.GroupSnapshot{}) },
+		"DeleteGroupSnapshots":    func() error { return p.DeleteGroupSnapshots(ctx()) },
+		"AddObjectStore":          func() error { return p.AddObjectStore(ctx(), nil) },
+		"UpdateObjectStore":       func() error { return p.UpdateObjectStore(ctx(), nil) },
+		"DeleteObjectStore":       func() error { return p.DeleteObjectStore(ctx(), nil) },
+		"UpsertBucket":            func() error { return p.UpsertBucket(ctx(), nil) },
+		"DeleteBucket":            func() error { return p.DeleteBucket(ctx(), nil) },
+		"UpsertBucketAccess":      func() error { return p.UpsertBucketAccess(ctx(), nil) },
+		"DeleteBucketAccess":      func() error { return p.DeleteBucketAccess(ctx(), nil) },
+	}
+	for name, write := range writes {
+		assert.NoError(t, write(), "%s must be accepted without storing anything", name)
+	}
+
+	uuid, err := p.GetTridentUUID(ctx())
+	assert.NoError(t, err, "the UUID lookup must not fail")
+	assert.Equal(t, "passthrough-uuid", uuid, "the store's own UUID must be returned")
+	secret, err := p.GetBackendSecret(ctx(), "tbe-secret")
+	assert.NoError(t, err, "the secret lookup must not fail")
+	assert.Nil(t, secret, "the passthrough store holds no backend secrets")
+	assert.False(t, p.IsBackendDeleting(ctx(), getFakeBackend()), "no backend is ever deleting")
+	moves, err := p.GetVolumeMoves(ctx())
+	assert.NoError(t, err, "listing volume moves must not fail")
+	assert.Empty(t, moves, "the passthrough store has no volume moves")
+	publication, err := p.GetVolumePublication(ctx(), "pub1")
+	assert.True(t, MatchKeyNotFoundErr(err), "a publication lookup must be KeyNotFound")
+	assert.Nil(t, publication, "no publication may be returned")
+	publications, err := p.GetVolumePublications(ctx())
+	assert.NoError(t, err, "listing publications must not fail")
+	assert.Empty(t, publications, "the passthrough store has no publications")
+	groupSnapshot, err := p.GetGroupSnapshot(ctx(), "group1")
+	assert.NoError(t, err, "a group snapshot lookup must not fail")
+	assert.Nil(t, groupSnapshot, "no group snapshot may be returned")
+	groupSnapshots, err := p.GetGroupSnapshots(ctx())
+	assert.NoError(t, err, "listing group snapshots must not fail")
+	assert.Empty(t, groupSnapshots, "the passthrough store has no group snapshots")
+
+	err = p.ReplaceBackendAndUpdateVolumes(ctx(), getFakeBackend(), getFakeBackend())
+	var storeErr *Error
+	if assert.ErrorAs(t, err, &storeErr, "replacing a backend must be a persistent store error") {
+		assert.Equal(t, NotSupported, storeErr.Message, "replacing a backend must be unsupported")
 	}
 }

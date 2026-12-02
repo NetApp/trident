@@ -1667,3 +1667,128 @@ func TestInMemoryClient_ObjectStoreCRUD(t *testing.T) {
 	err = client.UpdateObjectStore(ctx, store)
 	assert.Error(t, err)
 }
+
+// TestInMemoryClient_UpdateVolumeNodeConfig_NilNamesClear pins that a pointer to a nil passphrase list clears the
+// stored names to an empty list rather than leaving them or storing nil.
+func TestInMemoryClient_UpdateVolumeNodeConfig_NilNamesClear(t *testing.T) {
+	client := NewInMemoryClient()
+	volume := getTestVolume(getTestBackend())
+	volume.Config.LUKSPassphraseNames = []string{"a"}
+	require.NoError(t, client.AddVolume(testCtx(), volume), "seeding the volume must succeed")
+	var names []string
+
+	update := &models.NodeVolumeUpdate{LUKSPassphraseNames: &names}
+
+	err := client.UpdateVolumeNodeConfig(testCtx(), volume.Config.Name, update)
+
+	require.NoError(t, err, "clearing the passphrase names must succeed")
+	assert.Equal(t, []string{}, client.volumes[volume.Config.Name].Config.LUKSPassphraseNames,
+		"a nil passphrase list must clear the stored names to an empty list")
+}
+
+// TestInMemoryClient_GetVolumeMoves pins that a store with no volume moves returns an empty, non-nil list.
+func TestInMemoryClient_GetVolumeMoves(t *testing.T) {
+	moves, err := NewInMemoryClient().GetVolumeMoves(testCtx())
+
+	require.NoError(t, err, "listing volume moves must not fail")
+	assert.NotNil(t, moves, "the list must not be nil")
+	assert.Empty(t, moves, "a new store has no volume moves")
+}
+
+// TestInMemoryClient_ObjectNilInputs pins that every object store, bucket and bucket access write rejects a nil or
+// unnamed input without changing the store.
+func TestInMemoryClient_ObjectNilInputs(t *testing.T) {
+	tests := []struct {
+		name     string
+		call     func(c *InMemoryClient) error
+		fragment string
+	}{
+		{
+			"AddObjectStore",
+			func(c *InMemoryClient) error { return c.AddObjectStore(testCtx(), nil) },
+			"object store is nil",
+		},
+		{
+			"UpdateObjectStore",
+			func(c *InMemoryClient) error { return c.UpdateObjectStore(testCtx(), nil) },
+			"object store is nil",
+		},
+		{
+			"DeleteObjectStore",
+			func(c *InMemoryClient) error { return c.DeleteObjectStore(testCtx(), nil) },
+			"object store is nil",
+		},
+		{
+			"UpsertBucket nil",
+			func(c *InMemoryClient) error { return c.UpsertBucket(testCtx(), nil) },
+			"bucket name is required",
+		},
+		{
+			"UpsertBucket unnamed",
+			func(c *InMemoryClient) error { return c.UpsertBucket(testCtx(), &object.Bucket{}) },
+			"bucket name is required",
+		},
+		{"DeleteBucket", func(c *InMemoryClient) error { return c.DeleteBucket(testCtx(), nil) }, "bucket is nil"},
+		{
+			"UpsertBucketAccess nil",
+			func(c *InMemoryClient) error { return c.UpsertBucketAccess(testCtx(), nil) },
+			"bucket access name is required",
+		},
+		{
+			"DeleteBucketAccess",
+			func(c *InMemoryClient) error { return c.DeleteBucketAccess(testCtx(), nil) },
+			"bucket access is nil",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewInMemoryClient()
+
+			err := tc.call(client)
+
+			assert.ErrorContains(t, err, tc.fragment, "a nil or unnamed input must be rejected")
+			assert.Empty(t, client.objectStores, "a rejected write must not add an object store")
+			assert.Empty(t, client.buckets, "a rejected write must not add a bucket")
+			assert.Empty(t, client.bucketAccesses, "a rejected write must not add a bucket access")
+		})
+	}
+}
+
+// TestInMemoryClient_GetBucket pins that a persisted bucket is read back by name and a missing one is KeyNotFound.
+func TestInMemoryClient_GetBucket(t *testing.T) {
+	client := NewInMemoryClient()
+	require.NoError(t, client.UpsertBucket(testCtx(), &object.Bucket{Name: "bucket1", StoreUUID: "uuid-1"}),
+		"seeding the bucket must succeed")
+
+	got, err := client.GetBucket(testCtx(), "bucket1")
+	require.NoError(t, err, "a persisted bucket must be found")
+	assert.Equal(t, "uuid-1", got.StoreUUID, "the persisted bucket must be returned")
+
+	missing, err := client.GetBucket(testCtx(), "bucket2")
+	assert.True(t, MatchKeyNotFoundErr(err), "a missing bucket must be KeyNotFound")
+	assert.Nil(t, missing, "no bucket may be returned for a missing name")
+}
+
+// TestInMemoryClient_ObjectStoreRenameAndStaleName pins that an update finds a renamed store by UUID and maps the
+// new name, and that a name whose store is gone is KeyNotFound.
+func TestInMemoryClient_ObjectStoreRenameAndStaleName(t *testing.T) {
+	ctx := testCtx()
+	client := NewInMemoryClient()
+	store, err := objectfake.NewObjectDriver(ctx, []byte(`{"user":"alice","password":"secret"}`),
+		[]byte(`{"objectStoreName":"store1","endpoint":"https://localhost"}`))
+	require.NoError(t, err, "the fake object driver must build")
+	require.NoError(t, store.Initialize(ctx), "the fake object driver must initialize")
+	require.NoError(t, client.AddObjectStore(ctx, store), "seeding the store must succeed")
+
+	store.SetCommonConfig(object.CommonConfig{StoreName: "store1-renamed"})
+	require.NoError(t, client.UpdateObjectStore(ctx, store), "a renamed store must be found by UUID")
+
+	renamed, err := client.GetObjectStore(ctx, "store1-renamed")
+	require.NoError(t, err, "the store must be found under its new name")
+	assert.Equal(t, store.StoreUUID(), renamed.StoreUUID(), "the renamed store must keep its UUID")
+
+	delete(client.objectStores, store.StoreUUID())
+	_, err = client.GetObjectStore(ctx, "store1-renamed")
+	assert.True(t, MatchKeyNotFoundErr(err), "a name whose store is gone must be KeyNotFound")
+}
