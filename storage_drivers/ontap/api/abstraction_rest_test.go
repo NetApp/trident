@@ -6192,6 +6192,33 @@ func TestNVMeSubsystemGetByName(t *testing.T) {
 	}
 }
 
+func TestNVMeGetHostsOfSubsystem_SubsystemNotFound(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mock := mockapi.NewMockRestClientInterface(ctrl)
+	oapi, err := api.NewOntapAPIRESTFromRestClientInterface(mock)
+	assert.NoError(t, err)
+
+	// ONTAP returns 404 for a subsystem that no longer exists; it must surface as a NotFound error.
+	mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").
+		Return(nil, nvme.NewNvmeSubsystemHostCollectionGetDefault(404))
+
+	hosts, err := oapi.NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID")
+
+	assert.Error(t, err)
+	assert.True(t, errors.IsNotFoundError(err), "expected NotFound error for 404 response")
+	assert.Nil(t, hosts)
+
+	// Other failures are not NotFound
+	mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "subsystemUUID").
+		Return(nil, nvme.NewNvmeSubsystemHostCollectionGetDefault(500))
+
+	_, err = oapi.NVMeGetHostsOfSubsystem(ctx, "subsystemUUID")
+
+	assert.Error(t, err)
+	assert.False(t, errors.IsNotFoundError(err))
+}
+
 func TestNVMeGetHostsOfSubsystem(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

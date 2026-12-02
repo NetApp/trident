@@ -3865,6 +3865,11 @@ func (d OntapAPIREST) NVMeGetHostsOfSubsystem(ctx context.Context, subsUUID stri
 	// Get the nvme host in the subsystem
 	hostsInSubsystem, err := d.api.NVMeGetHostsOfSubsystem(ctx, subsUUID)
 	if err != nil {
+		// ONTAP returns 404 when the subsystem no longer exists. Surface that as a NotFound error so that
+		// callers (e.g. Unpublish) can treat a vanished subsystem as already cleaned up.
+		if isRestNotFoundError(err) {
+			return nil, errors.WrapWithNotFoundError(err, "subsystem %s not found", subsUUID)
+		}
 		return nil, err
 	}
 

@@ -618,10 +618,10 @@ func (d *ASANVMeStorageDriver) Import(ctx context.Context, volConfig *storage.Vo
 	}
 
 	// The Namespace should not be mapped to any subsystem
-	nsMapped, err := d.API.NVMeIsNamespaceMapped(ctx, "", nsInfo.UUID)
+	mappedSubsystems, err := d.API.NVMeGetSubsystemsForNamespace(ctx, nsInfo.UUID)
 	if err != nil {
 		return err
-	} else if nsMapped {
+	} else if len(mappedSubsystems) > 0 {
 		return fmt.Errorf("ASA NVMe namespace %s is mapped to a subsystem", nsInfo.Name)
 	}
 
@@ -1021,57 +1021,10 @@ func (d *ASANVMeStorageDriver) Unpublish(
 	Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> Unpublish")
 	defer Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< Unpublish")
 
-	subsystemUUID := volConfig.AccessInfo.NVMeSubsystemUUID
-	namespaceUUID := volConfig.AccessInfo.NVMeNamespaceUUID
-
-	unlock := lockNamespaceAndSubsystem(namespaceUUID, subsystemUUID)
-	defer unlock()
-
-	if err := beforeASANQNRemovalFromSubsystem.Inject(); err != nil {
-		return err
-	}
-
-	// Remove host from subsystem if it has no other published volumes from this subsystem
-	_, err := RemoveHostFromSubsystem(
-		ctx,
-		d.API,
-		publishInfo.HostNQN,
-		subsystemUUID,
-		publishInfo.HostNVMeNamespaceUUIDs,
+	return unpublishNVMeVolume(
+		ctx, d.API, volConfig, publishInfo, nodeSpecificSubsystemNameForUnpublish(publishInfo, asaNVMeSubsystemPrefix),
+		beforeASANQNRemovalFromSubsystem.Inject, beforeASANamespaceUnmapFromSubsystem.Inject,
 	)
-	if err != nil {
-		return fmt.Errorf("failed to remove host from subsystem: %w", err)
-	}
-
-	if err := beforeASANamespaceUnmapFromSubsystem.Inject(); err != nil {
-		return err
-	}
-
-	// Unmap namespace from subsystem if no other hosts need it
-	namespaceUnmapped, err := UnmapNamespaceFromSubsystem(
-		ctx,
-		d.API,
-		subsystemUUID,
-		namespaceUUID,
-		publishInfo.Nodes,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to unmap namespace: %w", err)
-	}
-
-	// Delete subsystem if it's now empty
-	if err := deleteSubsystemIfEmpty(ctx, d.API, subsystemUUID); err != nil {
-		Logc(ctx).WithError(err).Warning("Failed to delete empty subsystem")
-	}
-
-	// Clear access info
-	if namespaceUnmapped {
-		volConfig.AccessInfo.NVMeTargetIPs = []string{}
-		volConfig.AccessInfo.NVMeSubsystemNQN = ""
-		volConfig.AccessInfo.NVMeSubsystemUUID = ""
-	}
-
-	return nil
 }
 
 // CanSnapshot determines whether a snapshot as specified in the provided snapshot config may be taken.

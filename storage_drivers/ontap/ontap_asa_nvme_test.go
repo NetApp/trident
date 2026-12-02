@@ -1952,6 +1952,61 @@ func TestPublishASANVMe_UsesRefreshedDataLIFCopy(t *testing.T) {
 	assert.Equal(t, refreshed, driver.DataLIFs(), "Publish must hand out a copy, not the cache slice")
 }
 
+// TestUnpublishASANVMe_EmptyOrMissingSubsystem verifies that ASA NVMe Unpublish succeeds without issuing
+// subsystem calls with an empty UUID, cleans up the ASA per-node subsystem found on ONTAP, and treats a recorded
+// subsystem that no longer exists as already unpublished.
+func TestUnpublishASANVMe_EmptyOrMissingSubsystem(t *testing.T) {
+	const (
+		hostNQN = "nqn.2014-08.org.nvmexpress:uuid:fake-host-nqn"
+		nsUUID  = "fakeNamespaceUUID"
+	)
+	newPublishInfo := func() *models.VolumePublishInfo {
+		return &models.VolumePublishInfo{HostName: "fakeHostName", TridentUUID: "fakeUUID", HostNQN: hostNQN}
+	}
+	newVolConfig := func(ssUUID string) *storage.VolumeConfig {
+		volConfig := &storage.VolumeConfig{Name: "fakeVolName", InternalName: "fakeInternalName"}
+		volConfig.AccessInfo.NVMeNamespaceUUID = nsUUID
+		volConfig.AccessInfo.NVMeSubsystemUUID = ssUUID
+		return volConfig
+	}
+
+	// Empty subsystem UUID and namespace not mapped anywhere
+	mockAPI, driver := newMockOntapASANVMeDriver(t)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return([]api.NVMeSubsystem{}, nil)
+	assert.NoError(t, driver.Unpublish(ctx, newVolConfig(""), newPublishInfo()))
+
+	// Empty subsystem UUID, namespace mapped to the ASA per-node subsystem of this host (owned, so no extra
+	// ownership check), which is then cleaned up and deleted.
+	mockAPI, driver = newMockOntapASANVMeDriver(t)
+	_, nodeSSName, err := getUniqueNodeSpecificSubsystemName(
+		"fakeHostName", "fakeUUID", asaNVMeSubsystemPrefix, maximumSubsystemNameLength)
+	assert.NoError(t, err)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).
+		Return([]api.NVMeSubsystem{{UUID: "nodeSSUUID", Name: nodeSSName}}, nil)
+	gomock.InOrder(
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, "nodeSSUUID").
+			Return([]*api.NvmeSubsystemHost{{NQN: hostNQN}}, nil),
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, "nodeSSUUID").Return([]*api.NvmeSubsystemHost{}, nil),
+	)
+	mockAPI.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, "nodeSSUUID").Return([]string{nsUUID}, nil)
+	mockAPI.EXPECT().NVMeRemoveHostFromSubsystem(ctx, hostNQN, "nodeSSUUID").Return(nil)
+	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "nodeSSUUID", nsUUID).Return(true, nil)
+	mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, "nodeSSUUID", nsUUID).Return(nil)
+	mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, "nodeSSUUID").Return(int64(0), nil)
+	mockAPI.EXPECT().NVMeSubsystemDelete(ctx, "nodeSSUUID").Return(nil)
+	assert.NoError(t, driver.Unpublish(ctx, newVolConfig(""), newPublishInfo()))
+
+	// Recorded subsystem no longer exists on ONTAP and the namespace isn't mapped elsewhere
+	mockAPI, driver = newMockOntapASANVMeDriver(t)
+	volConfig := newVolConfig("deletedSubsystemUUID")
+	mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").
+		Return(nil, errors.NotFoundError("subsystem not found"))
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return([]api.NVMeSubsystem{}, nil)
+
+	assert.NoError(t, driver.Unpublish(ctx, volConfig, newPublishInfo()))
+	assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemUUID)
+}
+
 func TestUnpublishASANVMe(t *testing.T) {
 	mockAPI, driver := newMockOntapASANVMeDriver(t)
 
@@ -3525,7 +3580,7 @@ func TestImportASANVMe_Managed_Success(t *testing.T) {
 
 	mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 	mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(nil)
 	mockAPI.EXPECT().NVMeNamespaceSetComment(ctx, volConfig.InternalName, nsCommentToBeSetString).Return(nil)
 
@@ -3607,7 +3662,7 @@ func TestImportASANVMe_NoRename_Success(t *testing.T) {
 
 	mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 	// With --no-rename, NVMeNamespaceRename should NOT be called
 	// Only comment updates should happen
 	mockAPI.EXPECT().NVMeNamespaceSetComment(ctx, originalVolumeName, nsCommentToBeSetString).Return(nil)
@@ -3723,7 +3778,7 @@ func TestImportASANVMe_Managed_ExistingComments(t *testing.T) {
 			// Set mock expects
 			mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 			mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-			mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+			mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 			mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(nil)
 
 			if test.setCommentExpected {
@@ -3795,7 +3850,7 @@ func TestImportASANVMe_UnManaged_Success(t *testing.T) {
 
 	mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 
 	err := driver.Import(ctx, &volConfig, originalVolumeName)
 
@@ -3996,7 +4051,7 @@ func TestImportASANVMe_DifferentLabels(t *testing.T) {
 
 			mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 			mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-			mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+			mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 			mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(nil)
 			mockAPI.EXPECT().NVMeNamespaceSetComment(ctx, volConfig.InternalName, nsCommentToBeSetString).Return(nil)
 
@@ -4077,7 +4132,7 @@ func TestImportASANVMe_LabelLengthExceeding(t *testing.T) {
 
 	mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(false, nil)
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 	mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(nil)
 
 	err := driver.Import(ctx, &volConfig, originalVolumeName)
@@ -4171,8 +4226,7 @@ func TestImportASANVMe_APIErrors(t *testing.T) {
 			mocks: func(mockAPI *mockapi.MockOntapAPI) {
 				mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 				mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(
-					false, fmt.Errorf("error while checking if namespace is mapped"))
+				mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return(nil, fmt.Errorf("error while checking if namespace is mapped"))
 			},
 			wantErr:       assert.Error,
 			assertMessage: "Expected error when checking for namespace mapping fails, but got none.",
@@ -4182,8 +4236,7 @@ func TestImportASANVMe_APIErrors(t *testing.T) {
 			mocks: func(mockAPI *mockapi.MockOntapAPI) {
 				mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 				mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(
-					false, nil)
+				mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 				mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(
 					fmt.Errorf("error while renaming NVMe namespace"))
 			},
@@ -4200,8 +4253,7 @@ func TestImportASANVMe_APIErrors(t *testing.T) {
 
 				mockAPI.EXPECT().NVMeNamespaceGetByName(ctx, originalVolumeName).Return(&nvmeNamespace, nil)
 				mockAPI.EXPECT().VolumeInfo(ctx, originalVolumeName).Return(&volume, nil)
-				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUuid.String()).Return(
-					false, nil)
+				mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUuid.String()).Return([]api.NVMeSubsystem{}, nil)
 				mockAPI.EXPECT().NVMeNamespaceRename(ctx, nsUuid.String(), volConfig.InternalName).Return(nil)
 				// Generate the comment to be set
 				nsCommentToBeSet := map[string]string{

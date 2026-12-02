@@ -7031,6 +7031,17 @@ func getUniqueNodeSpecificSubsystemName(
 	return completeSSName, finalSSName, nil
 }
 
+// nodeSpecificSubsystemNameForUnpublish returns the per-node subsystem name that Publish uses for the host in
+// publishInfo, or "" if it can't be determined.
+func nodeSpecificSubsystemNameForUnpublish(publishInfo *tridentmodels.VolumePublishInfo, prefix string) string {
+	_, name, err := getUniqueNodeSpecificSubsystemName(
+		publishInfo.HostName, publishInfo.TridentUUID, prefix, maximumSubsystemNameLength)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
 // createFlexvol creates a FlexVol volume using the provided OntapAPI and volume configuration.
 // If the API supports balanced placement and the system is disaggregated, it uses VolumeCreateBalanced
 // with balanced placement; otherwise, it uses the standard VolumeCreate method.  The use of balanced
@@ -7667,6 +7678,322 @@ func getSuperSubsystemName(
 		}
 		nextNumber++
 	}
+}
+
+// nvmeUnpublishHooks holds the fault-injection hooks of an NVMe unpublish. Each hook fires at most once per
+// Unpublish call, no matter how many subsystems are processed, and a nil hook is a no-op.
+type nvmeUnpublishHooks struct {
+	beforeHostRemoval    func() error
+	beforeNamespaceUnmap func() error
+	hostRemovalFired     bool
+	namespaceUnmapFired  bool
+}
+
+func (h *nvmeUnpublishHooks) fireBeforeHostRemoval() error {
+	if h == nil || h.hostRemovalFired || h.beforeHostRemoval == nil {
+		return nil
+	}
+	h.hostRemovalFired = true
+	return h.beforeHostRemoval()
+}
+
+func (h *nvmeUnpublishHooks) fireBeforeNamespaceUnmap() error {
+	if h == nil || h.namespaceUnmapFired || h.beforeNamespaceUnmap == nil {
+		return nil
+	}
+	h.namespaceUnmapFired = true
+	return h.beforeNamespaceUnmap()
+}
+
+// nvmeSubsystemUnpublishResult describes what unpublishing a namespace from one subsystem accomplished.
+type nvmeSubsystemUnpublishResult struct {
+	// subsystemGone is true when the subsystem no longer exists on ONTAP.
+	subsystemGone bool
+	// namespaceUnmapped is true when the namespace is no longer mapped to the subsystem.
+	namespaceUnmapped bool
+}
+
+// unpublishNVMeVolume removes a host's access to an NVMe volume's namespace. It is shared by the ONTAP SAN NVMe
+// and ASA NVMe drivers. nodeSubsystemName is the per-node subsystem name the driver's Publish uses for this host
+// (empty if not applicable). The fault-injection hooks run before host removal and before namespace unmap.
+//
+// When the volume records its subsystem UUID, only that subsystem is touched, exactly as before. Unpublish must be
+// idempotent, so it also succeeds when:
+//   - the volume has no recorded subsystem UUID. This happens when a publish failed after the volume publication
+//     was saved but before the subsystem UUID was persisted (for example, the namespace map failed because the SVM
+//     has no NVMe LIFs), or when an RWX unpublish cleared the shared access info. The subsystems the namespace is
+//     mapped to are then looked up on ONTAP, and no REST call is ever made with an empty subsystem UUID.
+//   - the recorded subsystem no longer exists on ONTAP. The namespace is then looked up the same way, in case it
+//     is still mapped to another subsystem for this host.
+//
+// A subsystem found by lookup is only cleaned up if Trident owns it for this unpublish (this Trident's
+// SuperSubsystems, this host's per-node subsystem, or this volume's per-volume subsystem) or if it contains this
+// host. The same safety checks as the recorded path apply: the host is only removed if it has no other published
+// namespaces in the subsystem, and the namespace is only unmapped if no other published node is in the subsystem.
+func unpublishNVMeVolume(
+	ctx context.Context,
+	ontapAPI api.OntapAPI,
+	volConfig *storage.VolumeConfig,
+	publishInfo *tridentmodels.VolumePublishInfo,
+	nodeSubsystemName string,
+	beforeHostRemoval, beforeNamespaceUnmap func() error,
+) error {
+	hooks := &nvmeUnpublishHooks{beforeHostRemoval: beforeHostRemoval, beforeNamespaceUnmap: beforeNamespaceUnmap}
+	subsystemUUID := volConfig.AccessInfo.NVMeSubsystemUUID
+	namespaceUUID := volConfig.AccessInfo.NVMeNamespaceUUID
+	fields := LogFields{
+		"name":          volConfig.InternalName,
+		"namespaceUUID": namespaceUUID,
+		"subsystemUUID": subsystemUUID,
+		"hostNQN":       publishInfo.HostNQN,
+	}
+
+	// Hold the namespace lock for the whole unpublish, so a publish of this namespace can't map it between finding
+	// the recorded subsystem gone and looking up the subsystems it is mapped to. Subsystems are locked inside it,
+	// in the same order as Publish. Without a namespace UUID there is no namespace to serialize on, and locking the
+	// empty key would serialize unrelated unpublishes.
+	if namespaceUUID != "" {
+		namespaceMutex.Lock(namespaceUUID)
+		defer namespaceMutex.Unlock(namespaceUUID)
+	}
+
+	if subsystemUUID != "" {
+		result, err := func() (nvmeSubsystemUnpublishResult, error) {
+			subsystemMutex.Lock(subsystemUUID)
+			defer subsystemMutex.Unlock(subsystemUUID)
+			return unpublishNVMeNamespaceFromSubsystem(ctx, ontapAPI, publishInfo, subsystemUUID, namespaceUUID, hooks)
+		}()
+		if err != nil {
+			return err
+		}
+		if !result.subsystemGone {
+			if result.namespaceUnmapped {
+				clearNVMeSubsystemAccessInfo(volConfig)
+			}
+			return nil
+		}
+
+		Logc(ctx).WithFields(fields).Info("Recorded NVMe subsystem no longer exists on ONTAP; " +
+			"checking whether the namespace is still mapped to another subsystem.")
+	}
+
+	if namespaceUUID == "" {
+		// Without a subsystem or a namespace UUID there is nothing on ONTAP that can be attributed to this volume.
+		// Failing here would block the detach forever, so treat the unpublish as complete.
+		Logc(ctx).WithFields(fields).Warning(
+			"NVMe namespace UUID unknown; no subsystem can be identified for this volume, nothing to unpublish.")
+		clearNVMeSubsystemAccessInfo(volConfig)
+		return nil
+	}
+
+	if publishInfo.HostNQN == "" {
+		// The host can't be matched in subsystems that Trident doesn't own, but Trident-owned subsystems are
+		// still cleaned up below.
+		Logc(ctx).WithFields(fields).Warning("Host NQN unknown; only Trident-owned NVMe subsystems will be checked.")
+	}
+
+	allUnmapped, err := unpublishNVMeVolumeFromMappedSubsystems(
+		ctx, ontapAPI, volConfig, publishInfo, nodeSubsystemName, hooks)
+	if err != nil {
+		return err
+	}
+
+	if allUnmapped {
+		clearNVMeSubsystemAccessInfo(volConfig)
+	}
+
+	return nil
+}
+
+// unpublishNVMeVolumeFromMappedSubsystems unpublishes the volume's namespace from the subsystems it is mapped to on
+// ONTAP, for use when the subsystem isn't known from the volume's access info. The caller must hold the namespace
+// lock for the whole lookup and cleanup, so Trident can't change the namespace's mappings meanwhile. Each subsystem
+// is locked while it is processed (same lock order as Publish). Returns whether the namespace is no longer mapped
+// to any subsystem this unpublish was responsible for.
+func unpublishNVMeVolumeFromMappedSubsystems(
+	ctx context.Context,
+	ontapAPI api.OntapAPI,
+	volConfig *storage.VolumeConfig,
+	publishInfo *tridentmodels.VolumePublishInfo,
+	nodeSubsystemName string,
+	hooks *nvmeUnpublishHooks,
+) (bool, error) {
+	namespaceUUID := volConfig.AccessInfo.NVMeNamespaceUUID
+	fields := LogFields{
+		"name":          volConfig.InternalName,
+		"namespaceUUID": namespaceUUID,
+		"hostNQN":       publishInfo.HostNQN,
+	}
+
+	subsystems, err := ontapAPI.NVMeGetSubsystemsForNamespace(ctx, namespaceUUID)
+	if err != nil {
+		return false, fmt.Errorf("failed to look up subsystems for namespace %s: %w", namespaceUUID, err)
+	}
+
+	allUnmapped := true
+	processed := 0
+	for _, subsystem := range subsystems {
+		if subsystem.UUID == "" {
+			continue
+		}
+
+		ssFields := LogFields{"subsystemUUID": subsystem.UUID, "subsystemName": subsystem.Name}
+		owned := isTridentNVMeSubsystemForUnpublish(subsystem.Name, volConfig, publishInfo, nodeSubsystemName)
+
+		skipped, result, err := func() (bool, nvmeSubsystemUnpublishResult, error) {
+			subsystemMutex.Lock(subsystem.UUID)
+			defer subsystemMutex.Unlock(subsystem.UUID)
+
+			if !owned {
+				// Only act on a subsystem Trident doesn't own if this host is in it. Checked under the lock.
+				if publishInfo.HostNQN == "" {
+					return true, nvmeSubsystemUnpublishResult{}, nil
+				}
+				hostPresent, err := isHostPresentInSubsystem(ctx, ontapAPI, subsystem.UUID, publishInfo.HostNQN)
+				if err != nil {
+					if errors.IsNotFoundError(err) {
+						return false, nvmeSubsystemUnpublishResult{subsystemGone: true}, nil
+					}
+					return false, nvmeSubsystemUnpublishResult{}, fmt.Errorf(
+						"failed to check host in subsystem %s: %w", subsystem.UUID, err)
+				}
+				if !hostPresent {
+					return true, nvmeSubsystemUnpublishResult{}, nil
+				}
+			}
+
+			result, err := unpublishNVMeNamespaceFromSubsystem(
+				ctx, ontapAPI, publishInfo, subsystem.UUID, namespaceUUID, hooks)
+			return false, result, err
+		}()
+		if err != nil {
+			return false, err
+		}
+		if skipped {
+			Logc(ctx).WithFields(fields).WithFields(ssFields).Debug(
+				"Namespace is mapped to an NVMe subsystem that Trident doesn't own for this host and the host " +
+					"isn't in it; leaving it untouched.")
+			continue
+		}
+
+		processed++
+		Logc(ctx).WithFields(fields).WithFields(ssFields).WithField("namespaceUnmapped", result.namespaceUnmapped).Info(
+			"NVMe subsystem not recorded on volume; unpublished from subsystem found on ONTAP.")
+		if !result.subsystemGone && !result.namespaceUnmapped {
+			allUnmapped = false
+		}
+	}
+
+	if processed == 0 {
+		Logc(ctx).WithFields(fields).Info("No NVMe subsystem on ONTAP maps this namespace for this host; " +
+			"unpublish already complete.")
+	}
+
+	return allUnmapped, nil
+}
+
+// isTridentNVMeSubsystemForUnpublish reports whether the named subsystem is one that this Trident's Publish could
+// have used to publish the volume to this host: one of this Trident's SuperSubsystems, the host's per-node
+// subsystem, or the volume's per-volume subsystem.
+func isTridentNVMeSubsystemForUnpublish(
+	subsystemName string,
+	volConfig *storage.VolumeConfig,
+	publishInfo *tridentmodels.VolumePublishInfo,
+	nodeSubsystemName string,
+) bool {
+	if subsystemName == "" {
+		return false
+	}
+	if nodeSubsystemName != "" && subsystemName == nodeSubsystemName {
+		return true
+	}
+	if publishInfo.TridentUUID != "" &&
+		strings.HasPrefix(subsystemName, superSubsystemNamePrefix+publishInfo.TridentUUID+"_") {
+		return true
+	}
+	// getNamespaceSpecificSubsystemName slices the internal name, so only call it with inputs it can handle.
+	if internalName := volConfig.InternalName; internalName != "" &&
+		(len(internalName)+2 <= maximumSubsystemNameLength ||
+			maximumSubsystemNameLength-len(volConfig.Name)-3 >= 0) {
+		if subsystemName == getNamespaceSpecificSubsystemName(internalName, volConfig.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// unpublishNVMeNamespaceFromSubsystem removes the host from the given subsystem, unmaps the namespace, and deletes
+// the subsystem if it is left empty. The caller must hold the namespace and subsystem locks. A subsystem that no
+// longer exists on ONTAP is reported as gone, not as an error. That is detected from the host list, which both
+// the host removal and the namespace unmap steps read first, so a subsystem deleted between those steps is also
+// handled. If it is deleted between a host-list read and the following ONTAP delete call, that call fails and the
+// unpublish is retried; the retry then finds the subsystem gone.
+func unpublishNVMeNamespaceFromSubsystem(
+	ctx context.Context,
+	ontapAPI api.OntapAPI,
+	publishInfo *tridentmodels.VolumePublishInfo,
+	subsystemUUID, namespaceUUID string,
+	hooks *nvmeUnpublishHooks,
+) (nvmeSubsystemUnpublishResult, error) {
+	fields := LogFields{
+		"subsystemUUID": subsystemUUID,
+		"namespaceUUID": namespaceUUID,
+	}
+	gone := func() (nvmeSubsystemUnpublishResult, error) {
+		Logc(ctx).WithFields(fields).Info("NVMe subsystem no longer exists on ONTAP; nothing left to unpublish from it.")
+		return nvmeSubsystemUnpublishResult{subsystemGone: true}, nil
+	}
+
+	if err := hooks.fireBeforeHostRemoval(); err != nil {
+		return nvmeSubsystemUnpublishResult{}, err
+	}
+
+	// Remove host from subsystem if it has no other published volumes from this subsystem
+	if _, err := RemoveHostFromSubsystem(
+		ctx,
+		ontapAPI,
+		publishInfo.HostNQN,
+		subsystemUUID,
+		publishInfo.HostNVMeNamespaceUUIDs,
+	); err != nil {
+		if errors.IsNotFoundError(err) {
+			return gone()
+		}
+		return nvmeSubsystemUnpublishResult{}, fmt.Errorf("failed to remove host from subsystem: %w", err)
+	}
+
+	if err := hooks.fireBeforeNamespaceUnmap(); err != nil {
+		return nvmeSubsystemUnpublishResult{}, err
+	}
+
+	// Unmap namespace from subsystem if no other hosts in SS need it
+	namespaceUnmapped, err := UnmapNamespaceFromSubsystem(
+		ctx,
+		ontapAPI,
+		subsystemUUID,
+		namespaceUUID,
+		publishInfo.Nodes,
+	)
+	if err != nil {
+		if errors.IsNotFoundError(err) {
+			return gone()
+		}
+		return nvmeSubsystemUnpublishResult{}, fmt.Errorf("failed to unmap namespace: %w", err)
+	}
+
+	// Delete subsystem if it's now empty, has no namespaces
+	if err := deleteSubsystemIfEmpty(ctx, ontapAPI, subsystemUUID); err != nil {
+		Logc(ctx).WithError(err).Warning("Failed to delete empty subsystem")
+	}
+
+	return nvmeSubsystemUnpublishResult{namespaceUnmapped: namespaceUnmapped}, nil
+}
+
+// clearNVMeSubsystemAccessInfo clears the subsystem-related access info once the namespace is no longer mapped.
+func clearNVMeSubsystemAccessInfo(volConfig *storage.VolumeConfig) {
+	volConfig.AccessInfo.NVMeTargetIPs = []string{}
+	volConfig.AccessInfo.NVMeSubsystemNQN = ""
+	volConfig.AccessInfo.NVMeSubsystemUUID = ""
 }
 
 // RemoveHostFromSubsystem handles the host removal during NVMe volume unpublish operations.

@@ -4232,6 +4232,84 @@ func TestOntapRestNVMeAddHostNqnToSubsystem(t *testing.T) {
 	}
 }
 
+// TestOntapRestNVMeSubsystemCallsRejectEmptyUUID verifies that no subsystem REST request is sent with an empty
+// subsystem UUID, which would otherwise produce malformed URLs such as /protocols/nvme/subsystems//hosts.
+func TestOntapRestNVMeSubsystemCallsRejectEmptyUUID(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	rs := newRestClient(server.Listener.Addr().String(), server.Client())
+	assert.NotNil(t, rs)
+
+	_, err := rs.NVMeGetHostsOfSubsystem(ctx, "")
+	assert.Error(t, err)
+	assert.Error(t, rs.NVMeRemoveHostFromSubsystem(ctx, "hostNQN", ""))
+	assert.Error(t, rs.NVMeAddHostNqnToSubsystem(ctx, "hostNQN", ""))
+	assert.Error(t, rs.NVMeSubsystemDelete(ctx, ""))
+	assert.Error(t, rs.NVMeSubsystemAddNamespace(ctx, "", "nsUUID"))
+	assert.Error(t, rs.NVMeSubsystemRemoveNamespace(ctx, "", "nsUUID"))
+	_, err = rs.NVMeIsNamespaceMapped(ctx, "", "nsUUID")
+	assert.Error(t, err)
+	_, err = rs.NVMeNamespaceCount(ctx, "")
+	assert.Error(t, err)
+	_, err = rs.NVMeGetNamespaceUUIDsForSubsystem(ctx, "")
+	assert.Error(t, err)
+
+	assert.Zero(t, requests, "no request should reach ONTAP with an empty subsystem UUID")
+}
+
+// TestOntapRestNVMeGetHostsOfSubsystem_RealONTAP404 sends ONTAP's real 404 responses through the generated REST
+// client and OntapAPIREST, so the NotFound mapping is checked against the real error type rather than a mock. The
+// response bodies were captured from ONTAP 9.19.1.
+func TestOntapRestNVMeGetHostsOfSubsystem_RealONTAP404(t *testing.T) {
+	tests := []struct {
+		name           string
+		status         int
+		body           string
+		expectNotFound bool
+	}{
+		{
+			name:   "SubsystemNotFound",
+			status: http.StatusNotFound,
+			body: `{"error":{"message":"NVMe subsystem \"11111111-2222-3333-4444-555555555555\" was not found.",` +
+				`"code":"72090001","target":"subsystem.uuid"}}`,
+			expectNotFound: true,
+		},
+		{
+			name:           "ServerError",
+			status:         http.StatusInternalServerError,
+			body:           `{"error":{"message":"internal error","code":"1"}}`,
+			expectNotFound: false,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := ""
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path = r.URL.Path
+				setHTTPResponseHeader(w, test.status)
+				_, _ = w.Write([]byte(test.body))
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			assert.NotNil(t, rs)
+			oapi, err := NewOntapAPIRESTFromRestClientInterface(rs)
+			assert.NoError(t, err)
+
+			hosts, err := oapi.NVMeGetHostsOfSubsystem(ctx, "11111111-2222-3333-4444-555555555555")
+
+			assert.Error(t, err)
+			assert.Nil(t, hosts)
+			assert.Equal(t, test.expectNotFound, errors.IsNotFoundError(err))
+			assert.Equal(t, "/api/protocols/nvme/subsystems/11111111-2222-3333-4444-555555555555/hosts", path)
+		})
+	}
+}
+
 func TestOntapRestNVMeGetHostsOfSubsystem(t *testing.T) {
 	tests := []struct {
 		name            string

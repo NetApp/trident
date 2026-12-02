@@ -7738,6 +7738,10 @@ func (c *RestClient) NVMeNamespaceDelete(ctx context.Context, nsUUID string) err
 // NVMe Subsystem operations
 // NVMeSubsystemAddNamespace adds namespace to subsystem-map
 func (c *RestClient) NVMeSubsystemAddNamespace(ctx context.Context, subsystemUUID, nsUUID string) error {
+	if subsystemUUID == "" {
+		return fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemMapCreateParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -7760,6 +7764,10 @@ func (c *RestClient) NVMeSubsystemAddNamespace(ctx context.Context, subsystemUUI
 
 // NVMeSubsystemRemoveNamespace removes a namespace from subsystem-map
 func (c *RestClient) NVMeSubsystemRemoveNamespace(ctx context.Context, subsysUUID, nsUUID string) error {
+	if subsysUUID == "" {
+		return fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemMapDeleteParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -7776,6 +7784,10 @@ func (c *RestClient) NVMeSubsystemRemoveNamespace(ctx context.Context, subsysUUI
 
 // NVMeIsNamespaceMapped retrives a namespace from subsystem-map
 func (c *RestClient) NVMeIsNamespaceMapped(ctx context.Context, subsysUUID, namespaceUUID string) (bool, error) {
+	if subsysUUID == "" {
+		return false, fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemMapCollectionGetParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -7811,6 +7823,10 @@ func (c *RestClient) NVMeIsNamespaceMapped(ctx context.Context, subsysUUID, name
 
 // NVMeNamespaceCount gets the number of namespaces mapped to a subsystem
 func (c *RestClient) NVMeNamespaceCount(ctx context.Context, subsysUUID string) (int64, error) {
+	if subsysUUID == "" {
+		return 0, fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemMapCollectionGetParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -7951,6 +7967,10 @@ func (c *RestClient) NVMeGetSubsystemsForNamespace(ctx context.Context, namespac
 
 // NVMeGetNamespaceUUIDsForSubsystem returns UUIDs of all namespaces mapped to a subsystem
 func (c *RestClient) NVMeGetNamespaceUUIDsForSubsystem(ctx context.Context, subsysUUID string) ([]string, error) {
+	if subsysUUID == "" {
+		return nil, fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemMapCollectionGetParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -8020,6 +8040,10 @@ func (c *RestClient) NVMeSubsystemCreate(ctx context.Context, subsystemName, com
 
 // NVMeSubsystemDelete deletes a given subsystem
 func (c *RestClient) NVMeSubsystemDelete(ctx context.Context, subsysUUID string) error {
+	if subsysUUID == "" {
+		return fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemDeleteParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -8045,6 +8069,10 @@ func (c *RestClient) NVMeSubsystemDelete(ctx context.Context, subsysUUID string)
 
 // NVMeAddHostNqnToSubsystem adds the NQN of the host to the subsystem
 func (c *RestClient) NVMeAddHostNqnToSubsystem(ctx context.Context, hostNQN, subsUUID string) error {
+	if subsUUID == "" {
+		return fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemHostCreateParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -8068,6 +8096,10 @@ func (c *RestClient) NVMeAddHostNqnToSubsystem(ctx context.Context, hostNQN, sub
 
 // NVMeRemoveHostFromSubsystem remove the NQN of the host from the subsystem
 func (c *RestClient) NVMeRemoveHostFromSubsystem(ctx context.Context, hostNQN, subsUUID string) error {
+	if subsUUID == "" {
+		return fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemHostDeleteParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -8087,6 +8119,10 @@ func (c *RestClient) NVMeRemoveHostFromSubsystem(ctx context.Context, hostNQN, s
 
 // NVMeGetHostsOfSubsystem retuns all the hosts connected to a subsystem
 func (c *RestClient) NVMeGetHostsOfSubsystem(ctx context.Context, subsUUID string) ([]*models.NvmeSubsystemHost, error) {
+	if subsUUID == "" {
+		return nil, fmt.Errorf("no subsystem UUID provided")
+	}
+
 	params := nvme.NewNvmeSubsystemHostCollectionGetParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient

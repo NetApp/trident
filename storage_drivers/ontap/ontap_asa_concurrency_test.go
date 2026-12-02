@@ -591,9 +591,9 @@ func TestASANVMe_ConcurrentImport_SameNamespace(t *testing.T) {
 		&api.Volume{AccessType: "rw"}, nil,
 	).AnyTimes()
 
-	// NVMeIsNamespaceMapped: track concurrency within the locked section
-	mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", nsUUID).DoAndReturn(
-		func(_ context.Context, _ string, _ string) (bool, error) {
+	// NVMeGetSubsystemsForNamespace: track concurrency within the locked section
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).DoAndReturn(
+		func(_ context.Context, _ string) ([]api.NVMeSubsystem, error) {
 			cur := currentConcurrent.Add(1)
 			for {
 				old := maxConcurrent.Load()
@@ -603,7 +603,7 @@ func TestASANVMe_ConcurrentImport_SameNamespace(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 			currentConcurrent.Add(-1)
-			return false, nil
+			return []api.NVMeSubsystem{}, nil
 		},
 	).AnyTimes()
 

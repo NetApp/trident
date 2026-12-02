@@ -964,10 +964,10 @@ func (d *NVMeStorageDriver) Import(ctx context.Context, volConfig *storage.Volum
 	}
 
 	// The Namespace should not be mapped to any subsystem
-	nsMapped, err := d.API.NVMeIsNamespaceMapped(ctx, "", nsInfo.UUID)
+	mappedSubsystems, err := d.API.NVMeGetSubsystemsForNamespace(ctx, nsInfo.UUID)
 	if err != nil {
 		return err
-	} else if nsMapped == true {
+	} else if len(mappedSubsystems) > 0 {
 		return fmt.Errorf("namespace %s is mapped to a subsystem", nsInfo.Name)
 	}
 
@@ -1346,57 +1346,17 @@ func (d *NVMeStorageDriver) Unpublish(
 	Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> Unpublish")
 	defer Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< Unpublish")
 
-	subsystemUUID := volConfig.AccessInfo.NVMeSubsystemUUID
-	namespaceUUID := volConfig.AccessInfo.NVMeNamespaceUUID
-
-	unlock := lockNamespaceAndSubsystem(namespaceUUID, subsystemUUID)
-	defer unlock()
-
-	if err := beforeNQNRemovalFromSubsystem.Inject(); err != nil {
-		return err
+	// Per-node subsystem name used by Publish for this host. Docker uses a storage-prefix subsystem shared by
+	// hosts, which is never treated as owned by a single host.
+	nodeSubsystemName := ""
+	if tridentconfig.CurrentDriverContext != tridentconfig.ContextDocker {
+		nodeSubsystemName = nodeSpecificSubsystemNameForUnpublish(publishInfo, nvmeSubsystemPrefix)
 	}
 
-	// Remove host from subsystem if it has no other published volumes from this subsystem
-	_, err := RemoveHostFromSubsystem(
-		ctx,
-		d.API,
-		publishInfo.HostNQN,
-		subsystemUUID,
-		publishInfo.HostNVMeNamespaceUUIDs,
+	return unpublishNVMeVolume(
+		ctx, d.API, volConfig, publishInfo, nodeSubsystemName,
+		beforeNQNRemovalFromSubsystem.Inject, beforeNamespaceUnmapFromSubsystem.Inject,
 	)
-	if err != nil {
-		return fmt.Errorf("failed to remove host from subsystem: %w", err)
-	}
-
-	if err := beforeNamespaceUnmapFromSubsystem.Inject(); err != nil {
-		return err
-	}
-
-	// Unmap namespace from subsystem if no other hosts in SS need it
-	namespaceUnmapped, err := UnmapNamespaceFromSubsystem(
-		ctx,
-		d.API,
-		subsystemUUID,
-		namespaceUUID,
-		publishInfo.Nodes,
-	)
-	if err != nil {
-		return fmt.Errorf("failed to unmap namespace: %w", err)
-	}
-
-	//  Delete subsystem if it's now empty, has no namespaces
-	if err := deleteSubsystemIfEmpty(ctx, d.API, subsystemUUID); err != nil {
-		Logc(ctx).WithError(err).Warning("Failed to delete empty subsystem")
-	}
-
-	// Clear access info
-	if namespaceUnmapped {
-		volConfig.AccessInfo.NVMeTargetIPs = []string{}
-		volConfig.AccessInfo.NVMeSubsystemNQN = ""
-		volConfig.AccessInfo.NVMeSubsystemUUID = ""
-	}
-
-	return nil
 }
 
 // CanSnapshot determines whether a snapshot as specified in the provided snapshot config may be taken.

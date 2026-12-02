@@ -2880,6 +2880,574 @@ func TestUnpublish(t *testing.T) {
 	assert.Equal(t, "nqn.fake.subsystem", volConfig.AccessInfo.NVMeSubsystemNQN, "expected NVMeSubsystemNQN to be preserved")
 	assert.Equal(t, "fakeSubsystemUUID", volConfig.AccessInfo.NVMeSubsystemUUID, "expected NVMeSubsystemUUID to be preserved")
 }
+
+// Constants and helpers for the unpublish tests below, which cover volumes whose NVMe subsystem isn't known from
+// the volume's access info. In every test gomock fails on any call that isn't expected, so a test that only
+// mocks reads also proves nothing is removed, unmapped or deleted.
+const (
+	unpubHostNQN       = "nqn.2014-08.org.nvmexpress:uuid:fake-host-nqn"
+	unpubOtherHostNQN  = "nqn.2014-08.org.nvmexpress:uuid:other-host-nqn"
+	unpubNamespaceUUID = "fakeNamespaceUUID"
+	unpubOtherNSUUID   = "otherNamespaceUUID"
+	unpubTridentUUID   = "fakeUUID"
+	unpubHostName      = "fakeHostName"
+	// Names Trident's Publish would use for unpubHostName / unpubTridentUUID
+	unpubSuperSSName   = superSubsystemNamePrefix + unpubTridentUUID + "_1"
+	unpubNodeSSName    = unpubHostName + "_" + unpubTridentUUID
+	unpubForeignSSName = "customer_managed_subsystem"
+)
+
+func newUnpublishVolConfig(subsystemUUID string) *storage.VolumeConfig {
+	volConfig := &storage.VolumeConfig{Name: "pvc-fake", InternalName: "trident_pvc_fake"}
+	volConfig.AccessInfo.NVMeNamespaceUUID = unpubNamespaceUUID
+	volConfig.AccessInfo.NVMeSubsystemUUID = subsystemUUID
+	volConfig.AccessInfo.NVMeSubsystemNQN = "nqn.fake.subsystem"
+	volConfig.AccessInfo.NVMeTargetIPs = []string{"1.2.3.4"}
+	return volConfig
+}
+
+func newUnpublishPublishInfo(hostNQN string) *models.VolumePublishInfo {
+	return &models.VolumePublishInfo{HostName: unpubHostName, TridentUUID: unpubTridentUUID, HostNQN: hostNQN}
+}
+
+// expectFullSubsystemCleanup expects the calls that remove the host from a subsystem holding only this volume's
+// namespace, unmap the namespace and delete the then empty subsystem. hostPresent says whether the host is still
+// in the subsystem.
+func expectFullSubsystemCleanup(mock *mockapi.MockOntapAPI, ssUUID string, hostPresent bool) {
+	hosts := []*api.NvmeSubsystemHost{}
+	if hostPresent {
+		hosts = []*api.NvmeSubsystemHost{{NQN: unpubHostNQN}}
+	}
+	gomock.InOrder(
+		mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return(hosts, nil),
+		mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return([]*api.NvmeSubsystemHost{}, nil),
+	)
+	if hostPresent {
+		mock.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, ssUUID).Return([]string{unpubNamespaceUUID}, nil)
+		mock.EXPECT().NVMeRemoveHostFromSubsystem(ctx, unpubHostNQN, ssUUID).Return(nil)
+	}
+	mock.EXPECT().NVMeIsNamespaceMapped(ctx, ssUUID, unpubNamespaceUUID).Return(true, nil)
+	mock.EXPECT().NVMeSubsystemRemoveNamespace(ctx, ssUUID, unpubNamespaceUUID).Return(nil)
+	mock.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, ssUUID).Return(int64(0), nil)
+	mock.EXPECT().NVMeSubsystemDelete(ctx, ssUUID).Return(nil)
+}
+
+// TestUnpublish_EmptySubsystemUUID covers volumes whose NVMeSubsystemUUID was never persisted (for example, a
+// publish failed after the volume publication was saved, or an RWX unpublish cleared the shared access info).
+// Unpublish must never call the subsystem APIs with an empty UUID, must only touch subsystems that Trident owns for
+// this host or that contain the host, and must keep every safety check of the recorded-subsystem path.
+func TestUnpublish_EmptySubsystemUUID(t *testing.T) {
+	tests := []struct {
+		name        string
+		hostNQN     string
+		nsUUID      string
+		setupMocks  func(mock *mockapi.MockOntapAPI)
+		expectError bool
+		// expectCleared says whether the subsystem access info (NQN, target IPs) must be cleared afterwards.
+		expectCleared bool
+	}{
+		{
+			name:          "NoNamespaceUUID",
+			hostNQN:       unpubHostNQN,
+			nsUUID:        "",
+			setupMocks:    func(mock *mockapi.MockOntapAPI) {},
+			expectCleared: true,
+		},
+		{
+			// Customer case: the namespace was never mapped (the map failed because the SVM has no NVMe LIFs).
+			name:    "NamespaceNotMappedToAnySubsystem",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return([]api.NVMeSubsystem{}, nil)
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "SubsystemLookupFails",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return(nil, fmt.Errorf("ONTAP unavailable"))
+			},
+			expectError: true,
+		},
+		{
+			name:    "OwnedSuperSubsystemIsCleanedUp",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "superSSUUID", Name: unpubSuperSSName}}, nil)
+				expectFullSubsystemCleanup(mock, "superSSUUID", true)
+			},
+			expectCleared: true,
+		},
+		{
+			// Review comment: an earlier unpublish removed the host but failed before unmapping the namespace.
+			name:    "OwnedNodeSubsystemHostAlreadyRemovedNamespaceStillMapped",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "nodeSSUUID", Name: unpubNodeSSName}}, nil)
+				expectFullSubsystemCleanup(mock, "nodeSSUUID", false)
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "OwnedPerVolumeSubsystemIsCleanedUp",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{
+						UUID: "perVolSSUUID",
+						Name: getNamespaceSpecificSubsystemName("trident_pvc_fake", "pvc-fake"),
+					}}, nil)
+				expectFullSubsystemCleanup(mock, "perVolSSUUID", true)
+			},
+			expectCleared: true,
+		},
+		{
+			// A subsystem Trident doesn't own is only touched if the host is in it.
+			name:    "ForeignSubsystemContainingHostIsCleanedUp",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "foreignSSUUID", Name: unpubForeignSSName}}, nil)
+				// Ownership check under the subsystem lock, then the same calls as any other cleanup.
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "foreignSSUUID").
+					Return([]*api.NvmeSubsystemHost{{NQN: unpubHostNQN}}, nil)
+				expectFullSubsystemCleanup(mock, "foreignSSUUID", true)
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "ForeignSubsystemWithoutHostIsUntouched",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: ""}, {UUID: "foreignSSUUID", Name: unpubForeignSSName}}, nil)
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "foreignSSUUID").
+					Return([]*api.NvmeSubsystemHost{{NQN: unpubOtherHostNQN}}, nil)
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "ForeignSubsystemDisappeared",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "foreignSSUUID", Name: unpubForeignSSName}}, nil)
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "foreignSSUUID").
+					Return(nil, errors.NotFoundError("subsystem not found"))
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "ForeignSubsystemHostCheckFails",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "foreignSSUUID", Name: unpubForeignSSName}}, nil)
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "foreignSSUUID").
+					Return(nil, fmt.Errorf("ONTAP unavailable"))
+			},
+			expectError: true,
+		},
+		{
+			// Review comment: the host NQN is unknown. Trident-owned subsystems are still cleaned up, and a
+			// subsystem Trident doesn't own is left alone without any call, since the host can't be matched.
+			name:    "NoHostNQN",
+			hostNQN: "",
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return([]api.NVMeSubsystem{
+					{UUID: "foreignSSUUID", Name: unpubForeignSSName},
+					{UUID: "nodeSSUUID", Name: unpubNodeSSName},
+				}, nil)
+				expectFullSubsystemCleanup(mock, "nodeSSUUID", false)
+			},
+			expectCleared: true,
+		},
+		{
+			// Review comment: the subsystem is deleted on ONTAP between host removal and namespace unmap.
+			name:    "SubsystemDisappearsBeforeUnmap",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "superSSUUID", Name: unpubSuperSSName}}, nil)
+				gomock.InOrder(
+					mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "superSSUUID").
+						Return([]*api.NvmeSubsystemHost{{NQN: unpubHostNQN}}, nil),
+					mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "superSSUUID").
+						Return(nil, errors.NotFoundError("subsystem not found")),
+				)
+				mock.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, "superSSUUID").
+					Return([]string{unpubNamespaceUUID}, nil)
+				mock.EXPECT().NVMeRemoveHostFromSubsystem(ctx, unpubHostNQN, "superSSUUID").Return(nil)
+				mock.EXPECT().NVMeIsNamespaceMapped(ctx, "superSSUUID", unpubNamespaceUUID).Return(true, nil)
+			},
+			expectCleared: true,
+		},
+		{
+			name:    "HostRemovalFails",
+			hostNQN: unpubHostNQN,
+			nsUUID:  unpubNamespaceUUID,
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "superSSUUID", Name: unpubSuperSSName}}, nil)
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "superSSUUID").
+					Return([]*api.NvmeSubsystemHost{{NQN: unpubHostNQN}}, nil)
+				mock.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, "superSSUUID").
+					Return([]string{unpubNamespaceUUID}, nil)
+				mock.EXPECT().NVMeRemoveHostFromSubsystem(ctx, unpubHostNQN, "superSSUUID").
+					Return(fmt.Errorf("ONTAP unavailable"))
+			},
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mock := mockapi.NewMockOntapAPI(mockCtrl)
+			d := newNVMeDriver(mock, nil, nil)
+			test.setupMocks(mock)
+
+			volConfig := newUnpublishVolConfig("")
+			volConfig.AccessInfo.NVMeNamespaceUUID = test.nsUUID
+			err := d.Unpublish(ctx, volConfig, newUnpublishPublishInfo(test.hostNQN))
+
+			if test.expectError {
+				assert.Error(t, err)
+				assert.False(t, errors.IsNotFoundError(err), "a NotFound error would be treated as success")
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemUUID)
+			if test.expectCleared {
+				assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemNQN)
+				assert.Empty(t, volConfig.AccessInfo.NVMeTargetIPs)
+			} else {
+				assert.Equal(t, "nqn.fake.subsystem", volConfig.AccessInfo.NVMeSubsystemNQN)
+				assert.Equal(t, []string{"1.2.3.4"}, volConfig.AccessInfo.NVMeTargetIPs)
+			}
+		})
+	}
+}
+
+// TestUnpublish_EmptySubsystemUUID_SharedSubsystem pins that a subsystem found on ONTAP (not recorded on the
+// volume) is left alone while other nodes or other namespaces still need it. Only reads are mocked, so gomock
+// fails if the host is removed, the namespace is unmapped or the subsystem is deleted.
+func TestUnpublish_EmptySubsystemUUID_SharedSubsystem(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ssName string
+	}{
+		{name: "OwnedSuperSubsystem", ssName: unpubSuperSSName},
+		{name: "ForeignSubsystemContainingHost", ssName: unpubForeignSSName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mock := mockapi.NewMockOntapAPI(mockCtrl)
+			d := newNVMeDriver(mock, nil, nil)
+
+			sharedHosts := []*api.NvmeSubsystemHost{{NQN: unpubHostNQN}, {NQN: unpubOtherHostNQN}}
+			mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+				Return([]api.NVMeSubsystem{{UUID: "sharedSSUUID", Name: tc.ssName}}, nil)
+			// Host check (foreign only), RemoveHostFromSubsystem check, otherHostsNeedNamespace check
+			mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "sharedSSUUID").Return(sharedHosts, nil).MinTimes(2).MaxTimes(3)
+			mock.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, "sharedSSUUID").
+				Return([]string{unpubNamespaceUUID, unpubOtherNSUUID}, nil)
+			mock.EXPECT().NVMeIsNamespaceMapped(ctx, "sharedSSUUID", unpubNamespaceUUID).Return(true, nil)
+			mock.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, "sharedSSUUID").Return(int64(2), nil)
+
+			volConfig := newUnpublishVolConfig("")
+			publishInfo := newUnpublishPublishInfo(unpubHostNQN)
+			// This host still has another namespace from the subsystem, and another node still has this volume.
+			publishInfo.HostNVMeNamespaceUUIDs = []string{unpubOtherNSUUID}
+			publishInfo.Nodes = []*models.Node{{Name: "otherNode", NQN: unpubOtherHostNQN}}
+
+			assert.NoError(t, d.Unpublish(ctx, volConfig, publishInfo))
+			// The namespace is still mapped for the other node, so the access info is kept.
+			assert.Equal(t, "nqn.fake.subsystem", volConfig.AccessInfo.NVMeSubsystemNQN)
+			assert.Equal(t, []string{"1.2.3.4"}, volConfig.AccessInfo.NVMeTargetIPs)
+		})
+	}
+}
+
+// TestUnpublish_EmptySubsystemUUID_TwoSubsystems covers the loop continuing after the first subsystem is cleaned
+// up, firing each fault-injection hook only once, and keeping the access info when a later subsystem fails.
+func TestUnpublish_EmptySubsystemUUID_TwoSubsystems(t *testing.T) {
+	twoSubsystems := []api.NVMeSubsystem{
+		{UUID: "nodeSSUUID", Name: unpubNodeSSName},
+		{UUID: "superSSUUID", Name: unpubSuperSSName},
+	}
+
+	t.Run("BothCleanedUpHooksFireOnce", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return(twoSubsystems, nil)
+		expectFullSubsystemCleanup(mock, "nodeSSUUID", true)
+		expectFullSubsystemCleanup(mock, "superSSUUID", true)
+
+		hostHookCalls, unmapHookCalls := 0, 0
+		volConfig := newUnpublishVolConfig("")
+		err := unpublishNVMeVolume(ctx, mock, volConfig, newUnpublishPublishInfo(unpubHostNQN), unpubNodeSSName,
+			func() error { hostHookCalls++; return nil }, func() error { unmapHookCalls++; return nil })
+
+		assert.NoError(t, err)
+		assert.Equal(t, 1, hostHookCalls)
+		assert.Equal(t, 1, unmapHookCalls)
+		assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemNQN)
+		assert.Empty(t, volConfig.AccessInfo.NVMeTargetIPs)
+	})
+
+	t.Run("SecondFailsAccessInfoKept", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return(twoSubsystems, nil)
+		expectFullSubsystemCleanup(mock, "nodeSSUUID", true)
+		mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "superSSUUID").Return(nil, fmt.Errorf("ONTAP unavailable"))
+
+		volConfig := newUnpublishVolConfig("")
+		err := unpublishNVMeVolume(ctx, mock, volConfig, newUnpublishPublishInfo(unpubHostNQN), unpubNodeSSName,
+			nil, nil)
+
+		assert.Error(t, err)
+		assert.Equal(t, "nqn.fake.subsystem", volConfig.AccessInfo.NVMeSubsystemNQN)
+		assert.Equal(t, []string{"1.2.3.4"}, volConfig.AccessInfo.NVMeTargetIPs)
+	})
+
+	t.Run("NilHooksDoNotPanic", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+			Return([]api.NVMeSubsystem{{UUID: "nodeSSUUID", Name: unpubNodeSSName}}, nil)
+		expectFullSubsystemCleanup(mock, "nodeSSUUID", true)
+
+		assert.NotPanics(t, func() {
+			assert.NoError(t, unpublishNVMeVolume(ctx, mock, newUnpublishVolConfig(""),
+				newUnpublishPublishInfo(unpubHostNQN), unpubNodeSSName, nil, nil))
+		})
+	})
+
+	t.Run("HookErrorIsReturned", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return(twoSubsystems, nil)
+
+		err := unpublishNVMeVolume(ctx, mock, newUnpublishVolConfig(""), newUnpublishPublishInfo(unpubHostNQN),
+			unpubNodeSSName, func() error { return fmt.Errorf("injected") }, nil)
+
+		assert.ErrorContains(t, err, "injected")
+	})
+}
+
+// TestUnpublish_SubsystemNoLongerExists verifies that a recorded subsystem that was removed from ONTAP is treated
+// as already unpublished, that the namespace is then looked up in case it is still mapped elsewhere for this host,
+// and that the stale subsystem access info is cleared only once that succeeds.
+func TestUnpublish_SubsystemNoLongerExists(t *testing.T) {
+	deletedErr := errors.WrapWithNotFoundError(fmt.Errorf("404"), "subsystem %s not found", "deletedSubsystemUUID")
+
+	tests := []struct {
+		name        string
+		setupMocks  func(mock *mockapi.MockOntapAPI)
+		expectError bool
+	}{
+		{
+			name: "NamespaceNotMappedElsewhere",
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").Return(nil, deletedErr)
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).Return([]api.NVMeSubsystem{}, nil)
+			},
+		},
+		{
+			name: "NamespaceStillMappedToHostsNodeSubsystem",
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").Return(nil, deletedErr)
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return([]api.NVMeSubsystem{{UUID: "nodeSSUUID", Name: unpubNodeSSName}}, nil)
+				expectFullSubsystemCleanup(mock, "nodeSSUUID", true)
+			},
+		},
+		{
+			name: "LookupFails",
+			setupMocks: func(mock *mockapi.MockOntapAPI) {
+				mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").Return(nil, deletedErr)
+				mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).
+					Return(nil, fmt.Errorf("ONTAP unavailable"))
+			},
+			expectError: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mock := mockapi.NewMockOntapAPI(mockCtrl)
+			d := newNVMeDriver(mock, nil, nil)
+			test.setupMocks(mock)
+
+			volConfig := newUnpublishVolConfig("deletedSubsystemUUID")
+			err := d.Unpublish(ctx, volConfig, newUnpublishPublishInfo(unpubHostNQN))
+
+			if test.expectError {
+				assert.Error(t, err)
+				assert.Equal(t, "deletedSubsystemUUID", volConfig.AccessInfo.NVMeSubsystemUUID,
+					"access info must be kept until the unpublish succeeds")
+				return
+			}
+			assert.NoError(t, err)
+			assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemUUID)
+			assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemNQN)
+			assert.Empty(t, volConfig.AccessInfo.NVMeTargetIPs)
+		})
+	}
+}
+
+// namespaceLockAcquirable reports whether the namespace lock for uuid can be taken within timeout. If it can't, the
+// goroutine trying to take it stays blocked until the lock is released.
+func namespaceLockAcquirable(uuid string, timeout time.Duration) bool {
+	acquired := make(chan struct{})
+	go func() {
+		namespaceMutex.Lock(uuid)
+		namespaceMutex.Unlock(uuid)
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+// When the recorded subsystem is gone, the namespace lock must be held without a gap from the recorded-subsystem
+// check through the lookup of the subsystems the namespace is mapped to. Otherwise a concurrent publish of the
+// namespace could map it in between, and the lookup would treat that new mapping as leftover state. The gap can't
+// be observed from the mocks, so this checks that unpublishNVMeVolume holds the lock during both steps and that
+// unpublishNVMeVolumeFromMappedSubsystems doesn't take it itself, which it would only need to if the caller had
+// released it.
+func TestUnpublish_SubsystemNoLongerExists_NamespaceLockHeldThroughLookup(t *testing.T) {
+	t.Run("MappedSubsystemsLookupDoesNotTakeNamespaceLock", func(t *testing.T) {
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).DoAndReturn(
+			func(_ context.Context, _ string) ([]api.NVMeSubsystem, error) {
+				assert.True(t, namespaceLockAcquirable(unpubNamespaceUUID, 5*time.Second),
+					"unpublishNVMeVolumeFromMappedSubsystems must not take the namespace lock; the caller holds it")
+				return []api.NVMeSubsystem{}, nil
+			})
+
+		allUnmapped, err := unpublishNVMeVolumeFromMappedSubsystems(ctx, mock, newUnpublishVolConfig(""),
+			newUnpublishPublishInfo(unpubHostNQN), unpubNodeSSName, &nvmeUnpublishHooks{})
+
+		assert.NoError(t, err)
+		assert.True(t, allUnmapped)
+	})
+
+	t.Run("UnpublishHoldsNamespaceLockDuringCheckAndLookup", func(t *testing.T) {
+		deletedErr := errors.WrapWithNotFoundError(fmt.Errorf("404"), "subsystem %s not found",
+			"deletedSubsystemUUID")
+
+		mockCtrl := gomock.NewController(t)
+		mock := mockapi.NewMockOntapAPI(mockCtrl)
+		d := newNVMeDriver(mock, nil, nil)
+
+		mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").DoAndReturn(
+			func(_ context.Context, _ string) ([]*api.NvmeSubsystemHost, error) {
+				assert.False(t, namespaceLockAcquirable(unpubNamespaceUUID, 50*time.Millisecond),
+					"namespace lock not held during the recorded-subsystem check")
+				return nil, deletedErr
+			})
+		mock.EXPECT().NVMeGetSubsystemsForNamespace(ctx, unpubNamespaceUUID).DoAndReturn(
+			func(_ context.Context, _ string) ([]api.NVMeSubsystem, error) {
+				assert.False(t, namespaceLockAcquirable(unpubNamespaceUUID, 50*time.Millisecond),
+					"namespace lock not held during the lookup of mapped subsystems")
+				return []api.NVMeSubsystem{}, nil
+			})
+
+		assert.NoError(t, d.Unpublish(ctx, newUnpublishVolConfig("deletedSubsystemUUID"),
+			newUnpublishPublishInfo(unpubHostNQN)))
+		assert.True(t, namespaceLockAcquirable(unpubNamespaceUUID, 5*time.Second),
+			"namespace lock not released after unpublish")
+	})
+}
+
+// With no namespace UUID there is nothing to serialize on, so unpublish must not take the namespace lock on the
+// empty key, which would serialize unrelated unpublishes.
+func TestUnpublish_EmptyNamespaceUUID_DoesNotTakeNamespaceLock(t *testing.T) {
+	deletedErr := errors.WrapWithNotFoundError(fmt.Errorf("404"), "subsystem %s not found", "deletedSubsystemUUID")
+
+	mockCtrl := gomock.NewController(t)
+	mock := mockapi.NewMockOntapAPI(mockCtrl)
+	mock.EXPECT().NVMeGetHostsOfSubsystem(ctx, "deletedSubsystemUUID").Return(nil, deletedErr)
+
+	volConfig := newUnpublishVolConfig("deletedSubsystemUUID")
+	volConfig.AccessInfo.NVMeNamespaceUUID = ""
+
+	namespaceMutex.Lock("")
+	defer namespaceMutex.Unlock("")
+
+	done := make(chan error, 1)
+	go func() {
+		done <- unpublishNVMeVolume(ctx, mock, volConfig, newUnpublishPublishInfo(unpubHostNQN), unpubNodeSSName,
+			nil, nil)
+	}()
+
+	select {
+	case err := <-done:
+		assert.NoError(t, err)
+		assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemUUID)
+	case <-time.After(5 * time.Second):
+		t.Fatal("unpublish with an empty namespace UUID blocked on the namespace lock for the empty key")
+	}
+}
+
+func TestIsTridentNVMeSubsystemForUnpublish(t *testing.T) {
+	volConfig := &storage.VolumeConfig{Name: "pvc-fake", InternalName: "trident_pvc_fake"}
+	publishInfo := newUnpublishPublishInfo(unpubHostNQN)
+
+	assert.True(t, isTridentNVMeSubsystemForUnpublish(unpubSuperSSName, volConfig, publishInfo, unpubNodeSSName))
+	assert.True(t, isTridentNVMeSubsystemForUnpublish(unpubNodeSSName, volConfig, publishInfo, unpubNodeSSName))
+	assert.True(t, isTridentNVMeSubsystemForUnpublish("s_trident_pvc_fake", volConfig, publishInfo, unpubNodeSSName))
+
+	// Another Trident's SuperSubsystem, another node's subsystem, foreign and empty names are not owned.
+	assert.False(t, isTridentNVMeSubsystemForUnpublish(
+		superSubsystemNamePrefix+"otherTridentUUID_1", volConfig, publishInfo, unpubNodeSSName))
+	assert.False(t, isTridentNVMeSubsystemForUnpublish(
+		"otherHost_"+unpubTridentUUID, volConfig, publishInfo, unpubNodeSSName))
+	assert.False(t, isTridentNVMeSubsystemForUnpublish(unpubForeignSSName, volConfig, publishInfo, unpubNodeSSName))
+	assert.False(t, isTridentNVMeSubsystemForUnpublish("", volConfig, publishInfo, ""))
+	assert.False(t, isTridentNVMeSubsystemForUnpublish(unpubNodeSSName, volConfig, publishInfo, ""))
+	assert.False(t, isTridentNVMeSubsystemForUnpublish(unpubSuperSSName, volConfig,
+		&models.VolumePublishInfo{HostNQN: unpubHostNQN}, ""))
+
+	// Names that getNamespaceSpecificSubsystemName can't handle must not panic.
+	longVolConfig := &storage.VolumeConfig{Name: strings.Repeat("p", 70), InternalName: strings.Repeat("i", 70)}
+	assert.NotPanics(t, func() {
+		assert.False(t, isTridentNVMeSubsystemForUnpublish(unpubForeignSSName, longVolConfig, publishInfo, ""))
+	})
+}
+
+func TestNodeSpecificSubsystemNameForUnpublish(t *testing.T) {
+	_, expected, err := getUniqueNodeSpecificSubsystemName(
+		unpubHostName, unpubTridentUUID, nvmeSubsystemPrefix, maximumSubsystemNameLength)
+	assert.NoError(t, err)
+	assert.Equal(t, unpubNodeSSName, expected)
+	assert.Equal(t, expected, nodeSpecificSubsystemNameForUnpublish(newUnpublishPublishInfo(""), nvmeSubsystemPrefix))
+	assert.Empty(t, nodeSpecificSubsystemNameForUnpublish(&models.VolumePublishInfo{}, nvmeSubsystemPrefix))
+}
+
 func TestCreatePrepare(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mock := mockapi.NewMockOntapAPI(mockCtrl)
@@ -3754,7 +4322,7 @@ func TestImport(t *testing.T) {
 	// Test7: Error - Namespace mapped to subsystem
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(true, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{{Name: "mappedSubsystem", UUID: "mappedSubsystemUUID"}}, nil)
 	ns.State = "online"
 
 	err = d.Import(ctx, volConfig, originalName)
@@ -3764,8 +4332,7 @@ func TestImport(t *testing.T) {
 	// Test8: Error - Checking if namespace is mapped returns error
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false,
-		errors.New("error while checking namespace mapped"))
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return(nil, errors.New("error while checking namespace mapped"))
 
 	err = d.Import(ctx, volConfig, originalName)
 
@@ -3775,7 +4342,7 @@ func TestImport(t *testing.T) {
 	volConfig.ImportNotManaged = false
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	mAPI.EXPECT().VolumeRename(ctx, originalName,
 		volConfig.InternalName).Return(errors.New("error renaming volume"))
 
@@ -3795,7 +4362,7 @@ func TestImport(t *testing.T) {
 	vol.UUID = "import-uuid"
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	mAPI.EXPECT().VolumeRename(ctx, originalName, volConfig.InternalName).Return(nil)
 	mAPI.EXPECT().VolumeSetAutosizePolicy(ctx, volConfig.InternalName, "import-uuid", api.VolumeAutosizePolicy{
 		Mode:                 api.VolumeAutosizeModeGrow,
@@ -3825,7 +4392,7 @@ func TestImport_AutosizeResolveFailSkipsRename(t *testing.T) {
 	ns := &api.NVMeNamespace{Name: "/vol/cloneVol1/namespace0", Size: "100", UUID: "fakeUUID", State: "online"}
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 
 	err := d.Import(ctx, volConfig, originalName)
 
@@ -3847,7 +4414,7 @@ func TestNVMeImport_AutosizeUnparsableFlexvolSize(t *testing.T) {
 	ns := &api.NVMeNamespace{Name: "/vol/cloneVol1/namespace0", Size: "100", UUID: "fakeUUID", State: "online"}
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	mAPI.EXPECT().VolumeRename(gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 
 	err := d.Import(ctx, volConfig, originalName)
@@ -3870,7 +4437,7 @@ func TestNVMeImport_AutosizeApplyFailure(t *testing.T) {
 	ns := &api.NVMeNamespace{Name: "/vol/cloneVol1/namespace0", Size: "100", UUID: "fakeUUID", State: "online"}
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	// Import does not undo this rename when the autosize apply below fails, so a retry cannot find the volume.
 	// When Import rolls back, expect the VolumeRename back to originalName here.
 	mAPI.EXPECT().VolumeRename(ctx, originalName, volConfig.InternalName).Return(nil)
@@ -3911,7 +4478,7 @@ func TestImport_NoRename(t *testing.T) {
 	// Test successful import with --no-rename (VolumeRename should NOT be called)
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	// With --no-rename, VolumeRename should NOT be called
 	// Only label updates should happen (VolumeSetComment is called in the label update logic)
 
@@ -3945,7 +4512,7 @@ func TestImport_LUKSNamespace(t *testing.T) {
 	volConfig.Size = "20GB"
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 
 	beforeLUKSOverheadBytesStr, err := capacity.ToBytes(volConfig.Size)
 	if err != nil {
@@ -3992,7 +4559,7 @@ func TestImport_NameTemplate(t *testing.T) {
 	vol.Comment = "{\"provisioning\": {\"storageDriverName\": \"ontap-san\", \"backendName\": \"customBackendName\"}}"
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	mAPI.EXPECT().VolumeRename(ctx, originalName, volConfig.InternalName).Return(nil)
 	mAPI.EXPECT().VolumeSetComment(ctx, volConfig.InternalName, originalName, "import-uuid", gomock.Any()).Return(nil)
 
@@ -4040,7 +4607,7 @@ func TestImport_LongLabelError(t *testing.T) {
 	vol.Comment = "{\"provisioning\": {\"storageDriverName\": \"ontap-san\", \"backendName\": \"customBackendName\"}}"
 	mAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(vol, nil)
 	expectNVMeNamespaceGetByNameWildcard(mAPI, ctx, originalName).Return(ns, nil)
-	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, "", ns.UUID).Return(false, nil)
+	mAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{}, nil)
 	mAPI.EXPECT().VolumeRename(ctx, originalName, volConfig.InternalName).Return(nil)
 
 	err := d.Import(ctx, volConfig, originalName)
