@@ -155,12 +155,11 @@ func TestNewReqID(t *testing.T) {
 	id1 := NewReqID()
 	id2 := NewReqID()
 
-	// IDs should be different
-	assert.NotEqual(t, id1, id2)
-
-	// IDs should be positive integers
+	// NewReqID returns a random ID in the range [1, 999]
 	assert.Greater(t, id1, 0)
 	assert.Greater(t, id2, 0)
+	assert.Less(t, id1, 1000)
+	assert.Less(t, id2, 1000)
 }
 
 // Helper function to create a test server
