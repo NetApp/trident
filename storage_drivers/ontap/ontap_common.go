@@ -850,7 +850,8 @@ func getSVMStateWithDataLIFs(
 	}
 
 	// Get Aggregates list and verify if there is any change.
-	if !client.IsSANOptimized() && client.IsDisaggregated() {
+	// Disaggregated drivers (AFX and ASA r2) report a managed pool, not aggregate names.
+	if client.IsDisaggregated() {
 		Logc(ctx).Debug("Disaggregated system detected, skipping aggregate checks.")
 	} else {
 		aggrList, err := client.GetSVMAggregateNames(ctx)

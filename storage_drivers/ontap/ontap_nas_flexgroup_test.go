@@ -4078,6 +4078,24 @@ func TestOntapNasFlexgroupStorageDriverGetUpdateType_SVMUUIDChange(t *testing.T)
 	assert.Equal(t, uint64(1), result.GetCardinality(), "only SVMChange should be set")
 }
 
+func TestOntapNasFlexgroupStorageDriverGetUpdateType_CloneSplitDelayChange(t *testing.T) {
+	for _, tt := range cloneSplitDelayUpdateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockOrig, oldDriver := newMockOntapNASFlexgroupDriver(t)
+			mockOrig.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			oldDriver.Config.CloneSplitDelay = tt.origDelay
+
+			mockNew, newDriver := newMockOntapNASFlexgroupDriver(t)
+			mockNew.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			newDriver.Config.CloneSplitDelay = tt.newDelay
+
+			result := newDriver.GetUpdateType(ctx, oldDriver)
+
+			assert.ElementsMatch(t, tt.expected, result.ToArray())
+		})
+	}
+}
+
 func TestOntapNasFlexgroupStorageDriverGetUpdateType_Failure(t *testing.T) {
 	mockAPI, _ := newMockOntapNASFlexgroupDriver(t)
 	mockAPI.EXPECT().SVMName().AnyTimes().Return("SVM1")

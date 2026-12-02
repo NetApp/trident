@@ -12385,6 +12385,40 @@ func TestGetSVMState(t *testing.T) {
 	assert.False(t, code.Contains(storage.BackendStateAPIVersionChange), "Should reflect NO change in ONTAP version")
 }
 
+func TestGetSVMState_DisaggregatedSkipsAggregateCheck(t *testing.T) {
+	tests := []struct {
+		name          string
+		sanOptimized  bool
+		disaggregated bool
+		poolsChanged  bool
+	}{
+		{name: "ASA r2", sanOptimized: true, disaggregated: true, poolsChanged: false},
+		{name: "AFX", sanOptimized: false, disaggregated: true, poolsChanged: false},
+		{name: "Unified", sanOptimized: false, disaggregated: false, poolsChanged: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			mockAPI := mockapi.NewMockOntapAPI(gomock.NewController(t))
+			mockAPI.EXPECT().IsSANOptimized().Return(tt.sanOptimized).AnyTimes()
+			mockAPI.EXPECT().IsDisaggregated().Return(tt.disaggregated).AnyTimes()
+			mockAPI.EXPECT().GetSVMState(gomock.Any()).Return(models.SvmStateRunning, nil)
+			if !tt.disaggregated {
+				mockAPI.EXPECT().GetSVMAggregateNames(ctx).Return([]string{"aggr1"}, nil)
+			}
+			mockAPI.EXPECT().NetInterfaceGetDataLIFs(ctx, sa.ISCSI).Return(upDataLIFs("1.2.3.4"), nil)
+			mockAPI.EXPECT().APIVersion(ctx, true).Return("9.17.1", nil)
+			mockAPI.EXPECT().APIVersion(ctx, false).Return("9.17.1", nil)
+
+			state, code := getSVMState(ctx, mockAPI, sa.ISCSI, []string{managedStoragePoolName})
+
+			assert.Equal(t, "", state)
+			assert.Equal(t, tt.poolsChanged, code.Contains(storage.BackendStatePoolsChange))
+		})
+	}
+}
+
 func TestConstructLabelsFromConfigs(t *testing.T) {
 	ctx := context.Background()
 
@@ -15360,6 +15394,18 @@ func upDataLIFs(addresses ...string) api.DataLIFs {
 		dataLIFs = append(dataLIFs, api.DataLIF{Address: address, State: api.DataLIFStateUp})
 	}
 	return dataLIFs
+}
+
+// cloneSplitDelayUpdateTests drive each driver's GetUpdateType_CloneSplitDelayChange test.
+var cloneSplitDelayUpdateTests = []struct {
+	name      string
+	origDelay string
+	newDelay  string
+	expected  []uint32
+}{
+	{name: "Changed", origDelay: "86400", newDelay: "60", expected: []uint32{storage.CloneSplitDelayChange}},
+	{name: "Unchanged", origDelay: "60", newDelay: "60"},
+	{name: "Empty is the default", origDelay: "", newDelay: "86400"},
 }
 
 func TestReconcileExistingFlexvol(t *testing.T) {

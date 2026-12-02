@@ -1287,6 +1287,16 @@ func (d *NASFlexGroupStorageDriver) DeleteSnapshot(
 	return nil
 }
 
+// SnapshotDeleteState returns the clone split timers for busy snapshot deletes.
+func (d *NASFlexGroupStorageDriver) SnapshotDeleteState() *sync.Map {
+	return d.cloneSplitTimers
+}
+
+// SetSnapshotDeleteState adopts the clone split timers of the driver this one replaces.
+func (d *NASFlexGroupStorageDriver) SetSnapshotDeleteState(state *sync.Map) {
+	d.cloneSplitTimers = state
+}
+
 // Get tests the existence of a FlexGroup. Returns nil if the FlexGroup
 // exists and an error otherwise.
 func (d *NASFlexGroupStorageDriver) Get(ctx context.Context, volConfig *storage.VolumeConfig) error {
@@ -1606,6 +1616,10 @@ func (d *NASFlexGroupStorageDriver) GetUpdateType(_ context.Context, driverOrig 
 
 	if svmChanged(d.Config.SVM, dOrig.Config.SVM, d.API, dOrig.API) {
 		bitmap.Add(storage.SVMChange)
+	}
+
+	if getCloneSplitDelay(&d.Config) != getCloneSplitDelay(&dOrig.Config) {
+		bitmap.Add(storage.CloneSplitDelayChange)
 	}
 
 	return bitmap

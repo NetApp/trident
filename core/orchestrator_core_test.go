@@ -11385,6 +11385,78 @@ func TestUpdateBackendByBackendUUID_UnnamedConfig(t *testing.T) {
 	}
 }
 
+// TestUpdateBackendByBackendUUID_SnapshotDeleteState pins that a backend update hands the original driver's
+// snapshot delete state to the replacement driver, and does not when the update moves the backend to another SVM.
+func TestUpdateBackendByBackendUUID_SnapshotDeleteState(t *testing.T) {
+	const bName = "fake-backend"
+	origConfig := map[string]interface{}{
+		"version": 1, "storageDriverName": "fake", "backendName": bName, "protocol": config.File,
+	}
+
+	tests := []struct {
+		name      string
+		newConfig map[string]interface{}
+		carried   bool
+	}{
+		{
+			name:      "UnchangedConfigCarriesState",
+			newConfig: origConfig,
+			carried:   true,
+		},
+		{
+			name: "SVMChangeDoesNotCarryState",
+			newConfig: map[string]interface{}{
+				"version": 1, "storageDriverName": "fake", "backendName": bName, "protocol": config.File,
+				"svm": "updated-svm",
+			},
+			carried: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			mockStoreClient := mockpersistentstore.NewMockStoreClient(mockCtrl)
+			mockStoreClient.EXPECT().AddBackend(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			mockStoreClient.EXPECT().UpdateBackend(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+			o := getOrchestrator(t, false)
+			o.storeClient = mockStoreClient
+
+			configJSON, err := json.Marshal(origConfig)
+			require.NoError(t, err, "the original backend config must marshal")
+			origBackendExt, err := o.AddBackend(ctx(), string(configJSON), "")
+			require.NoError(t, err, "adding the original backend must succeed")
+
+			origBackend, err := o.getBackendByBackendUUID(origBackendExt.BackendUUID)
+			require.NoError(t, err, "the original backend must be registered")
+			origDriver, ok := origBackend.Driver().(*fakedriver.StorageDriver)
+			require.True(t, ok, "the original backend must use the fake driver")
+			state := &sync.Map{}
+			origDriver.SetSnapshotDeleteState(state)
+
+			configJSON, err = json.Marshal(tt.newConfig)
+			require.NoError(t, err, "the updated backend config must marshal")
+			_, err = o.UpdateBackendByBackendUUID(ctx(), bName, string(configJSON), origBackendExt.BackendUUID, "")
+			require.NoError(t, err, "the backend update must succeed")
+
+			newBackend, err := o.getBackendByBackendUUID(origBackendExt.BackendUUID)
+			require.NoError(t, err, "the updated backend must keep its UUID")
+			newDriver, ok := newBackend.Driver().(*fakedriver.StorageDriver)
+			require.True(t, ok, "the updated backend must use the fake driver")
+			require.NotSame(t, origDriver, newDriver, "the update must replace the driver")
+
+			if tt.carried {
+				assert.Same(t, state, newDriver.SnapshotDeleteState(),
+					"the replacement driver must share the original driver's snapshot delete state")
+			} else {
+				assert.Nil(t, newDriver.SnapshotDeleteState(),
+					"an SVM change must not hand the original snapshot delete state to the replacement driver")
+			}
+		})
+	}
+}
+
 func TestReconcileVolumePublications_AddsPublicationForLegacyVolume(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockStoreClient := mockpersistentstore.NewMockStoreClient(mockCtrl)

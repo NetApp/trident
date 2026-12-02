@@ -4080,6 +4080,75 @@ func TestPublishedNodesForBackendSkipsMissingNode(t *testing.T) {
 	assert.Equal(t, "node-a", got[0].Name)
 }
 
+// TestUpdateBackendByBackendUUIDConcurrentCore_SnapshotDeleteState pins that a backend update hands the original
+// driver's snapshot delete state to the replacement driver, and does not when the update moves the backend to
+// another SVM.
+func TestUpdateBackendByBackendUUIDConcurrentCore_SnapshotDeleteState(t *testing.T) {
+	const (
+		backendName = "fake-backend"
+		backendUUID = "fake-backend-uuid"
+	)
+
+	tests := []struct {
+		name      string
+		newConfig map[string]interface{}
+		carried   bool
+	}{
+		{
+			name: "UnchangedConfigCarriesState",
+			newConfig: map[string]interface{}{
+				"version": 1, "storageDriverName": "fake", "backendName": backendName, "protocol": config.File,
+				"volumeAccess": "1.0.0.1",
+			},
+			carried: true,
+		},
+		{
+			name: "SVMChangeDoesNotCarryState",
+			newConfig: map[string]interface{}{
+				"version": 1, "storageDriverName": "fake", "backendName": backendName, "protocol": config.File,
+				"volumeAccess": "1.0.0.1", "svm": "updated-svm",
+			},
+			carried: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db.Initialize()
+
+			mockCtrl := gomock.NewController(t)
+			mockStoreClient := mockpersistentstore.NewMockStoreClient(mockCtrl)
+			mockStoreClient.EXPECT().UpdateBackend(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+			o := getConcurrentOrchestrator()
+			o.storeClient = mockStoreClient
+			defer persistenceCleanup(t, o)
+
+			origDriver := fakedriver.NewFakeStorageDriver(testCtx, getFakeStorageDriverConfig(backendName))
+			state := &sync.Map{}
+			origDriver.SetSnapshotDeleteState(state)
+			addBackendsToCache(t, getFakeBackend(backendName, backendUUID, origDriver))
+
+			configJSON, err := json.Marshal(tt.newConfig)
+			require.NoError(t, err, "the updated backend config must marshal")
+			_, err = o.UpdateBackendByBackendUUID(testCtx, backendName, string(configJSON), backendUUID, "")
+			require.NoError(t, err, "the backend update must succeed")
+
+			newDriver, ok := getBackendByUuidFromCache(t, backendUUID).Driver().(*fakedriver.StorageDriver)
+			require.True(t, ok, "the updated backend must use the fake driver")
+			require.NotSame(t, origDriver, newDriver, "the update must replace the driver")
+
+			if tt.carried {
+				assert.Same(t, state, newDriver.SnapshotDeleteState(),
+					"the replacement driver must share the original driver's snapshot delete state")
+			} else {
+				assert.Nil(t, newDriver.SnapshotDeleteState(),
+					"an SVM change must not hand the original snapshot delete state to the replacement driver")
+			}
+		})
+	}
+}
+
 // TestUpsertBackend_NodeAccessReconciledBeforeVolumesRestored is a regression test for a bug where,
 // during a backend update, node access (e.g. ONTAP export policy rules) is reconciled against a
 // brand-new backend object whose Volumes() map is still empty. updateBackend() unconditionally

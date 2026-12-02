@@ -114,6 +114,14 @@ type DataLIFPublishConfirmer interface {
 	ConfirmDataLIFsPublished()
 }
 
+// SnapshotDeleteStateCarrier is implemented by drivers that keep in-memory state for busy snapshot
+// deletes, such as clone split timers. When the core replaces a driver for the same backend, it
+// hands this state to the replacement so pending waits are not restarted.
+type SnapshotDeleteStateCarrier interface {
+	SnapshotDeleteState() *sync.Map
+	SetSnapshotDeleteState(state *sync.Map)
+}
+
 type persistedBackendNameKey struct{}
 
 // WithPersistedBackendName records the name a backend was persisted under, so a driver recreated
@@ -1164,6 +1172,7 @@ const (
 	PrefixChange
 	CredentialsChange
 	SVMChange
+	CloneSplitDelayChange
 )
 
 const (

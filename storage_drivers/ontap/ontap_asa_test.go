@@ -2641,6 +2641,24 @@ func TestASAGetUpdateType_SVMUUIDChange(t *testing.T) {
 	assert.Equal(t, uint64(1), result.GetCardinality(), "only SVMChange should be set")
 }
 
+func TestASAGetUpdateType_CloneSplitDelayChange(t *testing.T) {
+	for _, tt := range cloneSplitDelayUpdateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockOrig, oldDriver := newMockOntapASADriver(t)
+			mockOrig.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			oldDriver.Config.CloneSplitDelay = tt.origDelay
+
+			mockNew, newDriver := newMockOntapASADriver(t)
+			mockNew.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			newDriver.Config.CloneSplitDelay = tt.newDelay
+
+			result := newDriver.GetUpdateType(ctx, oldDriver)
+
+			assert.ElementsMatch(t, tt.expected, result.ToArray())
+		})
+	}
+}
+
 func TestGetVolumeExternalWrappersASA(t *testing.T) {
 	type testCase struct {
 		name               string
@@ -3136,6 +3154,22 @@ func TestGetBackendStateASA(t *testing.T) {
 			assert.Equal(t, tt.expectedState, state, tt.expectedReason)
 		})
 	}
+}
+
+func TestGetBackendStateASA_ASAr2ManagedPool(t *testing.T) {
+	mockAPI, driver := newMockOntapASADriver(t)
+	driver.Config.SANType = sa.ISCSI
+	mockAPI.EXPECT().IsSANOptimized().Return(true).AnyTimes()
+	mockAPI.EXPECT().GetSVMState(gomock.Any()).Return(restAPIModels.SvmStateRunning, nil)
+	mockAPI.EXPECT().NetInterfaceGetDataLIFs(ctx, sa.ISCSI).Return(upDataLIFs("127.0.0.1"), nil)
+	mockAPI.EXPECT().APIVersion(ctx, true).Return("9.17.1", nil)
+	mockAPI.EXPECT().APIVersion(ctx, false).Return("9.17.1", nil)
+
+	state, code := driver.GetBackendState(ctx)
+
+	assert.Equal(t, "", state)
+	assert.False(t, code.Contains(storage.BackendStatePoolsChange),
+		"the managed pool should not be compared with aggregate names")
 }
 
 func TestEnablePublishEnforcementASA(t *testing.T) {

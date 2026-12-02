@@ -1368,6 +1368,16 @@ func (d *SANStorageDriver) DeleteSnapshot(
 	return nil
 }
 
+// SnapshotDeleteState returns the clone split timers for busy snapshot deletes.
+func (d *SANStorageDriver) SnapshotDeleteState() *sync.Map {
+	return d.cloneSplitTimers
+}
+
+// SetSnapshotDeleteState adopts the clone split timers of the driver this one replaces.
+func (d *SANStorageDriver) SetSnapshotDeleteState(state *sync.Map) {
+	d.cloneSplitTimers = state
+}
+
 // GetGroupSnapshotTarget returns a set of information about the target of a group snapshot.
 // This information is used to gather information in a consistent way across storage drivers.
 func (d *SANStorageDriver) GetGroupSnapshotTarget(
@@ -1681,6 +1691,10 @@ func (d *SANStorageDriver) GetUpdateType(_ context.Context, driverOrig storage.D
 
 	if svmChanged(d.Config.SVM, dOrig.Config.SVM, d.API, dOrig.API) {
 		bitmap.Add(storage.SVMChange)
+	}
+
+	if getCloneSplitDelay(&d.Config) != getCloneSplitDelay(&dOrig.Config) {
+		bitmap.Add(storage.CloneSplitDelayChange)
 	}
 
 	return bitmap

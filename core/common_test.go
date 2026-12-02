@@ -5,9 +5,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1396,6 +1398,80 @@ func TestRestorePersistedBackendName(t *testing.T) {
 			restorePersistedBackendName(context.Background(), backend, tt.persistedName)
 
 			assert.Equal(t, tt.expected, backend.Name())
+		})
+	}
+}
+
+type snapshotDeleteStateTestDriver struct {
+	storage.Driver
+	state *sync.Map
+}
+
+func (d *snapshotDeleteStateTestDriver) SnapshotDeleteState() *sync.Map {
+	return d.state
+}
+
+func (d *snapshotDeleteStateTestDriver) SetSnapshotDeleteState(state *sync.Map) {
+	d.state = state
+}
+
+func TestCarrySnapshotDeleteState(t *testing.T) {
+	origState := &sync.Map{}
+
+	tests := []struct {
+		name        string
+		origDriver  storage.Driver
+		updateTypes []uint32
+		carried     bool
+	}{
+		{
+			name:       "No update types",
+			origDriver: &snapshotDeleteStateTestDriver{state: origState},
+			carried:    true,
+		},
+		{
+			name:        "Password changed",
+			origDriver:  &snapshotDeleteStateTestDriver{state: origState},
+			updateTypes: []uint32{storage.PasswordChange},
+			carried:     true,
+		},
+		{
+			name:        "SVM changed",
+			origDriver:  &snapshotDeleteStateTestDriver{state: origState},
+			updateTypes: []uint32{storage.SVMChange},
+		},
+		{
+			name:        "cloneSplitDelay changed",
+			origDriver:  &snapshotDeleteStateTestDriver{state: origState},
+			updateTypes: []uint32{storage.CloneSplitDelayChange},
+		},
+		{
+			name:       "Original driver has no state",
+			origDriver: &snapshotDeleteStateTestDriver{},
+		},
+		{
+			name:       "Original driver is not a carrier",
+			origDriver: struct{ storage.Driver }{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			originalBackend := storage.NewTestStorageBackend()
+			originalBackend.SetDriver(tt.origDriver)
+
+			newState := &sync.Map{}
+			newDriver := &snapshotDeleteStateTestDriver{state: newState}
+			backend := storage.NewTestStorageBackend()
+			backend.SetDriver(newDriver)
+
+			carrySnapshotDeleteState(context.Background(), originalBackend, backend, roaring.BitmapOf(tt.updateTypes...))
+
+			expected := newState
+			if tt.carried {
+				expected = origState
+			}
+			assert.Same(t, expected, newDriver.state)
 		})
 	}
 }

@@ -844,6 +844,22 @@ func TestNVMeGetUpdateType_SVMUUIDChange(t *testing.T) {
 	assert.Equal(t, uint64(1), result.GetCardinality(), "only SVMChange should be set")
 }
 
+func TestNVMeGetUpdateType_CloneSplitDelayChange(t *testing.T) {
+	for _, tt := range cloneSplitDelayUpdateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldDriver := newNVMeDriver(nil, nil, nil)
+			oldDriver.Config.CloneSplitDelay = tt.origDelay
+
+			newDriver := newNVMeDriver(nil, nil, nil)
+			newDriver.Config.CloneSplitDelay = tt.newDelay
+
+			result := newDriver.GetUpdateType(ctx, oldDriver)
+
+			assert.ElementsMatch(t, tt.expected, result.ToArray())
+		})
+	}
+}
+
 func TestNVMeGetUpdateType_NilDataLIF(t *testing.T) {
 	d1 := newNVMeDriver(nil, nil, nil)
 	d2 := newNVMeDriver(nil, nil, nil)

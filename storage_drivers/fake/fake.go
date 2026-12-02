@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -85,6 +86,10 @@ type StorageDriver struct {
 	// ReconcileNodeAccessCalls records the nodes argument passed to each ReconcileNodeAccess call, in
 	// call order, so tests can assert on what the driver actually received instead of recomputing it.
 	ReconcileNodeAccessCalls [][]*models.Node
+
+	// snapshotDeleteState is never read by this driver. It is here so that tests can check whether
+	// a backend update hands it to the replacement driver.
+	snapshotDeleteState *sync.Map
 }
 
 // String implements Stringer interface for the FakeStorageDriver driver
@@ -1052,6 +1057,16 @@ func (d *StorageDriver) DeleteSnapshot(
 	d.DestroyedSnapshots[snapConfig.ID()] = true
 
 	return nil
+}
+
+// SnapshotDeleteState returns the snapshot delete state this driver holds.
+func (d *StorageDriver) SnapshotDeleteState() *sync.Map {
+	return d.snapshotDeleteState
+}
+
+// SetSnapshotDeleteState adopts the snapshot delete state of the driver this one replaces.
+func (d *StorageDriver) SetSnapshotDeleteState(state *sync.Map) {
+	d.snapshotDeleteState = state
 }
 
 // GetGroupSnapshotTarget returns a set of information about the target of a group snapshot.

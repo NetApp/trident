@@ -1573,6 +1573,16 @@ func (d *NASQtreeStorageDriver) DeleteSnapshot(
 	return nil
 }
 
+// SnapshotDeleteState returns the clone split timers for busy snapshot deletes.
+func (d *NASQtreeStorageDriver) SnapshotDeleteState() *sync.Map {
+	return d.cloneSplitTimers
+}
+
+// SetSnapshotDeleteState adopts the clone split timers of the driver this one replaces.
+func (d *NASQtreeStorageDriver) SetSnapshotDeleteState(state *sync.Map) {
+	d.cloneSplitTimers = state
+}
+
 // Get tests for the existence of a volume
 func (d *NASQtreeStorageDriver) Get(ctx context.Context, volConfig *storage.VolumeConfig) error {
 	name := volConfig.InternalName
@@ -2693,6 +2703,10 @@ func (d *NASQtreeStorageDriver) GetUpdateType(_ context.Context, driverOrig stor
 
 	if svmChanged(d.Config.SVM, dOrig.Config.SVM, d.API, dOrig.API) {
 		bitmap.Add(storage.SVMChange)
+	}
+
+	if getCloneSplitDelay(&d.Config) != getCloneSplitDelay(&dOrig.Config) {
+		bitmap.Add(storage.CloneSplitDelayChange)
 	}
 
 	return bitmap

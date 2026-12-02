@@ -2753,6 +2753,24 @@ func TestGetUpdateTypeASANVMe_SVMUUIDChange(t *testing.T) {
 	assert.Equal(t, uint64(1), result.GetCardinality(), "only SVMChange should be set")
 }
 
+func TestGetUpdateTypeASANVMe_CloneSplitDelayChange(t *testing.T) {
+	for _, tt := range cloneSplitDelayUpdateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockOrig, oldDriver := newMockOntapASANVMeDriver(t)
+			mockOrig.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			oldDriver.Config.CloneSplitDelay = tt.origDelay
+
+			mockNew, newDriver := newMockOntapASANVMeDriver(t)
+			mockNew.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			newDriver.Config.CloneSplitDelay = tt.newDelay
+
+			result := newDriver.GetUpdateType(ctx, oldDriver)
+
+			assert.ElementsMatch(t, tt.expected, result.ToArray())
+		})
+	}
+}
+
 func TestGetVolumeExternalWrappersASANVMe(t *testing.T) {
 	type testCase struct {
 		name               string

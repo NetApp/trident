@@ -1626,6 +1626,7 @@ func (o *TridentOrchestrator) updateBackendByBackendUUID(
 			Logc(ctx).Debug("Copied volumes forward.")
 		}
 	}
+	carrySnapshotDeleteState(ctx, originalBackend, backend, updateTypes)
 	originalBackend.Terminate(ctx)
 	o.backends[backend.BackendUUID()] = backend
 
@@ -6888,7 +6889,7 @@ func (o *TridentOrchestrator) reconcileBackendState(ctx context.Context, b stora
 		}
 
 		if logMessage != "" {
-			Logc(ctx).Debugf(logMessage, b.Name())
+			Logc(ctx).Infof(logMessage, b.Name())
 
 			// Getting the marshaled driver's config.
 			bytes, err := b.MarshalDriverConfig()

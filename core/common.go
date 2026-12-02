@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2"
 	"golang.org/x/time/rate"
 
 	"github.com/netapp/trident/config"
@@ -134,6 +135,42 @@ func restorePersistedBackendName(ctx context.Context, backend storage.Backend, p
 		"persistedName": persistedName,
 	}).Info("Restoring persisted backend name.")
 	backend.SetName(persistedName)
+}
+
+// carrySnapshotDeleteState hands the original driver's busy snapshot delete state to the driver
+// replacing it, so a backend update does not restart clone split waits. The state is shared, not
+// copied, because the original driver may still finish an in-flight delete. State is not carried
+// when the update points the backend at a different SVM, or when it changes cloneSplitDelay, because
+// the carried waits were armed with the old delay.
+func carrySnapshotDeleteState(
+	ctx context.Context, originalBackend, backend storage.Backend, updateTypes *roaring.Bitmap,
+) {
+	from, ok := originalBackend.Driver().(storage.SnapshotDeleteStateCarrier)
+	if !ok {
+		return
+	}
+	to, ok := backend.Driver().(storage.SnapshotDeleteStateCarrier)
+	if !ok {
+		return
+	}
+
+	fields := LogFields{"backend": backend.Name(), "backendUUID": backend.BackendUUID()}
+	switch {
+	case updateTypes.Contains(storage.SVMChange):
+		Logc(ctx).WithFields(fields).Info("Backend SVM changed; not carrying snapshot delete state forward.")
+		return
+	case updateTypes.Contains(storage.CloneSplitDelayChange):
+		Logc(ctx).WithFields(fields).Info(
+			"Backend cloneSplitDelay changed; not carrying snapshot delete state forward.")
+		return
+	}
+
+	state := from.SnapshotDeleteState()
+	if state == nil {
+		return
+	}
+	to.SetSnapshotDeleteState(state)
+	Logc(ctx).WithFields(fields).Debug("Carried snapshot delete state forward to the updated backend.")
 }
 
 var (

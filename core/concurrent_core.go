@@ -1961,6 +1961,7 @@ func (o *ConcurrentTridentOrchestrator) upsertBackend(
 
 	// For update backend request, terminate the old backend and update the volumes in backend
 	if originalBackend != nil {
+		carrySnapshotDeleteState(ctx, originalBackend, backend, updateTypes)
 		originalBackend.Terminate(ctx)
 	}
 
@@ -8383,7 +8384,7 @@ func (o *ConcurrentTridentOrchestrator) reconcileBackendState(ctx context.Contex
 		}
 
 		if logMessage != "" {
-			Logc(ctx).WithFields(logFields).Debug(logMessage)
+			Logc(ctx).WithFields(logFields).Info(logMessage)
 
 			// Getting the marshaled driver's config.
 			configBytes, configErr := backend.MarshalDriverConfig()

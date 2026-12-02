@@ -3966,6 +3966,24 @@ func TestOntapNasQtreeGetUpdateType_SVMUUIDChange(t *testing.T) {
 	assert.Equal(t, uint64(1), result.GetCardinality(), "only SVMChange should be set")
 }
 
+func TestOntapNasQtreeGetUpdateType_CloneSplitDelayChange(t *testing.T) {
+	for _, tt := range cloneSplitDelayUpdateTests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockOrig, oldDriver := newMockOntapNasQtreeDriver(t)
+			mockOrig.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			oldDriver.Config.CloneSplitDelay = tt.origDelay
+
+			mockNew, newDriver := newMockOntapNasQtreeDriver(t)
+			mockNew.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
+			newDriver.Config.CloneSplitDelay = tt.newDelay
+
+			result := newDriver.GetUpdateType(ctx, oldDriver)
+
+			assert.ElementsMatch(t, tt.expected, result.ToArray())
+		})
+	}
+}
+
 func TestGetUpdateType_InvalidOldDriver(t *testing.T) {
 	var oldDriver storage.Driver = nil
 	_, newDriver := newMockOntapNasQtreeDriver(t)
