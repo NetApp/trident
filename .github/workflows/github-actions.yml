@@ -236,7 +236,7 @@ jobs:
             hide_complexity: true
             indicators: false
             output: both
-            thresholds: '75 100'
+            thresholds: '85 100'
 
         - name: Ensure coverage report is writable
           run: |
