@@ -4,12 +4,15 @@ package nvme
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 	"slices"
 	"time"
 
 	"github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
+	"github.com/netapp/trident/pkg/host/service/block"
+	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/nvme"
 	"github.com/netapp/trident/pkg/host/storage"
 	"github.com/netapp/trident/pkg/locks"
@@ -27,16 +30,19 @@ const (
 
 // Start starts the periodic self-healing loop. A non-positive cfg.Interval disables it. The first pass runs
 // after cfg.Delay, so that the NVMe and iSCSI loops run apart; later passes run every cfg.Interval.
-// Start and Stop are each called once.
-func (d *Driver) Start(ctx context.Context, cfg *storage.HealConfig) error {
+// The loop outlives ctx: it keeps ctx's values (log fields) but not its cancellation, and runs until Stop.
+// Calling Start again replaces the running loop.
+func (d *Driver) Start(parentCtx context.Context, cfg *storage.HealConfig) error {
 	if d.driverContext != config.ContextCSI {
-		Logc(ctx).WithField("driverContext", d.driverContext).Info("NVMe self-healing is not compatible with this context.")
+		Logc(parentCtx).WithField("driverContext", d.driverContext).Info("NVMe self-healing is not compatible with this context.")
 		return nil
 	}
 	if cfg.Interval <= 0 {
-		Logc(ctx).Info("NVMe self-healing is disabled.")
+		Logc(parentCtx).Info("NVMe self-healing is disabled.")
 		return nil
 	}
+
+	ctx := GenerateRequestContext(context.WithoutCancel(parentCtx), "", ContextSourcePeriodic, WorkflowNodeHealNVMe, LogLayerCore)
 	Logc(ctx).WithFields(LogFields{
 		"NVMeSelfHealingInterval": cfg.Interval,
 		"delay":                   cfg.Delay,
@@ -46,22 +52,30 @@ func (d *Driver) Start(ctx context.Context, cfg *storage.HealConfig) error {
 	if delay <= 0 {
 		delay = cfg.Interval
 	}
-	d.healingStopCh = make(chan any)
-	d.healingTicker = time.NewTicker(delay)
+
+	d.healLock.Lock()
+	defer d.healLock.Unlock()
+	if d.stopHeal != nil {
+		d.stopHeal()
+	}
+	healCtx, stopHeal := context.WithCancel(ctx)
+	ticker := time.NewTicker(delay)
+	d.stopHeal = stopHeal
 
 	go func() {
+		defer ticker.Stop()
 		resetTicker := true
 		for {
 			select {
-			case tick := <-d.healingTicker.C:
-				Logc(ctx).WithField("tick", tick).Debug("NVMe self-healing is running.")
-				d.heal(ctx)
+			case tick := <-ticker.C:
+				Logc(healCtx).WithField("tick", tick).Debug("NVMe self-healing is running.")
+				d.performSelfHealing(healCtx)
 				if resetTicker {
-					d.healingTicker.Reset(cfg.Interval)
+					ticker.Reset(cfg.Interval)
 					resetTicker = false
 				}
-			case <-d.healingStopCh:
-				Logc(ctx).Info("NVMe self-healing stopped.")
+			case <-healCtx.Done():
+				Logc(healCtx).Info("NVMe self-healing stopped.")
 				return
 			}
 		}
@@ -70,28 +84,29 @@ func (d *Driver) Start(ctx context.Context, cfg *storage.HealConfig) error {
 	return nil
 }
 
-// Stop stops the self-healing loop.
+// Stop stops the self-healing loop. It is safe to call more than once, before Start, and between Starts. A heal
+// pass already running finishes before the loop exits.
 func (d *Driver) Stop() {
-	if d.healingTicker != nil {
-		d.healingTicker.Stop()
-	}
-	if d.healingStopCh != nil {
-		close(d.healingStopCh)
+	d.healLock.Lock()
+	defer d.healLock.Unlock()
+	if d.stopHeal != nil {
+		d.stopHeal()
+		d.stopHeal = nil
 	}
 }
 
-// Register records a volume that is already attached as published, so that self-healing keeps its paths up.
+// Store records a volume that is already attached as published, so that self-healing keeps its paths up.
 // The caller registers each volume from its tracking file once, before Start.
-func (d *Driver) Register(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo) {
+func (d *Driver) Store(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo) {
 	Logc(ctx).WithFields(LogFields{
 		"volumeID":  volumeID,
 		"subsystem": info.NVMeSubsystemNQN,
 		"namespace": info.NVMeNamespaceUUID,
 		"targetIPs": info.NVMeTargetIPs,
-	}).Debug("Registering published NVMe session.")
+	}).Debug("Recording published NVMe session.")
 
-	d.sessionLocker.Lock()
-	defer d.sessionLocker.Unlock()
+	d.sessionLock.Lock()
+	defer d.sessionLock.Unlock()
 	d.sessionStore.AddPublished(info.NVMeSubsystemNQN, info.NVMeNamespaceUUID, info.NVMeTargetIPs)
 }
 
@@ -110,6 +125,8 @@ func lockSubsystem(ctx context.Context, lockContext, nqn string) (unlock func(),
 
 // publishForAttach records the namespace as published before attach connects, so that a concurrent detach
 // of another namespace does not disconnect the subsystem. It reports whether this call added the namespace.
+// When this node has no published namespace on the subsystem, it first resets the subsystem if no path is
+// live, so that the connect that follows can create fresh paths.
 func (d *Driver) publishForAttach(ctx context.Context, nqn, nsUUID string, targetIPs []string) (bool, error) {
 	unlock, ok := lockSubsystem(ctx, "publishForAttach", nqn)
 	defer unlock()
@@ -117,12 +134,117 @@ func (d *Driver) publishForAttach(ctx context.Context, nqn, nsUUID string, targe
 		return false, errors.MaxWaitExceededError("request waited too long for the lock")
 	}
 
-	d.sessionLocker.Lock()
-	defer d.sessionLocker.Unlock()
+	// Every writer of the published sessions holds the subsystem lock, so no session appears while the session
+	// lock is released around the reset.
+	d.sessionLock.RLock()
+	published := d.sessionStore.Info[nqn] != nil
+	d.sessionLock.RUnlock()
+	if !published {
+		// A failed reset can leave a path present but not live, which the connect would skip rather than
+		// retry, so its error is returned instead of a later, misleading namespace lookup failure.
+		if err := d.resetIfNoLivePath(ctx, nqn); err != nil {
+			return false, err
+		}
+	}
+
+	d.sessionLock.Lock()
+	defer d.sessionLock.Unlock()
 	session := d.sessionStore.Info[nqn]
 	added := session == nil || !session.Namespaces[nsUUID]
 	d.sessionStore.AddPublished(nqn, nsUUID, targetIPs)
 	return added, nil
+}
+
+// resetIfNoLivePath disconnects the subsystem when the host has paths to it and none is live. With
+// ctrl-loss-tmo -1 the kernel keeps such paths indefinitely, even after the target deleted the subsystem, and
+// while they exist a new connect to the same address and NQN is refused. A subsystem whose namespace device
+// may be in use is left connected: something may depend on it and be waiting for its paths to return.
+// A subsystem that is not on the host has nothing to reset. The caller holds the subsystem lock.
+func (d *Driver) resetIfNoLivePath(ctx context.Context, nqn string) error {
+	sub, err := d.nvme.Subsystem(ctx, nqn)
+	if err != nil {
+		if errors.IsNotFoundError(err) {
+			return nil
+		}
+		return err
+	}
+	if sub.HasLivePath() {
+		return nil
+	}
+	return d.disconnectIfIdle(ctx, nqn, sub, "has no live path")
+}
+
+// disconnectIfIdle disconnects the subsystem unless a namespace device on it may be in use. Namespaces of other
+// volumes that nothing uses do not matter: the caller has found nothing published on the subsystem. An
+// unknown state counts as in use. The reason is logged. The caller holds the subsystem lock.
+func (d *Driver) disconnectIfIdle(ctx context.Context, nqn string, sub *nvme.Subsystem, reason string) error {
+	fields := LogFields{"subsystem": nqn}
+	if inUse, err := d.namespaceDeviceInUse(ctx, sub); err != nil || inUse {
+		logEntry := Logc(ctx).WithFields(fields)
+		if err != nil {
+			logEntry = logEntry.WithError(err)
+		}
+		logEntry.Warn("NVMe namespace device may be in use; leaving subsystem connected.")
+		return nil
+	}
+
+	Logc(ctx).WithFields(fields).WithField("paths", len(sub.Paths())).
+		Infof("NVMe subsystem %s; disconnecting it from the host.", reason)
+	return d.nvme.Disconnect(ctx, nqn)
+}
+
+// namespaceDeviceInUse reports whether a namespace device of the subsystem, or one of its partitions, is held
+// by another device such as a dm or LUKS mapping, or is mounted. A namespace device that is gone is not in use.
+// An error means use could not be determined.
+func (d *Driver) namespaceDeviceInUse(ctx context.Context, sub *nvme.Subsystem) (bool, error) {
+	for _, ns := range sub.Namespaces() {
+		dev, err := d.block.Device(ctx, ns.Name())
+		if err != nil {
+			if errors.IsNotFoundError(err) {
+				continue
+			}
+			return false, err
+		}
+		if inUse, err := d.deviceInUse(ctx, dev); err != nil || inUse {
+			return inUse, err
+		}
+
+		for _, name := range dev.Partitions() {
+			partition, err := d.block.Device(ctx, name)
+			if err != nil {
+				if errors.IsNotFoundError(err) {
+					continue
+				}
+				return false, err
+			}
+			if inUse, err := d.deviceInUse(ctx, partition); err != nil || inUse {
+				return inUse, err
+			}
+		}
+	}
+	return false, nil
+}
+
+// deviceInUse reports whether the block device is held by another device or is mounted.
+func (d *Driver) deviceInUse(ctx context.Context, dev *block.Device) (bool, error) {
+	if len(dev.Holders()) > 0 {
+		return true, nil
+	}
+	if dev.RuntimeID() == "" {
+		return false, fmt.Errorf("could not read the device number of %s", dev.Name())
+	}
+	// mountinfo records a filesystem mount under the device number, whatever path was mounted, and a raw block
+	// bind mount under the device node's name.
+	for _, source := range []filesystem.Source{{ID: dev.RuntimeID()}, {Path: dev.Path()}} {
+		mounted, err := d.filesystem.IsMounted(ctx, source, "")
+		if err != nil {
+			return false, err
+		}
+		if mounted {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // unpublishAfterAttachError removes the namespace that a failed attach published and disconnects the subsystem
@@ -144,15 +266,15 @@ func (d *Driver) unpublishAfterAttachError(ctx context.Context, state *models.Vo
 
 // unpublish removes the namespace from the published sessions and reports whether it was the subsystem's last.
 func (d *Driver) unpublish(nqn, nsUUID string) bool {
-	d.sessionLocker.Lock()
-	defer d.sessionLocker.Unlock()
+	d.sessionLock.Lock()
+	defer d.sessionLock.Unlock()
 	return d.sessionStore.RemovePublished(nqn, nsUUID)
 }
 
 // republish replaces the subsystem's published target IPs with targetIPs, as graft and prune changed them.
 func (d *Driver) republish(nqn, nsUUID string, targetIPs []string) {
-	d.sessionLocker.Lock()
-	defer d.sessionLocker.Unlock()
+	d.sessionLock.Lock()
+	defer d.sessionLock.Unlock()
 	// AddPublished merges target IPs, so the previous set is removed first.
 	if session := d.sessionStore.Info[nqn]; session != nil {
 		d.sessionStore.RemoveTargetIPsFromSession(nqn, slices.Clone(session.NVMeTargetIPs))
@@ -173,9 +295,9 @@ func (d *Driver) disconnectIfUnpublished(ctx context.Context, state *models.Volu
 		}
 	}
 
-	d.sessionLocker.RLock()
+	d.sessionLock.RLock()
 	numNs := d.sessionStore.GetNamespaceCountForSession(nqn)
-	d.sessionLocker.RUnlock()
+	d.sessionLock.RUnlock()
 	Logc(ctx).WithFields(LogFields{
 		"subsystem":      nqn,
 		"namespaceCount": numNs,
@@ -188,13 +310,17 @@ func (d *Driver) disconnectIfUnpublished(ctx context.Context, state *models.Volu
 	return d.disconnect(ctx, state)
 }
 
-// heal runs one self-healing pass: it reconnects the missing paths of published subsystems. Operations wait
+// performSelfHealing runs one self-healing pass: it reconnects the missing paths of published subsystems. Operations wait
 // for the pass; once it has run healPassMaxRuntime, it stops early if any are waiting.
-func (d *Driver) heal(ctx context.Context) {
-	d.healingLock.Lock()
-	defer d.healingLock.Unlock()
-	d.sessionLocker.Lock()
-	defer d.sessionLocker.Unlock()
+func (d *Driver) performSelfHealing(ctx context.Context) {
+	// Lock the wait lock; concurrent writers can take a RLock() to tell us
+	// they're waiting; self-healing can preempt itself if necessary.
+	d.waitLock.Lock()
+	defer d.waitLock.Unlock()
+
+	// Lock the known session state.
+	d.sessionLock.Lock()
+	defer d.sessionLock.Unlock()
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -218,7 +344,7 @@ func (d *Driver) heal(ctx context.Context) {
 		if !d.sessionStore.SessionExists(nqn) {
 			continue
 		}
-		if index > 0 && d.healingLock.Waiting() > 0 && time.Now().After(stopAt) {
+		if index > 0 && d.waitLock.Waiting() > 0 && time.Now().After(stopAt) {
 			Logc(ctx).Info("Self-healing has exceeded maximum runtime; preempting NVMe session self-healing.")
 			break
 		}
@@ -280,8 +406,7 @@ func (d *Driver) inspectSessions(ctx context.Context, published *Sessions) []str
 }
 
 // rectifySession applies the remediation set by inspectSessions on the subsystem to make it working again.
-// A path in any state counts as connected: the kernel keeps trying to recover it, so only IPs without a path
-// are connected, once.
+// IPs whose only paths are terminal (dead or deleting) are reconnected; connecting paths are left to the kernel.
 func (d *Driver) rectifySession(ctx context.Context, nqn string, published *Sessions) {
 	if published.IsEmpty() {
 		return
@@ -304,15 +429,16 @@ func (d *Driver) rectifySession(ctx context.Context, nqn string, published *Sess
 	}
 }
 
-// missingTargetIPs returns the target IPs that have no path, in any state, on the subsystem. Path addresses
-// are bare IPs here; the adapter has already parsed them out of the sysfs traddr field.
+// missingTargetIPs returns the target IPs that have no non-terminal path on the subsystem. Terminal paths
+// (dead or deleting) are treated as absent because the kernel will not recover them and a new connect to the
+// same address is not refused. Path addresses are bare IPs; the adapter has already parsed them out of sysfs.
 func missingTargetIPs(sub *nvme.Subsystem, targetIPs []string) []string {
 	var missing []string
 	paths := sub.Paths()
 	for _, ip := range targetIPs {
 		present := false
 		for _, p := range paths {
-			if p.Address() == ip {
+			if p.Address() == ip && !p.State().IsTerminal() {
 				present = true
 				break
 			}

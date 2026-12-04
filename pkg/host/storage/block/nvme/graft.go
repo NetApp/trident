@@ -15,7 +15,7 @@ import (
 // request naming a different one, or no target IPs, is a terminal reconciliation error.
 // The caller bounds the wait through ctx and owns the tracking file. It returns a copy of state with the
 // namespace layer refreshed, and DevicePath too when the namespace is the top device; state itself is not
-// changed.
+// changed. Graft is only called from CSI graft handlers, so it always publishes the session unconditionally.
 func (d *Driver) Graft(
 	ctx context.Context, state *models.VolumeAttachState, req *models.GraftAttachmentRequest,
 ) (*models.VolumeAttachState, error) {
@@ -44,8 +44,15 @@ func (d *Driver) Graft(
 	}
 	defer release()
 
-	d.healingLock.RLock()
-	defer d.healingLock.RUnlock()
+	d.waitLock.RLock()
+	defer d.waitLock.RUnlock()
+
+	// The lock is held across the connect so that a prune of the subsystem cannot remove a path it just made.
+	unlock, ok := lockSubsystem(ctx, "graft", nqn)
+	defer unlock()
+	if !ok {
+		return nil, errors.MaxWaitExceededError("request waited too long for the lock")
+	}
 
 	if err := d.nvme.EnsureConnections(ctx, nqn, targetIPs); err != nil {
 		return nil, err
@@ -64,13 +71,11 @@ func (d *Driver) Graft(
 			grafted.BlockAttachInfo.Devices = append(grafted.BlockAttachInfo.Devices, layer)
 		}
 	}
-	if _, encrypted := grafted.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); !encrypted {
-		grafted.DevicePath = dev.Path()
-	}
+	grafted.DevicePath = dev.Path()
 
-	d.sessionLocker.Lock()
+	d.sessionLock.Lock()
 	d.sessionStore.AddPublished(nqn, nsUUID, targetIPs)
-	d.sessionLocker.Unlock()
+	d.sessionLock.Unlock()
 
 	Logc(ctx).WithFields(fields).Info("NVMe attachment grafted.")
 	return &grafted, nil
@@ -79,7 +84,8 @@ func (d *Driver) Graft(
 // Prune removes the subsystem's paths to target IPs that are not in the request's NVMe target IPs, keeping at
 // least one path. A subsystem with no host paths has nothing to prune. Either way, the request's target IPs
 // become the subsystem's published target IPs. The subsystem comes from state; a request naming a different
-// subsystem or namespace is a terminal reconciliation error. The caller owns the tracking file.
+// subsystem or namespace is a terminal reconciliation error. The caller owns the tracking file. Prune is only
+// called from CSI prune handlers, so it always updates the published session unconditionally.
 func (d *Driver) Prune(ctx context.Context, state *models.VolumeAttachState, req *models.PruneAttachmentRequest) error {
 	nqn := state.NVMeSubsystemNQN
 	targetIPs := req.NVMeTargetIPs
@@ -100,8 +106,14 @@ func (d *Driver) Prune(ctx context.Context, state *models.VolumeAttachState, req
 	}
 	defer release()
 
-	d.healingLock.RLock()
-	defer d.healingLock.RUnlock()
+	d.waitLock.RLock()
+	defer d.waitLock.RUnlock()
+
+	unlock, ok := lockSubsystem(ctx, "prune", nqn)
+	defer unlock()
+	if !ok {
+		return errors.MaxWaitExceededError("request waited too long for the lock")
+	}
 
 	if err := d.nvme.PrunePaths(ctx, nqn, targetIPs); err != nil {
 		if !errors.IsNotFoundError(err) {

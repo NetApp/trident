@@ -50,7 +50,7 @@ func TestGraft(t *testing.T) {
 
 	t.Run("connects and waits for the namespace", func(t *testing.T) {
 		n := &graftNVMe{}
-		d := New(WithNVMe(n))
+		d := newDriver(WithNVMe(n))
 
 		grafted, err := d.Graft(ctx, graftState(), graftRequest([]string{"1.1.1.1", "2.2.2.2"}))
 
@@ -62,7 +62,7 @@ func TestGraft(t *testing.T) {
 	})
 
 	t.Run("refreshes a renamed namespace under the mapper", func(t *testing.T) {
-		d := New(WithNVMe(&graftNVMe{}))
+		d := newDriver(WithNVMe(&graftNVMe{}))
 		crypt := models.BlockDeviceInfo{ID: "CRYPT-x", Type: models.BlockDeviceCrypt, Base: "ns-1"}
 		state := graftState()
 		state.DevicePath = "/dev/mapper/luks-x"
@@ -73,14 +73,14 @@ func TestGraft(t *testing.T) {
 		grafted, err := d.Graft(ctx, state, graftRequest([]string{"1.1.1.1"}))
 
 		require.NoError(t, err)
-		assert.Equal(t, "/dev/mapper/luks-x", grafted.DevicePath)
+		assert.Equal(t, "/dev/nvme1n1", grafted.DevicePath, "an older Trident expects the namespace path under LUKS")
 		assert.Equal(t, models.BlockDeviceStack{namespace, crypt}, grafted.BlockAttachInfo.Devices)
 		assert.Equal(t, "nvme0n1", state.BlockAttachInfo.Devices[0].Name, "the input state is not changed")
 	})
 
 	t.Run("namespace not visible", func(t *testing.T) {
 		deviceErr := tridenterrors.NotFoundError("namespace not found")
-		d := New(WithNVMe(&graftNVMe{deviceErr: deviceErr}))
+		d := newDriver(WithNVMe(&graftNVMe{deviceErr: deviceErr}))
 
 		grafted, err := d.Graft(ctx, graftState(), graftRequest([]string{"1.1.1.1"}))
 
@@ -101,7 +101,7 @@ func TestGraft(t *testing.T) {
 			"NVMe namespace UUID mismatch": otherNamespace,
 		} {
 			n := &graftNVMe{}
-			_, err := New(WithNVMe(n)).Graft(ctx, graftState(), req)
+			_, err := newDriver(WithNVMe(n)).Graft(ctx, graftState(), req)
 
 			assert.True(t, tridenterrors.IsTerminalReconciliationError(err), name)
 			assert.EqualError(t, err, name)
@@ -116,8 +116,8 @@ func TestPrune(t *testing.T) {
 
 	t.Run("prunes to the desired IPs", func(t *testing.T) {
 		n := &graftNVMe{}
-		d := New(WithNVMe(n))
-		d.Register(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
+		d := newDriver(WithNVMe(n))
+		d.Store(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
 
 		require.NoError(t, d.Prune(ctx, graftState(), pruneRequest([]string{"1.1.1.1"})))
 		assert.Equal(t, []string{"1.1.1.1"}, n.pruned)
@@ -125,8 +125,8 @@ func TestPrune(t *testing.T) {
 	})
 
 	t.Run("subsystem without paths", func(t *testing.T) {
-		d := New(WithNVMe(&graftNVMe{pruneErr: tridenterrors.NotFoundError("no paths")}))
-		d.Register(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
+		d := newDriver(WithNVMe(&graftNVMe{pruneErr: tridenterrors.NotFoundError("no paths")}))
+		d.Store(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
 
 		assert.NoError(t, d.Prune(ctx, graftState(), pruneRequest([]string{"1.1.1.1"})))
 		assert.Equal(t, []string{"1.1.1.1"}, published(d))
@@ -134,8 +134,8 @@ func TestPrune(t *testing.T) {
 
 	t.Run("other errors are returned", func(t *testing.T) {
 		pruneErr := errors.New("sysfs read failed")
-		d := New(WithNVMe(&graftNVMe{pruneErr: pruneErr}))
-		d.Register(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
+		d := newDriver(WithNVMe(&graftNVMe{pruneErr: pruneErr}))
+		d.Store(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1", "2.2.2.2"))
 
 		assert.ErrorIs(t, d.Prune(ctx, graftState(), pruneRequest([]string{"1.1.1.1"})), pruneErr)
 		assert.Equal(t, []string{"1.1.1.1", "2.2.2.2"}, published(d))
@@ -146,7 +146,7 @@ func TestPrune(t *testing.T) {
 		req := pruneRequest([]string{"1.1.1.1"})
 		req.NVMeNamespaceUUID = "ns-2"
 
-		err := New(WithNVMe(n)).Prune(ctx, graftState(), req)
+		err := newDriver(WithNVMe(n)).Prune(ctx, graftState(), req)
 
 		assert.True(t, tridenterrors.IsTerminalReconciliationError(err))
 		assert.Nil(t, n.pruned)

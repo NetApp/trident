@@ -12,7 +12,6 @@ import (
 	adapterblock "github.com/netapp/trident/pkg/host/adapter/block"
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/luks"
-	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -45,7 +44,7 @@ func TestDiscover_CryptLayer(t *testing.T) {
 		adapterblock.NewCryptDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
 	}
 	discover := func(l *discoverLUKS) (*models.VolumeAttachState, error) {
-		d := New(WithBlock(&discoverBlock{stack: stack}), WithLUKS(l), WithNVMe(&mountNVMe{}))
+		d := newDriver(WithBlock(&discoverBlock{stack: stack}), WithLUKS(l), WithNVMe(&mountNVMe{}))
 		return d.Discover(ctx, publishInfo)
 	}
 
@@ -55,23 +54,6 @@ func TestDiscover_CryptLayer(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, state.Devices, 2)
 		assert.Equal(t, models.BlockDeviceCrypt, state.Devices[1].Type)
-		assert.Equal(t, "/dev/dm-0", state.DevicePath)
-	})
-
-	t.Run("a mapper that disappears is skipped", func(t *testing.T) {
-		state, err := discover(&discoverLUKS{err: tridenterrors.NotFoundError("gone")})
-
-		require.NoError(t, err)
-		require.NotNil(t, state)
-		require.Len(t, state.Devices, 1)
-		assert.Equal(t, models.BlockDeviceDisk, state.Devices[0].Type)
-		assert.Equal(t, "/dev/nvme0n1", state.DevicePath)
-	})
-
-	t.Run("a nil mapper with no error is an error", func(t *testing.T) {
-		state, err := discover(&discoverLUKS{})
-
-		require.Error(t, err)
-		assert.Nil(t, state)
+		assert.Equal(t, "/dev/nvme0n1", state.DevicePath, "an older Trident expects the namespace path under LUKS")
 	})
 }

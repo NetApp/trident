@@ -117,7 +117,7 @@ func expandSpec() *models.VolumeExpandSpec {
 func TestExpand_Raw(t *testing.T) {
 	n := &expandNVMe{sizes: []*uint64{size(1000)}}
 	f := &expandFS{}
-	d := New(WithNVMe(n), WithLUKS(&expandLUKS{}), WithFilesystem(f))
+	d := newDriver(WithNVMe(n), WithLUKS(&expandLUKS{}), WithFilesystem(f))
 
 	err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, false), expandSpec())
 
@@ -131,7 +131,7 @@ func TestExpand_WaitsForTheNamespace(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000)}, noLivePath: true}
 		l := &expandLUKS{}
 		f := &expandFS{}
-		d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, true), expandSpec())
 
@@ -148,7 +148,7 @@ func TestExpand_WaitsForTheNamespace(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000)}, waitErr: context.DeadlineExceeded}
 		l := &expandLUKS{}
 		f := &expandFS{}
-		d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, true), expandSpec())
 
@@ -162,7 +162,7 @@ func TestExpand_WaitsForTheNamespace(t *testing.T) {
 
 	t.Run("zero size has nothing to wait for", func(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000)}}
-		d := New(WithNVMe(n), WithFilesystem(&expandFS{}))
+		d := newDriver(WithNVMe(n), WithFilesystem(&expandFS{}))
 		spec := expandSpec()
 		spec.SizeBytes = 0
 
@@ -172,7 +172,7 @@ func TestExpand_WaitsForTheNamespace(t *testing.T) {
 }
 
 func TestExpand_NamespaceMissing(t *testing.T) {
-	d := New(WithNVMe(&expandNVMe{sizes: []*uint64{nil}}), WithFilesystem(&expandFS{}))
+	d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{nil}}), WithFilesystem(&expandFS{}))
 
 	err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, false), expandSpec())
 
@@ -182,7 +182,7 @@ func TestExpand_NamespaceMissing(t *testing.T) {
 func TestExpand_LUKS(t *testing.T) {
 	t.Run("resizes unconditionally", func(t *testing.T) {
 		l := &expandLUKS{}
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, true), expandSpec())
 
@@ -193,7 +193,7 @@ func TestExpand_LUKS(t *testing.T) {
 
 	t.Run("incorrect passphrase", func(t *testing.T) {
 		resizeErr := tridenterrors.IncorrectLUKSPassphraseError("no key available with this passphrase; exit status 2")
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}),
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}),
 			WithLUKS(&expandLUKS{resizeErr: resizeErr}), WithFilesystem(&expandFS{}))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, true), expandSpec())
@@ -206,7 +206,7 @@ func TestExpand_LUKS(t *testing.T) {
 	})
 
 	t.Run("other resize failure", func(t *testing.T) {
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}),
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}),
 			WithLUKS(&expandLUKS{resizeErr: errors.New("busy")}), WithFilesystem(&expandFS{}))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, true), expandSpec())
@@ -230,7 +230,7 @@ func TestExpand_LUKS(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := &expandLUKS{}
-			d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
+			d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
 			spec := expandSpec()
 			spec.Secrets = tc.secrets
 
@@ -247,7 +247,7 @@ func TestExpand_LUKS(t *testing.T) {
 		l := &expandLUKS{}
 		state := expandState(filesystem.Raw, true)
 		state.BlockAttachInfo.Devices = state.BlockAttachInfo.Devices[:1]
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(l), WithFilesystem(&expandFS{}))
 
 		err := d.Expand(context.Background(), "pvc-1", state, expandSpec())
 
@@ -257,7 +257,7 @@ func TestExpand_LUKS(t *testing.T) {
 
 	t.Run("filesystem expands on the mapper", func(t *testing.T) {
 		f := &expandFS{before: 100, after: 200}
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(&expandLUKS{}), WithFilesystem(f))
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithLUKS(&expandLUKS{}), WithFilesystem(f))
 
 		require.NoError(t, d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, true), expandSpec()))
 		assert.Equal(t, []expandCall{{"/dev/mapper/luks-pvc-1", expandStagingPath, "discard", filesystem.Ext4}}, f.calls)
@@ -268,7 +268,7 @@ func TestExpand_Filesystem(t *testing.T) {
 	t.Run("resizes with the publish mount options", func(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000), size(2000)}}
 		f := &expandFS{before: 100, after: 200}
-		d := New(WithNVMe(n), WithLUKS(&expandLUKS{}), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithLUKS(&expandLUKS{}), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Xfs, false), expandSpec())
 
@@ -279,7 +279,7 @@ func TestExpand_Filesystem(t *testing.T) {
 	t.Run("no growth despite the device growing", func(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000), size(2000)}}
 		f := &expandFS{before: 100, after: 100}
-		d := New(WithNVMe(n), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, false), expandSpec())
 
@@ -291,7 +291,7 @@ func TestExpand_Filesystem(t *testing.T) {
 	t.Run("no growth is tolerated when the device did not grow", func(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000)}}
 		f := &expandFS{before: 100, after: 100}
-		d := New(WithNVMe(n), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithFilesystem(f))
 
 		require.NoError(t, d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, false), expandSpec()))
 	})
@@ -299,14 +299,14 @@ func TestExpand_Filesystem(t *testing.T) {
 	t.Run("unreadable device size skips the growth check", func(t *testing.T) {
 		n := &expandNVMe{sizes: []*uint64{size(1000), nil}}
 		f := &expandFS{before: 100, after: 100}
-		d := New(WithNVMe(n), WithFilesystem(f))
+		d := newDriver(WithNVMe(n), WithFilesystem(f))
 
 		require.NoError(t, d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, false), expandSpec()))
 	})
 
 	t.Run("empty filesystem type", func(t *testing.T) {
 		f := &expandFS{}
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithFilesystem(f))
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState("", false), expandSpec())
 
@@ -316,7 +316,7 @@ func TestExpand_Filesystem(t *testing.T) {
 
 	t.Run("service failure is an internal error", func(t *testing.T) {
 		f := &expandFS{err: errors.New("unable to mount device; mount failed: exit status 32")}
-		d := New(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithFilesystem(f))
+		d := newDriver(WithNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), WithFilesystem(f))
 
 		err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Ext4, false), expandSpec())
 

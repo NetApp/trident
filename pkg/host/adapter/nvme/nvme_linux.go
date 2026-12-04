@@ -47,6 +47,12 @@ const (
 	// execTimeout is the Go process-kill deadline for the short, read-only commands in this file.
 	execTimeout = 10 * time.Second
 
+	// connectTimeout bounds nvme connect. A connect to a reachable target takes well under a second.
+	connectTimeout = 30 * time.Second
+
+	// disconnectTimeout bounds the removal of a whole subsystem.
+	disconnectTimeout = 10 * time.Second
+
 	// disconnectPathTimeout bounds the removal of one path, which runs on a periodic sweep where a command
 	// that never returns would stall every later subsystem.
 	disconnectPathTimeout = 10 * time.Second
@@ -242,6 +248,9 @@ func (a *adapter) Subsystem(ctx context.Context, nqn string) (*Subsystem, error)
 // readSubsystem reads the paths and namespaces under a subsystem's sysfs directory.
 func (a *adapter) readSubsystem(ctx context.Context, nqn, dir string) (*Subsystem, error) {
 	entries, err := afero.ReadDir(a.fs, filepath.Join(a.chrt, dir))
+	if os.IsNotExist(err) {
+		return nil, &SubsystemNotFoundError{nqn: nqn}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read NVMe subsystem directory %s; %w", dir, err)
 	}
@@ -253,7 +262,9 @@ func (a *adapter) readSubsystem(ctx context.Context, nqn, dir string) (*Subsyste
 
 		switch {
 		case controllerRegex.MatchString(name):
-			sub.paths = append(sub.paths, a.readPath(ctx, name, entryDir))
+			if path := a.readPath(ctx, name, entryDir); path != nil {
+				sub.paths = append(sub.paths, path)
+			}
 		case namespaceRegex.MatchString(name):
 			sub.namespaces = append(sub.namespaces, a.readNamespace(ctx, name, entryDir))
 		}
@@ -262,10 +273,17 @@ func (a *adapter) readSubsystem(ctx context.Context, nqn, dir string) (*Subsyste
 	return sub, nil
 }
 
-// readPath reads a controller's state, address and transport. An attribute that cannot be read is
-// left empty, so a controller that is being torn down reports a state that is not live.
+// readPath reads a controller's state, address and transport. It returns nil for a controller removed after it
+// was listed. An attribute that cannot be read otherwise is left empty.
 func (a *adapter) readPath(ctx context.Context, name, ctrlDir string) *Path {
-	state := a.readAttrOrEmpty(ctx, filepath.Join(ctrlDir, sysfsStateFileName))
+	state, err := a.readAttr(filepath.Join(ctrlDir, sysfsStateFileName))
+	if os.IsNotExist(err) {
+		Logc(ctx).WithField("controller", name).Debug("Skipping an NVMe controller that no longer exists.")
+		return nil
+	}
+	if err != nil {
+		Logc(ctx).WithField("controller", name).WithError(err).Debug("Could not read NVMe controller state.")
+	}
 	address := a.readAttrOrEmpty(ctx, filepath.Join(ctrlDir, sysfsAddressFileName))
 	transport := a.readAttrOrEmpty(ctx, filepath.Join(ctrlDir, sysfsTransportFileName))
 
@@ -302,7 +320,8 @@ func (a *adapter) readAttrOrEmpty(ctx context.Context, path string) string {
 	return value
 }
 
-// Connect creates a path to the subsystem at addr. The command is killed when ctx is done.
+// Connect creates a path to the subsystem at addr. The command is killed when ctx is done or after
+// connectTimeout.
 //
 // Errors:
 //   - an error if an argument is empty or malformed.
@@ -320,7 +339,8 @@ func (a *adapter) Connect(ctx context.Context, nqn, addr string, opts ...Connect
 		return err
 	}
 
-	if out, err := a.cmd.ExecuteWithTimeout(ctx, nvmeCLI, commandTimeout(ctx), true, args...); err != nil {
+	if out, err := a.cmd.ExecuteWithTimeout(ctx, nvmeCLI, min(connectTimeout, commandTimeout(ctx)), true,
+		args...); err != nil {
 		return parseExecError("connect", out, err)
 	}
 
@@ -361,12 +381,13 @@ func connectArgs(nqn, addr string, cfg connectConfig) ([]string, error) {
 	return append(args, "-l", ctrlLossTimeoutForever), nil
 }
 
-// Disconnect removes every path to the subsystem. The command is killed when ctx is done.
+// Disconnect removes every path to the subsystem. The command is killed when ctx is done or after
+// disconnectTimeout.
 //
 // Errors:
 //   - an error if nqn is empty.
 //   - *Error on any nvme non-zero exit.
-//   - a timeout error (utils/errors.IsTimeoutError) if ctx ended before the command did.
+//   - a timeout error (utils/errors.IsTimeoutError) if the command was killed before it ended.
 //   - wrapped os/exec error if nvme could not be executed.
 func (a *adapter) Disconnect(ctx context.Context, nqn string) error {
 	fields := LogFields{"nqn": nqn}
@@ -377,7 +398,7 @@ func (a *adapter) Disconnect(ctx context.Context, nqn string) error {
 		return errors.New("subsystem NQN is empty")
 	}
 
-	if out, err := a.cmd.ExecuteWithTimeout(ctx, nvmeCLI, commandTimeout(ctx), true,
+	if out, err := a.cmd.ExecuteWithTimeout(ctx, nvmeCLI, min(disconnectTimeout, commandTimeout(ctx)), true,
 		"disconnect", "-n", nqn); err != nil {
 		return parseExecError("disconnect", out, err)
 	}

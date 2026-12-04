@@ -13,3 +13,9 @@ func NewPathForTest(name, address string, state PathState) *Path {
 func NewSubsystemForTest(nqn string, paths ...*Path) *Subsystem {
 	return &Subsystem{nqn: nqn, paths: paths}
 }
+
+// NewSubsystemWithNamespacesForTest is NewSubsystemForTest for a subsystem whose namespace devices are visible.
+// It must not be used in production code.
+func NewSubsystemWithNamespacesForTest(nqn string, namespaces []*Namespace, paths ...*Path) *Subsystem {
+	return &Subsystem{nqn: nqn, paths: paths, namespaces: namespaces}
+}

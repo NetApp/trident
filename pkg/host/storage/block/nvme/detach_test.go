@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	adapter "github.com/netapp/trident/pkg/host/adapter/nvme"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
@@ -18,17 +19,12 @@ import (
 	"github.com/netapp/trident/utils/models"
 )
 
-type disconnectCall struct {
-	nqn, nsUUID string
-	force       bool
-}
-
 type detachNVMe struct {
 	nvme.Service
 	deviceErr   error
 	flushOpts   []nvme.FlushOptions
 	flushErr    error
-	disconnects []disconnectCall
+	disconnects []string
 }
 
 func (n *detachNVMe) HasLivePath(context.Context, string) bool { return false }
@@ -45,8 +41,12 @@ func (n *detachNVMe) EnsureFlush(_ context.Context, _ *nvme.Device, opts nvme.Fl
 	return n.flushErr
 }
 
-func (n *detachNVMe) EnsureDisconnect(_ context.Context, nqn, nsUUID string, force bool) error {
-	n.disconnects = append(n.disconnects, disconnectCall{nqn, nsUUID, force})
+func (n *detachNVMe) Subsystem(_ context.Context, nqn string) (*nvme.Subsystem, error) {
+	return adapter.NewSubsystemForTest(nqn), nil
+}
+
+func (n *detachNVMe) Disconnect(_ context.Context, nqn string) error {
+	n.disconnects = append(n.disconnects, nqn)
 	return nil
 }
 
@@ -63,6 +63,13 @@ type detachLUKS struct {
 }
 
 func (l *detachLUKS) DeviceByInternalID(context.Context, string) (*luks.Device, error) {
+	if l.mapper == nil {
+		return nil, tridenterrors.NotFoundError("no mapper")
+	}
+	return l.mapper, nil
+}
+
+func (l *detachLUKS) DeviceByUUID(context.Context, string) (*luks.Device, error) {
 	if l.mapper == nil {
 		return nil, tridenterrors.NotFoundError("no mapper")
 	}
@@ -96,23 +103,23 @@ func TestDetach_PublishedSessions(t *testing.T) {
 
 	t.Run("disconnects the subsystem of the last published namespace and removes the mapper", func(t *testing.T) {
 		n, l := &detachNVMe{}, &detachLUKS{}
-		d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
-		d.Register(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+		d.Store(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
 
 		err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{IgnoreFlushErrors: true})
 
 		require.NoError(t, err)
 		assert.False(t, d.sessionStore.SessionExists("nqn.sub"))
-		assert.Equal(t, []disconnectCall{{"nqn.sub", "ns-1", true}}, n.disconnects)
+		assert.Equal(t, []string{"nqn.sub"}, n.disconnects)
 		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}, {"CRYPT-LUKS2-x", true}}, l.closes)
 		assert.Equal(t, []nvme.FlushOptions{{IgnoreErrors: true}}, n.flushOpts)
 	})
 
 	t.Run("keeps the subsystem while another namespace is published", func(t *testing.T) {
 		n := &detachNVMe{}
-		d := New(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
-		d.Register(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
-		d.Register(ctx, "pvc-2", trackingInfo("nqn.sub", "ns-2", "1.1.1.1"))
+		d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
+		d.Store(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
+		d.Store(ctx, "pvc-2", trackingInfo("nqn.sub", "ns-2", "1.1.1.1"))
 
 		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
 
@@ -122,8 +129,8 @@ func TestDetach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed block stack detach keeps the namespace published", func(t *testing.T) {
 		n := &detachNVMe{flushErr: &nvme.FlushError{}}
-		d := New(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
-		d.Register(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
+		d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
+		d.Store(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
 
 		assert.Error(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
 
@@ -142,7 +149,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 	t.Run("closes the mapper of a namespace that is gone", func(t *testing.T) {
 		n := &detachNVMe{deviceErr: tridenterrors.NotFoundError("namespace gone")}
 		l := &detachLUKS{mapper: luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")}
-		d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
 		state := legacyState()
 
 		err := d.Detach(context.Background(), "pvc-1", state, &models.VolumeDetachSpec{InternalID: "trident_pvc_1"})
@@ -158,7 +165,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 	t.Run("no mapper is looked up without an internal ID", func(t *testing.T) {
 		n := &detachNVMe{deviceErr: tridenterrors.NotFoundError("namespace gone")}
 		l := &detachLUKS{mapper: luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")}
-		d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
 
 		require.NoError(t, d.Detach(context.Background(), "pvc-1", legacyState(), &models.VolumeDetachSpec{}))
 
@@ -168,7 +175,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 	t.Run("a host read failure fails the detach", func(t *testing.T) {
 		readErr := errors.New("sysfs unreadable")
 		n := &detachNVMe{deviceErr: readErr}
-		d := New(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
+		d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
 
 		err := d.Detach(context.Background(), "pvc-1", legacyState(), &models.VolumeDetachSpec{})
 
@@ -177,9 +184,46 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 	})
 }
 
+func TestDetach_RechecksSubsystemAfterRemovingOpenMapper(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("a mapper still open at the first check is closed and the subsystem checked again", func(t *testing.T) {
+		n := &detachNVMe{}
+		l := &detachLUKS{mapper: luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")}
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+
+		assert.Equal(t, closeCall{"CRYPT-LUKS2-x", true}, l.closes[len(l.closes)-1])
+		assert.Len(t, n.disconnects, 2, "once before and once after the mapper is removed")
+	})
+
+	t.Run("no open mapper means no second check", func(t *testing.T) {
+		n := &detachNVMe{}
+		d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+
+		assert.Len(t, n.disconnects, 1)
+	})
+
+	t.Run("a mapper that cannot be closed means no second check", func(t *testing.T) {
+		n := &detachNVMe{}
+		l := &detachLUKS{
+			mapper:   luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
+			closeErr: context.DeadlineExceeded,
+		}
+		d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+
+		assert.Len(t, n.disconnects, 1)
+	})
+}
+
 func TestDetach_ForceStillWaitsForLUKSClose(t *testing.T) {
 	n, l := &detachNVMe{}, &detachLUKS{}
-	d := New(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
+	d := newDriver(WithNVMe(n), WithLUKS(l), WithFilesystem(detachFS{}))
 
 	require.NoError(t, d.Detach(context.Background(), "pvc-1", detachState(), &models.VolumeDetachSpec{Force: true}))
 	assert.Equal(t, closeCall{"CRYPT-LUKS2-x", false}, l.closes[0])
@@ -189,7 +233,7 @@ func TestDetach_ForceStillWaitsForLUKSClose(t *testing.T) {
 func TestDetach_FlushFailureWindow(t *testing.T) {
 	ctx := context.Background()
 	n := &detachNVMe{flushErr: nvme.NewFlushError("io error", nil)}
-	d := New(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
+	d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{}), WithFilesystem(detachFS{}))
 
 	err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 	assert.EqualError(t, err, "failed to flush NVMe device; io error")
@@ -207,7 +251,7 @@ func TestDetach_LUKSCloseFailureWindow(t *testing.T) {
 	ctx := context.Background()
 	closeErr := errors.New("busy")
 	n := &detachNVMe{}
-	d := New(WithNVMe(n), WithLUKS(&detachLUKS{closeErr: closeErr}), WithFilesystem(detachFS{}))
+	d := newDriver(WithNVMe(n), WithLUKS(&detachLUKS{closeErr: closeErr}), WithFilesystem(detachFS{}))
 
 	err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 	assert.Same(t, closeErr, err)
@@ -239,7 +283,7 @@ func TestDetach_RemovesExpandMount(t *testing.T) {
 
 	t.Run("removed before the LUKS close", func(t *testing.T) {
 		fs, l := &expandMountFS{}, &detachLUKS{}
-		d := New(WithNVMe(&detachNVMe{}), WithLUKS(l), WithFilesystem(fs))
+		d := newDriver(WithNVMe(&detachNVMe{}), WithLUKS(l), WithFilesystem(fs))
 
 		require.NoError(t, d.Detach(ctx, "pvc-1", state, &models.VolumeDetachSpec{}))
 		assert.Equal(t, []string{"/staging/pvc-1"}, fs.removed)
@@ -247,7 +291,7 @@ func TestDetach_RemovesExpandMount(t *testing.T) {
 
 	t.Run("a failed removal fails the detach", func(t *testing.T) {
 		fs, l := &expandMountFS{err: errors.New("busy")}, &detachLUKS{}
-		d := New(WithNVMe(&detachNVMe{}), WithLUKS(l), WithFilesystem(fs))
+		d := newDriver(WithNVMe(&detachNVMe{}), WithLUKS(l), WithFilesystem(fs))
 
 		err := d.Detach(ctx, "pvc-1", state, &models.VolumeDetachSpec{})
 		assert.EqualError(t, err, "failed to remove temporary directory in staging target path /staging/pvc-1; busy")
@@ -258,7 +302,7 @@ func TestDetach_RemovesExpandMount(t *testing.T) {
 func TestRemoveMapper(t *testing.T) {
 	t.Run("force closes the crypt layer", func(t *testing.T) {
 		l := &detachLUKS{closeErr: errors.New("ignored")}
-		d := New(WithLUKS(l))
+		d := newDriver(WithLUKS(l))
 
 		d.removeMapper(context.Background(), detachState())
 
@@ -267,7 +311,7 @@ func TestRemoveMapper(t *testing.T) {
 
 	t.Run("no crypt layer", func(t *testing.T) {
 		l := &detachLUKS{}
-		d := New(WithLUKS(l))
+		d := newDriver(WithLUKS(l))
 		state := detachState()
 		state.BlockAttachInfo.Devices = state.BlockAttachInfo.Devices[:1]
 

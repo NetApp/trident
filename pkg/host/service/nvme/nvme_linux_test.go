@@ -186,7 +186,7 @@ func (h *fakeHost) addNamespace(name, uuid string, size uint64) {
 }
 
 func (h *fakeHost) setSize(name string, size uint64) {
-	h.write("/sys/block/"+name+"/size", fmt.Sprint(size/sectorSize))
+	h.write("/sys/class/block/"+name+"/size", fmt.Sprint(size/sectorSize))
 }
 
 // removeController is what a path disconnect does: only that path is gone.
@@ -200,14 +200,14 @@ func (h *fakeHost) removeSubsystem() {
 	defer h.mu.Unlock()
 	_ = h.fs.RemoveAll(subsysDir)
 	for _, ns := range h.namespaces {
-		_ = h.fs.RemoveAll("/sys/block/" + ns)
+		_ = h.fs.RemoveAll("/sys/class/block/" + ns)
 	}
 	h.namespaces = nil
 }
 
 // removeBlockDevice removes only the block device, leaving the subsystem's namespace entry in place.
 func (h *fakeHost) removeBlockDevice(name string) {
-	_ = h.fs.RemoveAll("/sys/block/" + name)
+	_ = h.fs.RemoveAll("/sys/class/block/" + name)
 }
 
 // connectedHost is a host with a subsystem that has live paths to both IPs and one namespace.
@@ -492,6 +492,44 @@ func TestEnsureConnections(t *testing.T) {
 
 		assert.ErrorContains(t, err, "connection refused")
 	})
+
+	t.Run("every connect failing is not tolerated when the desired paths are only connecting", func(t *testing.T) {
+		h := newFakeHost()
+		h.addController(testIP1, "connecting")
+		h.connect = func(context.Context, string) error { return fmt.Errorf("connection refused") }
+
+		err := newTestService(h).EnsureConnections(
+			withTimeout(t, 50*time.Millisecond), testNQN, []string{testIP1, testIP2})
+
+		assert.ErrorContains(t, err, "connection refused")
+		assert.NotContains(t, h.ran("connect"), connectTo(testIP1), "a connecting path is left to the kernel")
+	})
+
+	for _, state := range []string{"deleting", "deleting (no IO)", "dead"} {
+		t.Run("a "+state+" path is connected again", func(t *testing.T) {
+			h := newFakeHost()
+			h.addController(testIP1, "live")
+			h.addController(testIP2, state)
+
+			err := newTestService(h).EnsureConnections(context.Background(), testNQN, []string{testIP1, testIP2})
+
+			require.NoError(t, err)
+			assert.Equal(t, []string{connectTo(testIP2)}, h.ran("connect"))
+		})
+	}
+
+	for _, state := range []string{"new", "connecting", "resetting"} {
+		t.Run("a "+state+" path is left to the kernel", func(t *testing.T) {
+			h := newFakeHost()
+			h.addController(testIP1, "live")
+			h.addController(testIP2, state)
+
+			err := newTestService(h).EnsureConnections(context.Background(), testNQN, []string{testIP1, testIP2})
+
+			require.NoError(t, err)
+			assert.Empty(t, h.ran("connect"))
+		})
+	}
 
 	t.Run("every connect failing with no path fails with the connect errors", func(t *testing.T) {
 		h := newFakeHost()
@@ -1176,10 +1214,11 @@ func TestSubsystem(t *testing.T) {
 	})
 }
 
+func connectTo(ip string) string {
+	return "connect -t tcp -n " + testNQN + " -a " + ip + " -s 4420 -l -1"
+}
+
 func TestConnectPaths(t *testing.T) {
-	connectTo := func(ip string) string {
-		return "connect -t tcp -n " + testNQN + " -a " + ip + " -s 4420 -l -1"
-	}
 
 	t.Run("invalid arguments", func(t *testing.T) {
 		h := newFakeHost()
@@ -1204,13 +1243,13 @@ func TestConnectPaths(t *testing.T) {
 		assert.Empty(t, h.ran("connect"))
 	})
 
-	t.Run("a path in any state counts as present", func(t *testing.T) {
+	t.Run("a connecting path counts as present, a deleting one does not", func(t *testing.T) {
 		h := connectedHost()
 		h.setState("nvme0", "connecting")
 		h.setState("nvme1", "deleting")
 
 		require.NoError(t, newTestService(h).ConnectPaths(context.Background(), testNQN, []string{testIP1, testIP2}))
-		assert.Empty(t, h.ran("connect"))
+		assert.Equal(t, []string{connectTo(testIP2)}, h.ran("connect"))
 	})
 
 	t.Run("connects only the missing paths", func(t *testing.T) {

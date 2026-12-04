@@ -660,7 +660,7 @@ func TestAttach_NVMeWritesAttachStateToTrackingInfoOnError(t *testing.T) {
 	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(
 		&models.VolumeAttachState{
 			BlockAttachInfo: models.BlockAttachInfo{Devices: devices},
-			DevicePath:      "/dev/dm-7",
+			DevicePath:      "/dev/nvme3n1",
 			Filesystem:      "xfs",
 		},
 		hostnvme.NewLUKSPassphraseError(errors.New("could not set LUKS volume passphrase; boom")))
@@ -671,7 +671,7 @@ func TestAttach_NVMeWritesAttachStateToTrackingInfoOnError(t *testing.T) {
 	require.Len(t, writes, 2)
 	assert.Empty(t, writes[0].Devices)
 	assert.Equal(t, devices, writes[1].Devices)
-	assert.Equal(t, "/dev/nvme3n1", writes[1].DevicePath, "the namespace path is tracked, not the top device")
+	assert.Equal(t, "/dev/nvme3n1", writes[1].DevicePath, "the device path the driver reports is tracked as is")
 	assert.Equal(t, "xfs", writes[1].FilesystemType)
 }
 

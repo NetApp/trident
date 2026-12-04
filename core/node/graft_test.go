@@ -128,6 +128,7 @@ func TestCore_Graft_NVMeSuccess(t *testing.T) {
 			assert.Equal(t, trackingInfo.NVMeSubsystemNQN, state.NVMeSubsystemNQN)
 			grafted := *state
 			grafted.BlockAttachInfo.Devices = models.BlockDeviceStack{{ID: "ns", Type: models.BlockDeviceDisk, Name: "nvme0n2"}}
+			grafted.DevicePath = "/dev/nvme0n2"
 			return &grafted, nil
 		})
 	mocks.NodeHelper.EXPECT().UpdatePublishInfo(gomock.Any(), "vol1", gomock.Any()).DoAndReturn(

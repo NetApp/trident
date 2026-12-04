@@ -36,6 +36,7 @@ import (
 	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/pkg/collection"
 	"github.com/netapp/trident/pkg/convert"
+	hoststorage "github.com/netapp/trident/pkg/host/storage"
 	hostnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
 	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/storage"
@@ -87,6 +88,7 @@ type ConcurrentTridentOrchestrator struct {
 	fcp   fcp.FCP
 	mount mount.Mount
 	osFs  afero.Fs
+	nvme  hoststorage.Protocol
 
 	// bgTasks tracks detached goroutines (e.g. the asynchronous volume-publication
 	// sync started during bootstrap) so they can be cancelled and awaited rather
@@ -127,6 +129,7 @@ func NewConcurrentTridentOrchestrator(client persistentstore.Client) (Orchestrat
 		mount:                     mountClient,
 		fs:                        filesystem.New(mountClient),
 		osFs:                      afero.NewOsFs(),
+		nvme:                      hostnvme.New(hostnvme.WithDriverContext(config.ContextDocker)),
 		bootstrapped:              false,
 		bootstrapError:            errors.NotReadyError(),
 		bootstrapCond:             sync.NewCond(&sync.Mutex{}),
@@ -3460,10 +3463,8 @@ func (o *ConcurrentTridentOrchestrator) AttachVolume(
 		var err error
 		switch publishInfo.SANType {
 		case sa.NVMe:
-			// Docker supplies no secrets, and names the LUKS mapper after the volume.
-			driver := hostnvme.New(hostnvme.WithDriverContext(config.ContextDocker))
 			spec := hostnvme.NewAttachSpec(publishInfo, volumeName, mountpoint, nil)
-			if _, err = driver.Attach(ctx, volumeName, spec); err != nil {
+			if _, err = o.nvme.Attach(ctx, volumeName, spec); err != nil {
 				return err
 			}
 

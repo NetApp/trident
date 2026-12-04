@@ -58,20 +58,16 @@ var _ storage.Protocol = (*Driver)(nil)
 // Driver holds the host's published NVMe sessions and the self-healing loop over them, so one Driver must be
 // shared by every caller on the host.
 type Driver struct {
+	// driverContext is the frontend the Driver serves. Only CSI publishes sessionStore and self-heals them.
+	driverContext config.DriverContext
+
 	/** Locks & limiters */
-	limiters      map[string]limiter.Limiter
-	healingLock   *storage.CountingRWMutex
-	sessionLocker sync.RWMutex
-	sessionStore  Sessions
-
-	/** Self-healing control */
-	healingStopCh chan any
-	healingTicker *time.Ticker
-
-	/** Detach retry windows: when a LUKS close (by dm UUID) and a flush (by namespace UUID) first failed. */
-	failuresLock      sync.Mutex
-	luksCloseFailedAt map[string]time.Time
-	nvmeFlushFailedAt map[string]time.Time
+	limiters     map[string]limiter.Limiter
+	waitLock     *storage.CountingRWMutex // waitLock counts the current operations waiting for a lock.
+	healLock     sync.Mutex               // healLock ensures Start() and Stop() can safely be called multiple times.
+	stopHeal     context.CancelFunc       // stopHeal acts as a channel so Stop() can kill the healing loop in Start().
+	sessionLock  sync.RWMutex             // sessionLock synchronizes access to sessionStore state.
+	sessionStore Sessions                 // sessionStore tracks the attached session state.
 
 	/** Transport & Device Domains */
 	nvme       nvme.Service
@@ -79,8 +75,11 @@ type Driver struct {
 	luks       luks.Service
 	filesystem filesystem.Service
 
-	// driverContext is the frontend the Driver serves. Only CSI publishes sessions and self-heals them.
-	driverContext config.DriverContext
+	/** Detach retry windows: when a LUKS close (by dm UUID) and a flush (by namespace UUID) first failed. */
+	// TODO (websterj): Make a reusable primitive for block protocols to share for flush and close failures.
+	failuresLock      sync.Mutex
+	luksCloseFailedAt map[string]time.Time
+	nvmeFlushFailedAt map[string]time.Time
 }
 
 type Option func(*Driver)
@@ -95,20 +94,24 @@ func WithFilesystem(svc filesystem.Service) Option { return func(d *Driver) { d.
 // without sessions the Driver cannot tell whether other volumes use the subsystem.
 func WithDriverContext(c config.DriverContext) Option { return func(d *Driver) { d.driverContext = c } }
 
-func New(opts ...Option) *Driver {
+// New allocates and returns a new Driver. The caller owns the instance; construct it once and share
+// the reference. Use newDriver in tests that need per-test service mocks.
+func New(opts ...Option) *Driver { return newDriver(opts...) }
+
+// newDriver allocates a fresh Driver. Use this in tests that need isolated instances with per-test service mocks.
+func newDriver(opts ...Option) *Driver {
 	d := &Driver{
 		limiters:          make(map[string]limiter.Limiter),
-		healingLock:       storage.NewCountingRWMutex(),
-		healingStopCh:     make(chan any),
-		healingTicker:     time.NewTicker(time.Minute),
-		sessionLocker:     sync.RWMutex{},
-		luksCloseFailedAt: make(map[string]time.Time),
-		nvmeFlushFailedAt: make(map[string]time.Time),
+		waitLock:          storage.NewCountingRWMutex(),
+		sessionLock:       sync.RWMutex{},
 		driverContext:     config.ContextCSI,
 		block:             block.New(),
 		nvme:              nvme.New(),
 		luks:              luks.New(),
 		filesystem:        filesystem.New(),
+		failuresLock:      sync.Mutex{},
+		luksCloseFailedAt: make(map[string]time.Time),
+		nvmeFlushFailedAt: make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -159,9 +162,21 @@ func (d *Driver) PreChecks(ctx context.Context) error {
 	return nil
 }
 
-// HostID returns the host NQN.
-func (d *Driver) HostID(ctx context.Context) (string, error) {
-	return d.nvme.HostNQN(ctx)
+// Register returns a service registrar for this protocol.
+func (d *Driver) Register(ctx context.Context, n *models.Node) error {
+	if n == nil {
+		return fmt.Errorf("host node model is nil")
+	}
+	nqn, err := d.nvme.HostNQN(ctx)
+	if err != nil {
+		return err
+	}
+	// No host NQN means we can't use NVMe on this host.
+	if nqn == "" {
+		return storage.ErrBrokenProtocol
+	}
+	n.NQN = nqn // Write the protocol details on this host
+	return nil
 }
 
 // mapperByInternalID returns the crypt layer of the open LUKS mapper for a volume's internal ID, or nil

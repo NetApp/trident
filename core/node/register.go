@@ -184,41 +184,43 @@ func (c *Core) buildNodeInfo(ctx context.Context, warnDiscovery bool) (*models.N
 		services = append(services, "iSCSI")
 	}
 
-	var nvmeNQN string
-	isNVMeActive := false
-	if err := c.nvmeDriver.PreChecks(ctx); err == nil {
-		isNVMeActive = true
-	} else if errors.Is(err, storage.ErrTransportNotLoaded) {
-		logDiscoveryIssue(ctx, nil, "NVMe is not active on this host.", warnDiscovery)
-	} else {
-		unknownServices = append(unknownServices, "nvme")
-		logDiscoveryIssue(ctx, err, "Error discovering NVMe service on host.", warnDiscovery)
-	}
-	if isNVMeActive {
-		services = append(services, "nvme")
-		nvmeNQN, err = c.nvmeDriver.HostID(ctx)
-		if err != nil {
-			logDiscoveryIssue(ctx, err, "Problem getting Host NQN.", warnDiscovery)
-		} else {
-			Logc(ctx).WithField("NQN", nvmeNQN).Debug("Discovered NQN.")
-		}
-	}
-
-	hostInfo.Services = services
-
-	return &models.Node{
+	node := &models.Node{
 		Name:        c.hostName,
 		IQN:         iscsiWWN,
-		NQN:         nvmeNQN,
 		HostWWPNMap: hostWWPNMap,
 		IPs:         ips,
 		NodePrep:    nil,
 		HostInfo:    &hostInfo,
 		Deleted:     false,
-		// If the node is already known to the Trident controller's persistence layer, that
-		// state will be used instead. Otherwise, node state defaults to clean.
+		// If the node is already known to the Trident controller's persistence layer,
+		// that state will be used instead. Otherwise, node state defaults to clean.
 		PublicationState: models.NodeClean,
-	}, unknownServices
+	}
+
+	// NVMe uses a new pattern to register a service with a node.
+	err = c.nvmeDriver.PreChecks(ctx)
+	switch {
+	case err != nil:
+		switch {
+		case errors.Is(err, storage.ErrTransportNotLoaded):
+			logDiscoveryIssue(ctx, err, "NVMe is not active on this host.", warnDiscovery)
+		default:
+			unknownServices = append(unknownServices, "nvme")
+			logDiscoveryIssue(ctx, err, "Error discovering NVMe service on host.", warnDiscovery)
+		}
+	default:
+		// The service is active once the probe passes, even if its identity cannot be read right now: a
+		// transient failure must not drop a registered service on the periodic refresh.
+		services = append(services, "nvme")
+		// Register adds the NVMe specific fields to the node.
+		if err = c.nvmeDriver.Register(ctx, node); err != nil {
+			logDiscoveryIssue(ctx, err, "Problem getting Host NQN.", warnDiscovery)
+		} else {
+			Logc(ctx).WithField("NQN", node.NQN).Debug("Discovered NQN.")
+		}
+	}
+	hostInfo.Services = services
+	return node, unknownServices
 }
 
 // discoverIPAddresses retries IP discovery a bounded number of times while it fails or finds no

@@ -8,16 +8,36 @@ import "strings"
 type PathState string
 
 // Controller states the kernel reports in /sys/class/nvme-subsystem/<subsys>/<ctrl>/state.
-// Only live is classified by this package; the rest are carried through as reported.
+// Only live can carry I/O.
 const (
-	PathStateLive       PathState = "live"
+	PathStateLive PathState = "live"
+	// PathStateConnecting is a controller establishing, or re-establishing, its connection. With
+	// ctrl-loss-tmo -1 the kernel keeps retrying it for as long as the controller exists.
 	PathStateConnecting PathState = "connecting"
-	PathStateDeleting   PathState = "deleting"
-	PathStateUnknown    PathState = ""
+	// PathStateDeleting is a controller that is being removed.
+	PathStateDeleting PathState = "deleting"
+	// PathStateDeletingNoIO is a controller that is being removed and has already stopped serving I/O.
+	PathStateDeletingNoIO PathState = "deleting (no IO)"
+	// PathStateDead is a controller that failed and that the kernel will not recover.
+	PathStateDead    PathState = "dead"
+	PathStateUnknown PathState = ""
 )
 
 // IsLive reports whether the controller can currently carry I/O.
-func (s PathState) IsLive() bool   { return s == PathStateLive }
+func (s PathState) IsLive() bool { return s == PathStateLive }
+
+// IsTerminal reports whether the controller is on its way out and will not come back: the kernel is removing
+// it, or has given up on it. A new connect to the same address is not refused for such a controller.
+// Any other state, including one this package does not recognize, is left to the kernel to recover.
+func (s PathState) IsTerminal() bool {
+	switch s {
+	case PathStateDeleting, PathStateDeletingNoIO, PathStateDead:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s PathState) String() string { return string(s) }
 
 // Path is one NVMe controller of a subsystem: a single connection from this host to a target address.

@@ -19,8 +19,11 @@ import (
 	tridentexec "github.com/netapp/trident/utils/exec"
 )
 
+var errDoesNotExist = os.ErrNotExist
+
 const (
-	sysfsBlockPath = "/sys/block"
+	// sysfsBlockPath allows Trident to list every block device, partitions included, at the same level.
+	sysfsBlockPath = "/sys/class/block"
 	dmDevicePrefix = "dm-"
 
 	execDDStatusNone          = "none"
@@ -31,8 +34,6 @@ const (
 	execWipeFSTimeout         = 10 * time.Second
 	execDMSetupRemoveTimeout  = 10 * time.Second
 )
-
-var errDoesNotExist = os.ErrNotExist
 
 func (a *adapter) DeviceByName(ctx context.Context, deviceName string) (*Device, error) {
 	fields := LogFields{"deviceName": deviceName}
@@ -58,7 +59,7 @@ func (a *adapter) DeviceByDMUUID(ctx context.Context, dmUUID string) (*Device, e
 // Prefer this over walking holders of the underlying device when the caller
 // already has the mapper name in hand (e.g. immediately after cryptsetup
 // open): holders are populated lazily by udev and may briefly lag behind the
-// dm-* entry itself, whereas /sys/block/dm-N/dm/name is written atomically by
+// dm-* entry itself, whereas /sys/class/block/dm-N/dm/name is written atomically by
 // the kernel when the mapper is created.
 func (a *adapter) DeviceByDMName(ctx context.Context, dmName string) (*Device, error) {
 	fields := LogFields{"dmName": dmName}
@@ -69,7 +70,7 @@ func (a *adapter) DeviceByDMName(ctx context.Context, dmName string) (*Device, e
 }
 
 // deviceByDMAttribute is the shared sweep for DeviceByDMUUID and DeviceByDMName.
-// It globs /sys/block/dm-*/dm/<file> and returns the first dm-* device whose
+// It globs /sys/class/block/dm-*/dm/<file> and returns the first dm-* device whose
 // attribute file matches value exactly.
 func (a *adapter) deviceByDMAttribute(ctx context.Context, file, value string) (*Device, error) {
 	Logc(ctx).Trace(">>>> block_linux.deviceByDMAttribute")
@@ -94,7 +95,7 @@ func (a *adapter) deviceByDMAttribute(ctx context.Context, file, value string) (
 			continue
 		}
 
-		// Extract kernel device node name: "/sys/block/<dm-#>/dm/<attr>" → "dm-#"
+		// Extract kernel device node name: "/sys/class/block/<dm-#>/dm/<attr>" → "dm-#"
 		name := filepath.Base(filepath.Dir(filepath.Dir(path)))
 		Logc(ctx).WithFields(LogFields{
 			"deviceName":     name,
@@ -123,7 +124,7 @@ func (a *adapter) Holders(ctx context.Context, deviceName string) ([]string, err
 	return a.holders(ctx, deviceName)
 }
 
-// device reads block-layer attributes from /sys/block/<name>.
+// device reads block-layer attributes from /sys/class/block/<name>.
 // It does NOT follow the device/ symlink into protocol subsystems (SCSI, NVMe).
 // For DM devices, it reads dm/uuid and dm/name (which are real subdirectories
 // within the block layer, not symlinks).
@@ -169,24 +170,30 @@ func (a *adapter) device(ctx context.Context, deviceName string) (*Device, error
 		Logc(ctx).WithFields(fields).Error("Failed to read device holders.")
 		return nil, err
 	}
+	partitions, err := a.partitions(deviceName)
+	if err != nil && !errors.Is(err, errDoesNotExist) {
+		Logc(ctx).WithFields(fields).WithError(err).Error("Failed to read device partitions.")
+		return nil, err
+	}
 
 	// The size and device number should always be populated by the kernel,
 	// but we should not fail if they aren't here yet.
 	size, _ := readSizeBytes(a.fs, a.constructDeviceSizePath(deviceName))
 	major, minor, _ := readDeviceNumber(a.fs, a.constructDeviceMajorMinorPath(deviceName))
 	dev := &Device{
-		name:    deviceName,
-		path:    DevicePath(deviceName),
-		major:   major,
-		minor:   minor,
-		size:    size,
-		slaves:  slaves,
-		holders: holders,
+		name:       deviceName,
+		path:       DevicePath(deviceName),
+		major:      major,
+		minor:      minor,
+		size:       size,
+		slaves:     slaves,
+		holders:    holders,
+		partitions: partitions,
 	}
 
 	// Read DM-specific attributes. The dm/ subdirectory is a real directory
 	// within the block layer, not a symlink into another subsystem.
-	// All dm entries in /sys/block should have this populated.
+	// All dm entries in /sys/class/block should have this populated.
 	if strings.HasPrefix(deviceName, dmDevicePrefix) {
 		dmUUID, err := readSysfsFile(a.fs, a.constructDeviceDMUUIDPath(deviceName))
 		if err != nil {
@@ -249,6 +256,37 @@ func (a *adapter) holders(ctx context.Context, deviceName string) ([]string, err
 	return names, nil
 }
 
+func (a *adapter) partitions(deviceName string) ([]string, error) {
+	// We can read the directory (flat) to get all partitions of a given device.
+	// From the kernel docs:
+	// 	"The converted block subsystem at /sys/class/block will contain the links
+	// 	for disks and partitions at the same level, never in a hierarchy."
+	dir := a.constructDevicePath(deviceName)
+	entries, err := afero.ReadDir(a.fs, dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("no partitions at %s: %w", dir, errDoesNotExist)
+		}
+		return nil, fmt.Errorf("reading %s: %w", dir, err)
+	}
+
+	var names []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !strings.HasPrefix(name, deviceName) {
+			continue
+		}
+		if _, err := a.fs.Stat(filepath.Join(dir, name, "partition")); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, fmt.Errorf("reading partition %s: %w", name, err)
+		}
+		names = append(names, name)
+	}
+	return names, nil
+}
+
 func readDirNames(fs afero.Fs, dir string) ([]string, error) {
 	entries, err := afero.ReadDir(fs, dir)
 	if err != nil {
@@ -269,7 +307,7 @@ func readDirNames(fs afero.Fs, dir string) ([]string, error) {
 	return names, nil
 }
 
-// readDeviceNumber parses /sys/block/<name>/dev ("major:minor\n") into two
+// readDeviceNumber parses /sys/class/block/<name>/dev ("major:minor\n") into two
 // uint32 values. Returns (0, 0, err) on any parse failure.
 func readDeviceNumber(afs afero.Fs, path string) (major, minor uint32, err error) {
 	s, err := readSysfsFile(afs, path)
@@ -459,7 +497,7 @@ func (a *adapter) dd(ctx context.Context, inputPath, outputPath string, opts Dat
 // constructBlockPath assembles the sysfs base path for the block device class.
 // All block devices on the host appear as a child of this directory.
 //
-// Example: <chroot>/sys/block/
+// Example: <chroot>/sys/class/block/
 func (a *adapter) constructBlockPath() string {
 	return filepath.Join(
 		a.chrt,
@@ -470,7 +508,7 @@ func (a *adapter) constructBlockPath() string {
 // constructDevicePath assembles the sysfs base path for a single block device's
 // kernel attributes (size, slaves, holders, dm/, etc.).
 //
-// Example: <chroot>/sys/block/<name>/
+// Example: <chroot>/sys/class/block/<name>/
 func (a *adapter) constructDevicePath(deviceName string) string {
 	return filepath.Join(
 		a.constructBlockPath(),
@@ -481,7 +519,7 @@ func (a *adapter) constructDevicePath(deviceName string) string {
 // constructDeviceSizePath assembles the sysfs path to a block device's size
 // attribute (in 512-byte sectors).
 //
-// Example: <chroot>/sys/block/<name>/size
+// Example: <chroot>/sys/class/block/<name>/size
 func (a *adapter) constructDeviceSizePath(deviceName string) string {
 	return filepath.Join(
 		a.constructDevicePath(deviceName),
@@ -492,7 +530,7 @@ func (a *adapter) constructDeviceSizePath(deviceName string) string {
 // constructDeviceMajorMinorPath assembles the sysfs path to a block device's
 // dev attribute, which contains the major:minor device number (e.g. "253:3").
 //
-// Example: <chroot>/sys/block/<name>/dev
+// Example: <chroot>/sys/class/block/<name>/dev
 func (a *adapter) constructDeviceMajorMinorPath(deviceName string) string {
 	return filepath.Join(
 		a.constructDevicePath(deviceName),
@@ -503,7 +541,7 @@ func (a *adapter) constructDeviceMajorMinorPath(deviceName string) string {
 // constructDeviceSlavesPath assembles the sysfs path to a block device's
 // slaves directory: the underlying devices this device is built on top of.
 //
-// Example: <chroot>/sys/block/<name>/slaves
+// Example: <chroot>/sys/class/block/<name>/slaves
 func (a *adapter) constructDeviceSlavesPath(deviceName string) string {
 	return filepath.Join(
 		a.constructDevicePath(deviceName),
@@ -515,7 +553,7 @@ func (a *adapter) constructDeviceSlavesPath(deviceName string) string {
 // holders directory: the devices stacked on top of this device (dm,
 // multipath, partitions, etc.).
 //
-// Example: <chroot>/sys/block/<name>/holders
+// Example: <chroot>/sys/class/block/<name>/holders
 func (a *adapter) constructDeviceHoldersPath(deviceName string) string {
 	return filepath.Join(
 		a.constructDevicePath(deviceName),
@@ -527,7 +565,7 @@ func (a *adapter) constructDeviceHoldersPath(deviceName string) string {
 // subdirectory for a dm-* block device. dm/ is a real directory within the
 // block layer, not a symlink into another subsystem.
 //
-// Example: <chroot>/sys/block/<name>/dm
+// Example: <chroot>/sys/class/block/<name>/dm
 func (a *adapter) constructDeviceDMPath(deviceName string) string {
 	return filepath.Join(
 		a.constructDevicePath(deviceName),
@@ -538,7 +576,7 @@ func (a *adapter) constructDeviceDMPath(deviceName string) string {
 // constructDeviceDMUUIDPath assembles the sysfs path to a dm-* device's
 // dm/uuid attribute.
 //
-// Example: <chroot>/sys/block/<name>/dm/uuid
+// Example: <chroot>/sys/class/block/<name>/dm/uuid
 func (a *adapter) constructDeviceDMUUIDPath(deviceName string) string {
 	return filepath.Join(
 		a.constructDeviceDMPath(deviceName),
@@ -549,7 +587,7 @@ func (a *adapter) constructDeviceDMUUIDPath(deviceName string) string {
 // constructDeviceDMNamePath assembles the sysfs path to a dm-* device's
 // dm/name attribute (the mapper name, i.e. the entry under /dev/mapper/).
 //
-// Example: <chroot>/sys/block/<name>/dm/name
+// Example: <chroot>/sys/class/block/<name>/dm/name
 func (a *adapter) constructDeviceDMNamePath(deviceName string) string {
 	return filepath.Join(
 		a.constructDeviceDMPath(deviceName),
@@ -561,7 +599,7 @@ func (a *adapter) constructDeviceDMNamePath(deviceName string) string {
 // attribute file (e.g. uuid, name) across all device-mapper devices on the
 // host. Used to look up a dm-* device by an attribute value.
 //
-// Example: <chroot>/sys/block/dm-*/dm/<name|uuid|...>
+// Example: <chroot>/sys/class/block/dm-*/dm/<name|uuid|...>
 func (a *adapter) constructDMGlobPath(attr string) string {
 	return filepath.Join(
 		a.constructBlockPath(),

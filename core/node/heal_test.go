@@ -78,7 +78,7 @@ func TestPopulatePublishedSessions_WithTrackingFiles(t *testing.T) {
 			addedISCSIVolumes = append(addedISCSIVolumes, volID)
 			iscsiSessionSource = ctx.Value(iscsi.SessionInfoSource)
 		}).Times(1)
-	mocks.NVMeDriver.EXPECT().Register(gomock.Any(), nvmeVol, nvmeInfo).
+	mocks.NVMeDriver.EXPECT().Store(gomock.Any(), nvmeVol, nvmeInfo).
 		Do(func(_ context.Context, volID string, _ *models.VolumeTrackingInfo) {
 			registeredNVMeVolumes = append(registeredNVMeVolumes, volID)
 		}).Times(1)

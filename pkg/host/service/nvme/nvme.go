@@ -68,8 +68,11 @@ type Service interface {
 	// EnsureConnections ensures that the host has a path to the subsystem at the given target IPs.
 	// It is idempotent: existing paths are preserved; only missing paths are connected.
 	//
+	// A target IP whose path the kernel is still connecting or resetting is not connected again; one whose
+	// path is being deleted or is dead is.
+	//
 	// It tolerates partial failure: it succeeds as long as at least one connect worked or at least one
-	// target IP already has a path, so one down LIF does not fail an attach. Otherwise it retries the
+	// target IP already has a live path, so one down LIF does not fail an attach. Otherwise it retries the
 	// connects until the context ends. A context without a deadline is bounded to 20 seconds, and each
 	// nvme command is killed when the context ends.
 	EnsureConnections(ctx context.Context, nqn string, targetIPs []string) error
@@ -116,6 +119,11 @@ type Service interface {
 	// or retries, and the caller repeats it.
 	EnsureDisconnect(ctx context.Context, nqn, nsUUID string, force bool) error
 
+	// Disconnect removes every path of the subsystem from the host. It does not check what the subsystem
+	// serves: the caller decides that. A fired fault point (beforeNVMeDisconnect) is returned before anything
+	// else.
+	Disconnect(ctx context.Context, nqn string) error
+
 	// HasLivePath reports whether the subsystem has at least one path that can carry I/O.
 	HasLivePath(ctx context.Context, nqn string) bool
 
@@ -126,9 +134,10 @@ type Service interface {
 	//   - a wrapped adapter error if the host cannot be read.
 	Subsystem(ctx context.Context, nqn string) (*Subsystem, error)
 
-	// ConnectPaths makes one attempt to connect the target IPs that have no path at all to the subsystem.
-	// A path in any state counts as present, even one that is not live, because the kernel keeps trying to
-	// recover it. It does not wait for a path to go live and does not retry: a caller on a timer repeats it.
+	// ConnectPaths makes one attempt to connect the target IPs that have no path to the subsystem.
+	// A path that is not live counts as present while the kernel is still connecting or resetting it,
+	// because the kernel keeps trying to recover it; one that is being deleted or is dead does not.
+	// It does not wait for a path to go live and does not retry: a caller on a timer repeats it.
 	// It connects every missing IP, and returns the failures joined, or nil if nothing was missing or
 	// every connect worked. Each nvme command is killed when the context ends.
 	ConnectPaths(ctx context.Context, nqn string, targetIPs []string) error
@@ -236,7 +245,7 @@ func (s *service) EnsureConnections(ctx context.Context, nqn string, targetIPs [
 //  2. Decide:   Find target IPs that have no live path.
 //  3. Mutate:   Connect those paths via nvme-cli.
 //
-// It retries until one connect works or a target IP has a path, or until the context ends.
+// It retries until one connect works or a target IP has a live path, or until the context ends.
 func (s *service) waitForConnections(ctx context.Context, nqn string, targetIPs []string) error {
 	fields := LogFields{"subsystem": nqn, "targetIPs": targetIPs}
 	Logc(ctx).WithFields(fields).Trace(">>>> nvme.waitForConnections")
@@ -271,8 +280,8 @@ func (s *service) waitForConnections(ctx context.Context, nqn string, targetIPs 
 	}
 }
 
-// ensureConnection makes one attempt to connect the target IPs that have no path.
-// It returns nil when at least one connect worked or at least one target IP has a path in any state.
+// ensureConnection makes one attempt to connect the target IPs that have no present path.
+// It returns nil when at least one connect worked or at least one target IP has a live path.
 func (s *service) ensureConnection(ctx context.Context, nqn string, targetIPs []string) error {
 	sub, err := s.readSubsystem(ctx, nqn)
 	if err != nil {
@@ -281,7 +290,8 @@ func (s *service) ensureConnection(ctx context.Context, nqn string, targetIPs []
 		sub = nil
 	}
 
-	// A path in any state, even "connecting", is left to the kernel to recover.
+	// A path the kernel is still connecting or resetting is left to it to recover. One that is gone is
+	// connected again.
 	missing := missingPaths(sub, targetIPs)
 	if len(missing) == 0 {
 		return nil
@@ -292,9 +302,9 @@ func (s *service) ensureConnection(ctx context.Context, nqn string, targetIPs []
 	switch {
 	case connected:
 		return nil
-	case anyPathPresent(sub, targetIPs):
-		// A LIF is already present (possibly in connecting state); the existing path may become live.
-		Logc(ctx).WithError(connectErr).Debug("Some paths could not be connected; others are present.")
+	case anyPathLive(sub, targetIPs):
+		// A path that is only connecting does not qualify: it cannot serve I/O yet, so the failure is reported.
+		Logc(ctx).WithError(connectErr).Debug("Some paths could not be connected; others are live.")
 		return nil
 	default:
 		return connectErr
@@ -674,6 +684,28 @@ func (s *service) EnsureDisconnect(ctx context.Context, nqn, nsUUID string, forc
 	return nil
 }
 
+// Disconnect removes the subsystem from the host.
+func (s *service) Disconnect(ctx context.Context, nqn string) error {
+	fields := LogFields{"subsystem": nqn}
+	Logc(ctx).WithFields(fields).Debug(">>>> nvme.Disconnect")
+	defer Logc(ctx).WithFields(fields).Debug("<<<< nvme.Disconnect")
+
+	if nqn == "" {
+		return fmt.Errorf("empty subsystem NQN")
+	}
+
+	if err := beforeNVMeDisconnect.Inject(); err != nil {
+		return err
+	}
+
+	if err := s.nvme.Disconnect(ctx, nqn); err != nil {
+		Logc(ctx).WithFields(fields).WithError(err).Errorf("Failed to disconnect subsystem %s.", nqn)
+		return fmt.Errorf("disconnect subsystem %s: %w", nqn, err)
+	}
+
+	return nil
+}
+
 // Subsystem returns the service view of the subsystem.
 func (s *service) Subsystem(ctx context.Context, nqn string) (*Subsystem, error) {
 	fields := LogFields{"subsystem": nqn}
@@ -801,22 +833,27 @@ func missingPaths(sub *nvme.Subsystem, targetIPs []string) []string {
 	return missing
 }
 
-// anyPathPresent reports whether at least one of the target IPs has a path in the subsystem.
-func anyPathPresent(sub *nvme.Subsystem, targetIPs []string) bool {
-	for _, ip := range targetIPs {
-		if pathPresent(sub, ip) {
+// anyPathLive reports whether at least one of the target IPs has a live path in the subsystem.
+func anyPathLive(sub *nvme.Subsystem, targetIPs []string) bool {
+	if sub == nil {
+		return false
+	}
+	for _, p := range sub.Paths() {
+		if p.IsLive() && slices.Contains(targetIPs, p.Address()) {
 			return true
 		}
 	}
 	return false
 }
 
+// pathPresent reports whether the target IP has a path that is not gone. A path that is being deleted or is
+// dead does not count, since only a new connect replaces it.
 func pathPresent(sub *nvme.Subsystem, ip string) bool {
 	if sub == nil {
 		return false
 	}
 	for _, p := range sub.Paths() {
-		if p.Address() == ip {
+		if p.Address() == ip && !p.State().IsTerminal() {
 			return true
 		}
 	}

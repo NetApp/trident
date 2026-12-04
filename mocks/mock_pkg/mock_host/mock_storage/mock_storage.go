@@ -115,21 +115,6 @@ func (mr *MockProtocolMockRecorder) Graft(ctx, state, req any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Graft", reflect.TypeOf((*MockProtocol)(nil).Graft), ctx, state, req)
 }
 
-// HostID mocks base method.
-func (m *MockProtocol) HostID(ctx context.Context) (string, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "HostID", ctx)
-	ret0, _ := ret[0].(string)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// HostID indicates an expected call of HostID.
-func (mr *MockProtocolMockRecorder) HostID(ctx any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HostID", reflect.TypeOf((*MockProtocol)(nil).HostID), ctx)
-}
-
 // Mount mocks base method.
 func (m *MockProtocol) Mount(ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeMountSpec) error {
 	m.ctrl.T.Helper()
@@ -173,29 +158,31 @@ func (mr *MockProtocolMockRecorder) Prune(ctx, state, req any) *gomock.Call {
 }
 
 // Register mocks base method.
-func (m *MockProtocol) Register(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo) {
+func (m *MockProtocol) Register(ctx context.Context, n *models.Node) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Register", ctx, volumeID, info)
+	ret := m.ctrl.Call(m, "Register", ctx, n)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // Register indicates an expected call of Register.
-func (mr *MockProtocolMockRecorder) Register(ctx, volumeID, info any) *gomock.Call {
+func (mr *MockProtocolMockRecorder) Register(ctx, n any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Register", reflect.TypeOf((*MockProtocol)(nil).Register), ctx, volumeID, info)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Register", reflect.TypeOf((*MockProtocol)(nil).Register), ctx, n)
 }
 
 // Start mocks base method.
-func (m *MockProtocol) Start(ctx context.Context, cfg *storage.HealConfig) error {
+func (m *MockProtocol) Start(parentCtx context.Context, cfg *storage.HealConfig) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Start", ctx, cfg)
+	ret := m.ctrl.Call(m, "Start", parentCtx, cfg)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // Start indicates an expected call of Start.
-func (mr *MockProtocolMockRecorder) Start(ctx, cfg any) *gomock.Call {
+func (mr *MockProtocolMockRecorder) Start(parentCtx, cfg any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockProtocol)(nil).Start), ctx, cfg)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockProtocol)(nil).Start), parentCtx, cfg)
 }
 
 // Stop mocks base method.
@@ -208,6 +195,18 @@ func (m *MockProtocol) Stop() {
 func (mr *MockProtocolMockRecorder) Stop() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockProtocol)(nil).Stop))
+}
+
+// Store mocks base method.
+func (m *MockProtocol) Store(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Store", ctx, volumeID, info)
+}
+
+// Store indicates an expected call of Store.
+func (mr *MockProtocolMockRecorder) Store(ctx, volumeID, info any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Store", reflect.TypeOf((*MockProtocol)(nil).Store), ctx, volumeID, info)
 }
 
 // Unmount mocks base method.

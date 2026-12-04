@@ -63,6 +63,13 @@ func (d *Driver) Attach(
 	}
 	Logc(ctx).WithFields(fields).Info("Attaching NVMe volume.")
 
+	// Fail fast on a missing subsystem NQN or namespace UUID instead of waiting for the connection timeout.
+	// No target IPs is allowed: nothing is connected and the namespace must already be visible.
+	if subNQN == "" || nsUUID == "" {
+		return nil, tridenterrors.InvalidInputError(
+			"NVMe subsystem NQN and namespace UUID are required; got NQN '%s', namespace '%s'", subNQN, nsUUID)
+	}
+
 	// State is accumulated progressively; it is returned even on error so
 	// the caller knows what was created on the node and can clean up.
 	state = &models.VolumeAttachState{}
@@ -90,23 +97,18 @@ func (d *Driver) Attach(
 			return state, fmt.Errorf("LUKS secrets are required for LUKS encryption")
 		}
 	}
-	// Fail fast on a missing subsystem NQN or namespace UUID instead of waiting for the connection timeout.
-	// No target IPs is allowed: nothing is connected and the namespace must already be visible.
-	if subNQN == "" || nsUUID == "" {
-		return state, tridenterrors.InvalidInputError(
-			"NVMe subsystem NQN and namespace UUID are required; got NQN '%s', namespace '%s'", subNQN, nsUUID)
-	}
 
-	d.healingLock.RLock()
-	defer d.healingLock.RUnlock()
+	d.waitLock.RLock()
+	defer d.waitLock.RUnlock()
 	if d.driverContext == config.ContextCSI {
 		added, err := d.publishForAttach(ctx, subNQN, nsUUID, targetIPs)
 		if err != nil {
 			return state, err
 		}
-		// Once the volume is formatted, the namespace is in use on this node. A later failure (a LUKS passphrase
-		// error) leaves it published, so self-healing keeps its paths up and detach tears it down. Disconnecting
-		// the subsystem here would pull the device out from under the volume.
+
+		// In CSI context, the namespace is published before connecting. On error, it is unpublished
+		// and disconnected unless the error is a LUKS passphrase failure; in that case the volume is
+		// formatted and in use, so self-healing keeps its paths up and detach handles teardown.
 		defer func() {
 			if added && retErr != nil && !IsLUKSPassphraseError(retErr) {
 				d.unpublishAfterAttachError(ctx, state)
@@ -139,7 +141,9 @@ func (d *Driver) Attach(
 	// Use the top-most device in the stack for any filesystem and mount operations.
 	devicePath := nvmeDev.Path()
 	source := filesystem.Source{Path: devicePath, ID: nvmeDev.SourceID()}
-	// The namespace path is recorded as soon as the namespace is found, even if a later step fails.
+
+	// An older Trident might expect the namespace path, even under LUKS, which it opens itself.
+	// It is recorded as soon as the namespace is found, even if a later step fails.
 	state.DevicePath = devicePath
 	Logc(ctx).WithFields(LogFields{
 		"devicePath": devicePath,
@@ -175,8 +179,8 @@ func (d *Driver) Attach(
 		state.BlockAttachInfo.Devices = append(state.BlockAttachInfo.Devices, models.BlockDeviceInfo{
 			ID:   luksDev.ID(),
 			Type: luksDev.Type(),
-			Name: luksDev.Name(),
-			Base: nvmeDev.ID(), // Enrich the luks info with the underlying namespace UUID.
+			Name: luksDev.MapperName(), // Name for LUKS devices is always the user-space device name.
+			Base: nvmeDev.ID(),         // Enrich the luks info with the underlying namespace UUID.
 		})
 
 		// Use the top-most device in the stack for any filesystem and mount operations.
@@ -189,19 +193,16 @@ func (d *Driver) Attach(
 		}).WithFields(fields).Info("Opened LUKS device.")
 
 		if err := afterFormatBeforeFileSystem.Inject(); err != nil {
-			state.DevicePath = devicePath
 			return state, err
 		}
 	}
-	state.DevicePath = devicePath
 
-	// A LUKS mapper formatted by this attach holds random data, so it is not probed for a
-	// filesystem, and no LUKS mapper is required to be zeroed before it is formatted.
 	probe := block.ProbeFull
 	if luksDev != nil {
-		probe = block.ProbeFilesystem
 		if luksDev.IsFreshFormat() {
 			probe = block.ProbeNone
+		} else {
+			probe = block.ProbeFilesystem
 		}
 	}
 

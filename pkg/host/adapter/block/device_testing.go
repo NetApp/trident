@@ -33,6 +33,16 @@ func NewDeviceNotFoundErrorForTest(dev string) error {
 	return &DeviceNotFoundError{dev: dev, err: errors.New("no such device")}
 }
 
+// NewNumberedDeviceForTest builds a Device view of /dev/<name> with device number major:minor, partitions and
+// holders, without reading the host. It must not be used in production code.
+func NewNumberedDeviceForTest(name string, major, minor uint32, partitions []string, holders ...string) *Device {
+	dev := NewDeviceForTest(name)
+	dev.major, dev.minor = major, minor
+	dev.partitions = partitions
+	dev.holders = holders
+	return dev
+}
+
 // NewSizedDeviceForTest builds a Device view of /dev/<name> that reports sizeBytes, without reading the host.
 // It must not be used in production code.
 func NewSizedDeviceForTest(name string, sizeBytes uint64) *Device {

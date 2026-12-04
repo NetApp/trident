@@ -27,11 +27,11 @@ const (
 // DM devices are not backed by specific protocols like SCSI or NVMe; instead,
 // they're virtual block devices managed by the kernel.
 //
-// This data is populated from /sys/block/dm-*/dm/ which is an aspect of block
-// devices /sys/block/ (not a symlink), and therefore part of the block layer.
+// This data is populated from /sys/class/block/dm-*/dm/ which is an aspect of block
+// devices (not a symlink), and therefore part of the block layer.
 type DMDevice struct {
-	uuid string // uuid is the ID of the DM device (/sys/block/dm-#/dm/uuid).
-	name string // name is the assigned name of the DM device (/sys/block/dm-#/dm/name).
+	uuid string // uuid is the ID of the DM device (/sys/class/block/dm-#/dm/uuid).
+	name string // name is the assigned name of the DM device (/sys/class/block/dm-#/dm/name).
 }
 
 func (d *DMDevice) UUID() string   { return d.uuid }

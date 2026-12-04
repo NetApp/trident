@@ -65,7 +65,7 @@ func (f lockerFunc) WithLock(ctx context.Context, fn func(context.Context) error
 	return f(ctx, fn)
 }
 
-// fakeNVMeHost answers the NVMe driver's PreChecks and HostID calls that node registration makes, so tests set
+// fakeNVMeHost answers the NVMe driver's PreChecks and Register calls that node registration makes, so tests set
 // them once before the Core is built. Unset functions fail the test, as an unexpected call on a strict mock.
 type fakeNVMeHost struct {
 	preChecks func(context.Context) error
@@ -118,9 +118,15 @@ func newTestMocks(t *testing.T) *testMocks {
 	mocks.NVMeDriver.EXPECT().PreChecks(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
 		return mocks.NVMeHost.preChecks(ctx)
 	}).AnyTimes()
-	mocks.NVMeDriver.EXPECT().HostID(gomock.Any()).DoAndReturn(func(ctx context.Context) (string, error) {
-		return mocks.NVMeHost.hostNQN(ctx)
-	}).AnyTimes()
+	mocks.NVMeDriver.EXPECT().Register(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, n *models.Node) error {
+			nqn, err := mocks.NVMeHost.hostNQN(ctx)
+			if err != nil {
+				return err
+			}
+			n.NQN = nqn
+			return nil
+		}).AnyTimes()
 	return mocks
 }
 

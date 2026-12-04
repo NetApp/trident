@@ -465,12 +465,12 @@ const (
 // for WWID entries. It provides a fallback cleanup path via /dev/mapper/<name>
 // when the sysfs dm node is already gone.
 type BlockDeviceInfo struct {
-	// ID is a persistent, stable identifier for a block device.
-	// This is a general ID that can be a WWID, a dm UUID, or more.
-	// This value should always be globally unique and persistent between host reboot.
+	// ID is a stable identifier for a block device.
+	// This is a general ID that can be a SCSI WWID, DM UUID, NVMe Namespace UUID and more.
+	// This value should always be globally unique and stable between host boot cycles.
 	// For dm devices (LUKS, Mpath), this is almost always a dm node UUID.
 	// For SCSI devices, this is a WWID.
-	// For NVMe devices, this is a WWID.
+	// For NVMe devices, this is a UUID.
 	// Required.
 	ID string `json:"id"`
 	// Type helps Trident know what kind of ID is stored.
@@ -481,12 +481,14 @@ type BlockDeviceInfo struct {
 	// This may be particularly useful in a situation where the underlying dm node
 	// of a mapper device is already gone (making ID useless), but the mapper device
 	// is present under /dev/mapper/.
-	// Optional, but recommended.
+	// Optional, but recommended for visibility and legacy.
+	// NOTE: THIS IS NOT A RELIABLE IDENTIFIER.
+	// For uniquely identifying a device, use ID.
 	Name string `json:"name,omitempty"`
 	// Base is a reference to the device that sits under a single device in the stack.
 	// This is particularly useful for observability and nested device stacks that need
 	// to be managed in an ordered fashion.
-	// Optional, but recommended.
+	// Optional, but recommended for visibility.
 	Base string `json:"base,omitempty"`
 }
 
@@ -580,10 +582,10 @@ type VolumeAttachState struct {
 	Filesystem       FilesystemType // Filesystem type set at attach, never changes.
 	Encryption       EncryptionType // Encryption type set at attach, never changes.
 	GlobalMount      string         // Staging target path set once at attach time.
-	// DevicePath offers a bridge for legacy block protocols to access the top-most device in the stack (mapper if LUKS).
+	// DevicePath offers a bridge for legacy block protocols: each driver reports the device path an older
+	// Trident expects in the chance a customer downgrades. For NVMe, that is the namespace path, also under LUKS.
 	// However, this path is not a stable identity: kernel names can change across reboots.
-	// As a result, this field will be deprecated and no longer supported once all block protocols
-	// can support BlockAttachInfo. Do not rely on this unless necessary.
+	// As a result, this field must be deprecated after v28.02. Do not rely on this unless necessary.
 	DevicePath string
 }
 
@@ -864,17 +866,13 @@ func (t *VolumeTrackingInfo) AttachState() *VolumeAttachState {
 	return state
 }
 
-// RecordAttachState records what an attachment driver established; a partial state is recorded as far as it got.
-// DevicePath is the disk layer's path, never a mapper, as it was tracked before the device stack, so that an
-// older Trident can still find the device and derive its mapper.
+// RecordAttachState records what an attachment driver established.
 func (t *VolumeTrackingInfo) RecordAttachState(state *VolumeAttachState) {
 	if state == nil {
 		return
 	}
 	t.BlockAttachInfo = state.BlockAttachInfo
-	if disk, ok := state.Devices.Find(BlockDeviceDisk); ok && disk.Name != "" {
-		t.DevicePath = "/dev/" + disk.Name
-	}
+	t.DevicePath = state.DevicePath
 	if state.Filesystem != "" {
 		t.FilesystemType = state.Filesystem
 	}

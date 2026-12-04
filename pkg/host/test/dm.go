@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/afero"
 )
 
-// The device-mapper tree in /sys/block is cross-cutting substrate: the block
+// The device-mapper tree in /sys/class/block is cross-cutting substrate: the block
 // adapter parses it, the multipath and cryptsetup adapters mutate it. To keep
 // the adapter fakes free of sibling imports (no block<->multipath coupling),
 // the shared dm-tree write/remove primitives live here on the FakeHost's
@@ -20,13 +20,13 @@ import (
 // already depends on.
 //
 // These constants mirror the real block adapter's sysfs layout (kernel ABI:
-// /sys/block/dm-N/{dev,size,dm/{uuid,name},slaves,holders}, /dev/dm-N). The
+// /sys/class/block/dm-N/{dev,size,dm/{uuid,name},slaves,holders}, /dev/dm-N). The
 // block fake stages via WriteDMNode and then reads back through the REAL block
 // parser, so any drift between these paths and the parser surfaces as a loud
 // failure in block's own fake tests — that composed read is the drift guard
 // that replaces reusing block's unexported path constructors here.
 const (
-	dmBlockPath    = "/sys/block"
+	dmBlockPath    = "/sys/class/block"
 	dmDevicePrefix = "dm-"
 	dmDevPrefix    = "/dev/"
 	dmMapperPrefix = "/dev/mapper/"
@@ -42,7 +42,7 @@ func dmGlobPath(attr string) string {
 }
 func dmDevNode(name string) string { return dmDevPrefix + name }
 
-// AllocDMMinor returns the lowest-free dm minor under /sys/block, reproducing
+// AllocDMMinor returns the lowest-free dm minor under /sys/class/block, reproducing
 // the kernel's minor-reuse behavior so staged maps get deterministic dm-N names.
 func AllocDMMinor(fs afero.Fs) int {
 	used := map[int]bool{}
@@ -148,7 +148,7 @@ func RemoveDMByUUID(fs afero.Fs, uuid string) bool {
 
 // RemoveDMByRef removes the dm node referenced by ref — a kernel name ("dm-N"),
 // a mapper name (matched against dm/name), or their /dev forms — mirroring the
-// teardown `multipath -f` and `dmsetup remove <name>` perform on /sys/block.
+// teardown `multipath -f` and `dmsetup remove <name>` perform on /sys/class/block.
 // Returns true if a node was removed.
 func RemoveDMByRef(fs afero.Fs, ref string) bool {
 	name, ok := resolveDMRef(fs, ref)
@@ -204,7 +204,7 @@ func dmNameByAttr(fs afero.Fs, attr, value string) (string, bool) {
 			continue
 		}
 		if strings.TrimSpace(string(data)) == value {
-			// p = /sys/block/<dm-N>/dm/<attr> -> dm-N
+			// p = /sys/class/block/<dm-N>/dm/<attr> -> dm-N
 			return filepath.Base(filepath.Dir(filepath.Dir(p))), true
 		}
 	}

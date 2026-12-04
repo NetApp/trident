@@ -307,10 +307,23 @@ func TestSubsystem(t *testing.T) {
 		assert.Equal(t, "", sub.Namespaces()[0].UUID())
 	})
 
-	t.Run("unreadable_path_attributes_are_empty", func(t *testing.T) {
+	t.Run("controller_removed_after_listing_is_skipped", func(t *testing.T) {
 		files := []fsFile{{dir + "/subsysnqn", testNQN}, {dir + "/nvme0/transport", "tcp"}}
+		files = append(files, ctrlFiles(dir, "nvme1", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 
 		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+
+		assert.NoError(t, err)
+		if assert.Len(t, sub.Paths(), 1) {
+			assert.Equal(t, "nvme1", sub.Paths()[0].Name())
+		}
+	})
+
+	t.Run("unreadable_path_attributes_are_empty", func(t *testing.T) {
+		files := []fsFile{{dir + "/subsysnqn", testNQN}, {dir + "/nvme0/transport", "tcp"}, {dir + "/nvme0/state", "live"}}
+		fs := pathErrFs{Fs: newFs(t, files...), path: dir + "/nvme0/state", err: os.ErrPermission}
+
+		sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Len(t, sub.Paths(), 1)
@@ -698,6 +711,16 @@ func TestSubsystem_SubsystemDirectoryUnreadable(t *testing.T) {
 	assert.Nil(t, sub)
 	assert.ErrorIs(t, err, os.ErrPermission)
 	assert.False(t, IsSubsystemNotFoundError(err))
+}
+
+func TestSubsystem_SubsystemDirectoryRemovedAfterListing(t *testing.T) {
+	const dir = "/sys/class/nvme-subsystem/nvme-subsys0"
+	fs := pathErrFs{Fs: newFs(t, fsFile{dir + "/subsysnqn", testNQN}), path: dir, err: os.ErrNotExist}
+
+	sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
+
+	assert.Nil(t, sub)
+	assert.True(t, IsSubsystemNotFoundError(err))
 }
 
 func TestSubsystem_Layouts(t *testing.T) {

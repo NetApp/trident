@@ -13,7 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/netapp/trident/config"
+	adapterblock "github.com/netapp/trident/pkg/host/adapter/block"
 	adapter "github.com/netapp/trident/pkg/host/adapter/nvme"
+	"github.com/netapp/trident/pkg/host/service/block"
+	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/nvme"
 	"github.com/netapp/trident/pkg/host/storage"
 	"github.com/netapp/trident/utils/errors"
@@ -30,11 +33,18 @@ type connectArgs struct {
 type fakeNVMe struct {
 	nvme.Service
 
-	subsystems map[string]*nvme.Subsystem
-	readErrors map[string]error
-	connectErr error
-	connects   []connectArgs
-	reads      int
+	subsystems    map[string]*nvme.Subsystem
+	readErrors    map[string]error
+	connectErr    error
+	connects      []connectArgs
+	reads         int
+	disconnectErr error
+	disconnects   []string
+}
+
+func (f *fakeNVMe) Disconnect(_ context.Context, nqn string) error {
+	f.disconnects = append(f.disconnects, nqn)
+	return f.disconnectErr
 }
 
 func (f *fakeNVMe) Subsystem(_ context.Context, nqn string) (*nvme.Subsystem, error) {
@@ -58,7 +68,7 @@ func livePath(ip string) *nvme.Path {
 }
 
 func newTestDriver(f *fakeNVMe) *Driver {
-	return &Driver{nvme: f, healingLock: storage.NewCountingRWMutex(), driverContext: config.ContextCSI}
+	return &Driver{nvme: f, waitLock: storage.NewCountingRWMutex(), driverContext: config.ContextCSI}
 }
 
 func TestDriver_inspectSessions_EmptyPublishedSessions(t *testing.T) {
@@ -272,7 +282,7 @@ func TestDriver_heal(t *testing.T) {
 		d.sessionStore.AddPublished(testNQN1, "ns1", []string{"1.1.1.1", "2.2.2.2"})
 		d.sessionStore.AddPublished(testNQN2, "ns2", []string{"3.3.3.3"})
 
-		d.heal(context.Background())
+		d.performSelfHealing(context.Background())
 
 		assert.Equal(t, []connectArgs{{nqn: testNQN1, ips: []string{"1.1.1.1", "2.2.2.2"}}}, f.connects)
 	})
@@ -280,7 +290,7 @@ func TestDriver_heal(t *testing.T) {
 	t.Run("reads nothing when no session is published", func(t *testing.T) {
 		f := &fakeNVMe{}
 
-		newTestDriver(f).heal(context.Background())
+		newTestDriver(f).performSelfHealing(context.Background())
 
 		assert.Zero(t, f.reads)
 	})
@@ -293,7 +303,7 @@ func TestDriver_StartStop(t *testing.T) {
 		d := newTestDriver(&fakeNVMe{})
 
 		assert.NoError(t, d.Start(ctx, &storage.HealConfig{}))
-		assert.Nil(t, d.healingTicker)
+		assert.Nil(t, d.stopHeal)
 		d.Stop()
 	})
 
@@ -302,7 +312,51 @@ func TestDriver_StartStop(t *testing.T) {
 		d.driverContext = config.ContextDocker
 
 		assert.NoError(t, d.Start(ctx, &storage.HealConfig{Interval: time.Millisecond}))
-		assert.Nil(t, d.healingTicker)
+		assert.Nil(t, d.stopHeal)
+		d.Stop()
+	})
+
+	t.Run("Stop is safe to call twice, before Start, and between Starts", func(t *testing.T) {
+		d := newTestDriver(&fakeNVMe{})
+		cfg := &storage.HealConfig{Interval: time.Hour}
+
+		assert.NotPanics(t, d.Stop)
+		require.NoError(t, d.Start(ctx, cfg))
+		assert.NotNil(t, d.stopHeal)
+		assert.NotPanics(t, d.Stop)
+		assert.NotPanics(t, d.Stop)
+		assert.Nil(t, d.stopHeal)
+
+		require.NoError(t, d.Start(ctx, cfg))
+		assert.NotNil(t, d.stopHeal)
+		d.Stop()
+	})
+
+	t.Run("a second Start replaces the running loop", func(t *testing.T) {
+		d := newTestDriver(&fakeNVMe{})
+		cfg := &storage.HealConfig{Interval: time.Hour}
+
+		require.NoError(t, d.Start(ctx, cfg))
+		require.NoError(t, d.Start(ctx, cfg))
+		assert.NotPanics(t, d.Stop)
+		assert.NotPanics(t, d.Stop)
+	})
+
+	t.Run("the loop outlives a cancelled Start context", func(t *testing.T) {
+		f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{
+			testNQN1: adapter.NewSubsystemForTest(testNQN1, livePath("1.1.1.1")),
+		}}
+		d := newTestDriver(f)
+		d.Store(ctx, "vol1", trackingInfo(testNQN1, "ns1", "1.1.1.1", "2.2.2.2"))
+		startCtx, cancel := context.WithCancel(ctx)
+
+		require.NoError(t, d.Start(startCtx, &storage.HealConfig{Interval: time.Millisecond, Delay: time.Millisecond}))
+		cancel()
+		assert.Eventually(t, func() bool {
+			d.waitLock.RLock()
+			defer d.waitLock.RUnlock()
+			return len(f.connects) > 0
+		}, time.Second, time.Millisecond)
 		d.Stop()
 	})
 
@@ -311,12 +365,12 @@ func TestDriver_StartStop(t *testing.T) {
 			testNQN1: adapter.NewSubsystemForTest(testNQN1, livePath("1.1.1.1")),
 		}}
 		d := newTestDriver(f)
-		d.Register(ctx, "vol1", trackingInfo(testNQN1, "ns1", "1.1.1.1", "2.2.2.2"))
+		d.Store(ctx, "vol1", trackingInfo(testNQN1, "ns1", "1.1.1.1", "2.2.2.2"))
 
 		require.NoError(t, d.Start(ctx, &storage.HealConfig{Interval: time.Millisecond, Delay: time.Millisecond}))
 		assert.Eventually(t, func() bool {
-			d.healingLock.RLock()
-			defer d.healingLock.RUnlock()
+			d.waitLock.RLock()
+			defer d.waitLock.RUnlock()
 			return len(f.connects) > 0
 		}, time.Second, time.Millisecond)
 		d.Stop()
@@ -326,7 +380,7 @@ func TestDriver_StartStop(t *testing.T) {
 func TestDriver_Register(t *testing.T) {
 	d := newTestDriver(&fakeNVMe{})
 
-	d.Register(context.Background(), "vol1", trackingInfo(testNQN1, "ns1", "1.1.1.1"))
+	d.Store(context.Background(), "vol1", trackingInfo(testNQN1, "ns1", "1.1.1.1"))
 
 	assert.Equal(t, 1, d.sessionStore.GetNamespaceCountForSession(testNQN1))
 	assert.Equal(t, []string{"1.1.1.1"}, d.sessionStore.Info[testNQN1].NVMeTargetIPs)
@@ -363,19 +417,19 @@ func TestAttach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed attach unpublishes and disconnects the subsystem", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := New(WithNVMe(n))
+		d := newDriver(WithNVMe(n))
 
 		_, err := d.Attach(ctx, "vol1", spec())
 
 		require.ErrorIs(t, err, connectErr)
 		assert.False(t, d.sessionStore.SessionExists("nqn.sub"))
-		assert.Equal(t, []disconnectCall{{"nqn.sub", "ns-1", true}}, n.disconnects)
+		assert.Contains(t, n.disconnects, "nqn.sub")
 	})
 
 	t.Run("a failed attach keeps the subsystem of another published namespace", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := New(WithNVMe(n))
-		d.Register(ctx, "vol2", trackingInfo("nqn.sub", "ns-2", "1.1.1.1"))
+		d := newDriver(WithNVMe(n))
+		d.Store(ctx, "vol2", trackingInfo("nqn.sub", "ns-2", "1.1.1.1"))
 
 		_, err := d.Attach(ctx, "vol1", spec())
 
@@ -386,13 +440,267 @@ func TestAttach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed attach keeps a namespace it did not publish", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := New(WithNVMe(n))
-		d.Register(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
+		d := newDriver(WithNVMe(n))
+		d.Store(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
 
 		_, err := d.Attach(ctx, "vol1", spec())
 
 		require.ErrorIs(t, err, connectErr)
 		assert.Equal(t, 1, d.sessionStore.GetNamespaceCountForSession("nqn.sub"))
 		assert.Empty(t, n.disconnects)
+	})
+}
+
+type inUseBlock struct {
+	block.Service
+	devices map[string]*adapterblock.Device
+	err     error
+}
+
+func (b *inUseBlock) Device(_ context.Context, name string) (*adapterblock.Device, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	if dev, ok := b.devices[name]; ok {
+		return dev, nil
+	}
+	return nil, errors.NotFoundError("device %s not found", name)
+}
+
+// inUseFS reports a mount for any source whose ID or path is in mounted.
+type inUseFS struct {
+	filesystem.Service
+	mounted map[string]bool
+	err     error
+}
+
+func (f *inUseFS) IsMounted(_ context.Context, source filesystem.Source, _ string) (bool, error) {
+	if f.err != nil {
+		return false, f.err
+	}
+	return f.mounted[source.ID] || f.mounted[source.Path], nil
+}
+
+func stalePath(ip string, state adapter.PathState) *nvme.Path {
+	return adapter.NewPathForTest("nvme-"+ip, ip, state)
+}
+
+func TestDriver_resetIfNoLivePath(t *testing.T) {
+	ctx := context.Background()
+	namespaces := []*adapter.Namespace{adapter.NewNamespaceForTest("nvme0n1", "ns-1")}
+	abandoned := adapter.NewSubsystemWithNamespacesForTest(testNQN1, namespaces,
+		stalePath("1.1.1.1", adapter.PathStateConnecting), stalePath("2.2.2.2", adapter.PathStateDead))
+	partitions := []string{"nvme0n1p1"}
+	idle := map[string]*adapterblock.Device{
+		"nvme0n1":   adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, partitions),
+		"nvme0n1p1": adapterblock.NewNumberedDeviceForTest("nvme0n1p1", 259, 2, nil),
+	}
+
+	tests := map[string]struct {
+		sub            *nvme.Subsystem
+		readErr        error
+		block          *inUseBlock
+		fs             *inUseFS
+		disconnectErr  error
+		wantDisconnect bool
+		wantErr        string
+	}{
+		"subsystem not on the host": {},
+		"a live path keeps it": {
+			sub: adapter.NewSubsystemWithNamespacesForTest(testNQN1, namespaces,
+				stalePath("1.1.1.1", adapter.PathStateConnecting), livePath("2.2.2.2")),
+		},
+		"no live path and nothing in use is reset": {
+			sub: abandoned, block: &inUseBlock{devices: idle}, fs: &inUseFS{}, wantDisconnect: true,
+		},
+		"no live path and no enumerable namespaces is reset": {
+			sub: adapter.NewSubsystemForTest(testNQN1,
+				stalePath("1.1.1.1", adapter.PathStateConnecting), stalePath("2.2.2.2", adapter.PathStateDead)),
+			wantDisconnect: true,
+		},
+		"a namespace device that is gone is not in use": {
+			sub: abandoned, block: &inUseBlock{}, fs: &inUseFS{}, wantDisconnect: true,
+		},
+		"a held namespace device keeps it": {
+			sub: abandoned, fs: &inUseFS{},
+			block: &inUseBlock{devices: map[string]*adapterblock.Device{
+				"nvme0n1": adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, nil, "dm-0"),
+			}},
+		},
+		"a held partition keeps it": {
+			sub: abandoned, fs: &inUseFS{},
+			block: &inUseBlock{devices: map[string]*adapterblock.Device{
+				"nvme0n1":   adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, partitions),
+				"nvme0n1p1": adapterblock.NewNumberedDeviceForTest("nvme0n1p1", 259, 2, nil, "dm-1"),
+			}},
+		},
+		"a partition that is gone is not in use": {
+			sub: abandoned, fs: &inUseFS{}, wantDisconnect: true,
+			block: &inUseBlock{devices: map[string]*adapterblock.Device{
+				"nvme0n1": adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, partitions),
+			}},
+		},
+		"a filesystem mount of a partition keeps it": {
+			sub: abandoned, block: &inUseBlock{devices: idle}, fs: &inUseFS{mounted: map[string]bool{"259:2": true}},
+		},
+		"a raw block bind mount keeps it": {
+			sub: abandoned, block: &inUseBlock{devices: idle},
+			fs: &inUseFS{mounted: map[string]bool{"/dev/nvme0n1": true}},
+		},
+		"a device that cannot be read keeps it": {
+			sub: abandoned, block: &inUseBlock{err: stderrors.New("sysfs unreadable")}, fs: &inUseFS{},
+		},
+		"a device number that cannot be read keeps it": {
+			sub: abandoned, fs: &inUseFS{},
+			block: &inUseBlock{devices: map[string]*adapterblock.Device{
+				"nvme0n1": adapterblock.NewDeviceForTest("nvme0n1"),
+			}},
+		},
+		"a mount table that cannot be read keeps it": {
+			sub: abandoned, block: &inUseBlock{devices: idle}, fs: &inUseFS{err: stderrors.New("mountinfo unreadable")},
+		},
+		"a subsystem that cannot be read fails": {
+			readErr: stderrors.New("sysfs unreadable"), wantErr: "sysfs unreadable",
+		},
+		"a failed disconnect fails": {
+			sub: abandoned, block: &inUseBlock{devices: idle}, fs: &inUseFS{},
+			disconnectErr: stderrors.New("nvme disconnect failed"), wantDisconnect: true, wantErr: "nvme disconnect failed",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{}, disconnectErr: tc.disconnectErr}
+			if tc.sub != nil {
+				f.subsystems[testNQN1] = tc.sub
+			}
+			if tc.readErr != nil {
+				f.readErrors = map[string]error{testNQN1: tc.readErr}
+			}
+			d := newTestDriver(f)
+			if tc.block != nil {
+				d.block = tc.block
+			}
+			if tc.fs != nil {
+				d.filesystem = tc.fs
+			}
+
+			err := d.resetIfNoLivePath(ctx, testNQN1)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+			if tc.wantDisconnect {
+				assert.Equal(t, []string{testNQN1}, f.disconnects)
+			} else {
+				assert.Empty(t, f.disconnects)
+			}
+		})
+	}
+}
+
+func TestDriver_disconnect_NoLivePath(t *testing.T) {
+	ctx := context.Background()
+	namespaces := []*adapter.Namespace{adapter.NewNamespaceForTest("nvme0n1", "ns-1")}
+	abandoned := adapter.NewSubsystemWithNamespacesForTest(testNQN1, namespaces,
+		stalePath("1.1.1.1", adapter.PathStateConnecting))
+	state := &models.VolumeAttachState{
+		VolumeAccessInfo: models.VolumeAccessInfo{
+			NVMeAccessInfo: models.NVMeAccessInfo{
+				NVMeSubsystemNQN:  testNQN1,
+				NVMeNamespaceUUID: "ns-1",
+			},
+		},
+	}
+	device := map[string]*adapterblock.Device{"nvme0n1": adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, nil)}
+
+	tests := map[string]struct {
+		mounted        map[string]bool
+		wantDisconnect bool
+	}{
+		"a subsystem nothing uses is disconnected": {wantDisconnect: true},
+		"a subsystem in use is left connected":     {mounted: map[string]bool{"259:1": true}},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{testNQN1: abandoned}}
+			d := newTestDriver(f)
+			d.block = &inUseBlock{devices: device}
+			d.filesystem = &inUseFS{mounted: tc.mounted}
+
+			require.NoError(t, d.disconnect(ctx, state))
+
+			if tc.wantDisconnect {
+				assert.Equal(t, []string{testNQN1}, f.disconnects)
+			} else {
+				assert.Empty(t, f.disconnects)
+			}
+		})
+	}
+}
+
+func TestDriver_disconnect_IdleOtherNamespaceWithLivePath(t *testing.T) {
+	ctx := context.Background()
+	namespaces := []*adapter.Namespace{adapter.NewNamespaceForTest("nvme0n1", "other-ns")}
+	sub := adapter.NewSubsystemWithNamespacesForTest(testNQN1, namespaces,
+		stalePath("1.1.1.1", adapter.PathStateLive), stalePath("2.2.2.2", adapter.PathStateConnecting))
+	state := &models.VolumeAttachState{
+		VolumeAccessInfo: models.VolumeAccessInfo{
+			NVMeAccessInfo: models.NVMeAccessInfo{NVMeSubsystemNQN: testNQN1, NVMeNamespaceUUID: "ns-1"},
+		},
+	}
+	f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{testNQN1: sub}}
+	d := newTestDriver(f)
+	d.block = &inUseBlock{devices: map[string]*adapterblock.Device{
+		"nvme0n1": adapterblock.NewNumberedDeviceForTest("nvme0n1", 259, 1, nil),
+	}}
+	d.filesystem = &inUseFS{}
+
+	require.NoError(t, d.disconnect(ctx, state))
+
+	assert.Equal(t, []string{testNQN1}, f.disconnects)
+}
+
+func TestDriver_publishForAttach_Reset(t *testing.T) {
+	ctx := context.Background()
+	abandoned := adapter.NewSubsystemForTest(testNQN1, stalePath("1.1.1.1", adapter.PathStateConnecting))
+
+	t.Run("the first namespace on the node resets an abandoned subsystem", func(t *testing.T) {
+		f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{testNQN1: abandoned}}
+		d := newTestDriver(f)
+		d.sessionStore = *NewSessions()
+
+		added, err := d.publishForAttach(ctx, testNQN1, "ns-1", []string{"1.1.1.1"})
+
+		require.NoError(t, err)
+		assert.True(t, added)
+		assert.Equal(t, []string{testNQN1}, f.disconnects)
+		assert.True(t, d.sessionStore.SessionExists(testNQN1))
+	})
+
+	t.Run("a subsystem published on the node is not reset", func(t *testing.T) {
+		f := &fakeNVMe{subsystems: map[string]*nvme.Subsystem{testNQN1: abandoned}}
+		d := newTestDriver(f)
+		d.sessionStore = *NewSessions()
+		d.sessionStore.AddPublished(testNQN1, "ns-0", []string{"1.1.1.1"})
+
+		added, err := d.publishForAttach(ctx, testNQN1, "ns-1", []string{"1.1.1.1"})
+
+		require.NoError(t, err)
+		assert.True(t, added)
+		assert.Zero(t, f.reads)
+		assert.Empty(t, f.disconnects)
+	})
+
+	t.Run("a failed reset publishes nothing", func(t *testing.T) {
+		f := &fakeNVMe{readErrors: map[string]error{testNQN1: stderrors.New("sysfs unreadable")}}
+		d := newTestDriver(f)
+		d.sessionStore = *NewSessions()
+
+		_, err := d.publishForAttach(ctx, testNQN1, "ns-1", []string{"1.1.1.1"})
+
+		assert.ErrorContains(t, err, "sysfs unreadable")
+		assert.False(t, d.sessionStore.SessionExists(testNQN1))
 	})
 }

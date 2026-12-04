@@ -73,7 +73,7 @@ func newTestNodeCore(
 	mockISCSI.EXPECT().ISCSIActiveOnHost(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
 
 	mockNVMe := mock_storage.NewMockProtocol(ctrl)
-	mockNVMe.EXPECT().Register(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
+	mockNVMe.EXPECT().Store(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	mockNVMe.EXPECT().Start(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	mockNVMe.EXPECT().Stop().AnyTimes()
 	mockNVMe.EXPECT().PreChecks(gomock.Any()).Return(storage.ErrTransportNotLoaded).AnyTimes()

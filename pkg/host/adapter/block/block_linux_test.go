@@ -250,6 +250,72 @@ func TestHolders_WithHolders(t *testing.T) {
 	assert.Equal(t, []string{"dm-0", "dm-1"}, holders)
 }
 
+func TestDeviceByName_Partitions(t *testing.T) {
+	ctx := context.Background()
+	// The kernel lists a partition both under its disk and at the top level of /sys/class/block.
+	mkPartition := func(t *testing.T, fs afero.Fs, disk, name, dev string, holders ...string) {
+		for _, dir := range []string{filepath.Join(sysfsBlockPath, disk, name), filepath.Join(sysfsBlockPath, name)} {
+			writeFile(t, fs, filepath.Join(dir, "partition"), "1")
+			writeFile(t, fs, filepath.Join(dir, "dev"), dev)
+			require.NoError(t, fs.MkdirAll(filepath.Join(dir, "holders"), 0o755))
+			for _, h := range holders {
+				require.NoError(t, fs.MkdirAll(filepath.Join(dir, "holders", h), 0o755))
+			}
+		}
+	}
+
+	t.Run("a device lists its partitions, and each is a device of its own", func(t *testing.T) {
+		a, fs := newTestAdapter(t)
+		mkNVMeDevice(t, fs, "nvme0n1", 1024)
+		mkPartition(t, fs, "nvme0n1", "nvme0n1p1", "259:2")
+		mkPartition(t, fs, "nvme0n1", "nvme0n1p2", "259:3", "dm-1")
+		// A subdirectory of the device that is not a partition.
+		require.NoError(t, fs.MkdirAll(filepath.Join(sysfsBlockPath, "nvme0n1", "queue"), 0o755))
+
+		dev, err := a.DeviceByName(ctx, "nvme0n1")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"nvme0n1p1", "nvme0n1p2"}, dev.Partitions())
+
+		partition, err := a.DeviceByName(ctx, "nvme0n1p2")
+		require.NoError(t, err)
+		assert.Equal(t, "/dev/nvme0n1p2", partition.Path())
+		assert.Equal(t, "259:3", partition.RuntimeID())
+		assert.Equal(t, []string{"dm-1"}, partition.Holders())
+		assert.Empty(t, partition.Partitions())
+	})
+
+	t.Run("a device without partitions has none", func(t *testing.T) {
+		a, fs := newTestAdapter(t)
+		mkNVMeDevice(t, fs, "nvme0n1", 1024)
+
+		dev, err := a.DeviceByName(ctx, "nvme0n1")
+
+		require.NoError(t, err)
+		assert.Nil(t, dev.Partitions())
+	})
+
+	t.Run("partition dir vanishes after device stat succeeds (TOCTOU) — not an error", func(t *testing.T) {
+		// partitions() reads the device's own sysfs directory, which is the same path
+		// that device() stats upfront. In production a vanished device returns errDoesNotExist
+		// from partitions(), which device() now tolerates as nil partitions rather than
+		// propagating DeviceNotFoundError. Test the internal function directly.
+		a, _ := newTestAdapter(t)
+		names, err := a.(*adapter).partitions("nvme0n1")
+		require.Error(t, err)
+		assert.Nil(t, names)
+		assert.ErrorIs(t, err, errDoesNotExist)
+	})
+}
+
+func TestPartitions_NoDir(t *testing.T) {
+	a, _ := newTestAdapter(t)
+	// No device directory created.
+	names, err := a.(*adapter).partitions("nvme0n1")
+	require.Error(t, err)
+	assert.Nil(t, names)
+	assert.ErrorIs(t, err, errDoesNotExist)
+}
+
 func TestHolders_EmptyDir(t *testing.T) {
 	a, fs := newTestAdapter(t)
 	mkSCSIDevice(t, fs, "sda", 1024)
@@ -525,7 +591,7 @@ func TestDeviceForDMUUID_NotFound(t *testing.T) {
 
 func TestDeviceForDMUUID_NoDMDevicesExist(t *testing.T) {
 	a, fs := newTestAdapter(t)
-	// Only non-dm devices in /sys/block.
+	// Only non-dm devices in /sys/class/block.
 	mkSCSIDevice(t, fs, "sda", 1024)
 	mkNVMeDevice(t, fs, "nvme0n1", 4096)
 

@@ -15,20 +15,21 @@ const devicePathPrefix = "/dev/"
 // Device is a read-only snapshot of a block device on the host.
 //
 // It contains ONLY block-layer attributes: name, path, size, slaves, holders,
-// and for DM devices, the device-mapper metadata.
+// partitions, and for DM devices, the device-mapper metadata.
 //
 // Protocol-specific identity (SCSI serial, NVMe NGUID, etc.) is NOT here.
 // That information belongs to the respective subsystem adapter and is
 // accessed separately, correlated by the device name.
 type Device struct {
-	name    string   // kernel name: "sda", "nvme0n1", "dm-0"
-	path    string   // dev path: "/dev/sda", "/dev/nvme0n1", "/dev/dm-0"
-	major   uint32   // from /sys/block/<name>/dev — kernel-assigned major device number
-	minor   uint32   // from /sys/block/<name>/dev — kernel-assigned minor device number
-	size    uint64   // size in bytes (from /sys/block/<name>/size sectors * 512)
-	slaves  []string // from /sys/block/<name>/slaves/ — device names
-	holders []string // from /sys/block/<name>/holders/ — device names
-	dmInfo  *DMDevice
+	name       string   // kernel name: "sda", "nvme0n1", "dm-0"
+	path       string   // dev path: "/dev/sda", "/dev/nvme0n1", "/dev/dm-0"
+	major      uint32   // from /sys/class/block/<name>/dev — kernel-assigned major device number
+	minor      uint32   // from /sys/class/block/<name>/dev — kernel-assigned minor device number
+	size       uint64   // size in bytes (from /sys/class/block/<name>/size sectors * 512)
+	slaves     []string // from /sys/class/block/<name>/slaves/ — device names
+	holders    []string // from /sys/class/block/<name>/holders/ — device names
+	partitions []string // from /sys/class/block/<name>/<partition>/ — device names, such as "nvme0n1p1"
+	dmInfo     *DMDevice
 }
 
 func (d *Device) Name() string      { return d.name }
@@ -67,6 +68,16 @@ func (d *Device) Holders() []string {
 	}
 	out := make([]string, len(d.holders))
 	copy(out, d.holders)
+	return out
+}
+
+// Partitions returns the names of the device's partitions. Look each one up by name for its attributes.
+func (d *Device) Partitions() []string {
+	if d.partitions == nil {
+		return nil
+	}
+	out := make([]string, len(d.partitions))
+	copy(out, d.partitions)
 	return out
 }
 

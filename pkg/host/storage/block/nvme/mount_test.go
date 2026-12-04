@@ -124,7 +124,7 @@ func mountState(fsType models.FilesystemType, encrypted bool) *models.VolumeAtta
 }
 
 func newMountDriver(b *mountBlock, f *mountFS, l *mountLUKS, n *mountNVMe) *Driver {
-	return New(WithBlock(b), WithFilesystem(f), WithLUKS(l), WithNVMe(n))
+	return newDriver(WithBlock(b), WithFilesystem(f), WithLUKS(l), WithNVMe(n))
 }
 
 func TestMount(t *testing.T) {
@@ -254,7 +254,7 @@ func TestUnmount(t *testing.T) {
 
 	t.Run("mounted target is unmounted", func(t *testing.T) {
 		f := &mountFS{mounted: true}
-		d := New(WithFilesystem(f))
+		d := newDriver(WithFilesystem(f))
 
 		require.NoError(t, d.Unmount(ctx, "pvc-1", spec))
 		assert.Equal(t, []string{"/target"}, f.unmounts)
@@ -262,14 +262,14 @@ func TestUnmount(t *testing.T) {
 
 	t.Run("target that is not mounted is left alone", func(t *testing.T) {
 		f := &mountFS{}
-		d := New(WithFilesystem(f))
+		d := newDriver(WithFilesystem(f))
 
 		require.NoError(t, d.Unmount(ctx, "pvc-1", spec))
 		assert.Empty(t, f.unmounts)
 	})
 
 	t.Run("a failed mount check is an internal error", func(t *testing.T) {
-		d := New(WithFilesystem(&mountFS{mountedErr: errors.New("boom")}))
+		d := newDriver(WithFilesystem(&mountFS{mountedErr: errors.New("boom")}))
 
 		err := d.Unmount(ctx, "pvc-1", spec)
 
@@ -279,7 +279,7 @@ func TestUnmount(t *testing.T) {
 	})
 
 	t.Run("a failed unmount is an invalid input error", func(t *testing.T) {
-		d := New(WithFilesystem(&mountFS{mounted: true, unmountErr: errors.New("device busy")}))
+		d := newDriver(WithFilesystem(&mountFS{mounted: true, unmountErr: errors.New("device busy")}))
 
 		err := d.Unmount(ctx, "pvc-1", spec)
 

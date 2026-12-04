@@ -34,6 +34,13 @@ func (d *Driver) Discover(
 	}
 	Logc(ctx).WithFields(fields).Info("Discovering NVMe volume attachment info.")
 
+	if nqn == "" {
+		return nil, fmt.Errorf("empty nqn; cannot discover attachment state")
+	}
+	if nsUUID == "" {
+		return nil, fmt.Errorf("empty namespace UUID; cannot discover attachment state")
+	}
+
 	// Start with what we know.
 	attachState := &models.VolumeAttachState{}
 	attachState.VolumeAccessInfo = publishInfo.VolumeAccessInfo
@@ -63,6 +70,9 @@ func (d *Driver) Discover(
 		return nil, err
 	}
 
+	// An older Trident expects the namespace path as the device path, also under LUKS.
+	attachState.DevicePath = nvmeDev.Path()
+
 	deviceStack := make(models.BlockDeviceStack, 0, len(devices))
 	for _, device := range devices {
 		if device == nil {
@@ -73,32 +83,17 @@ func (d *Driver) Discover(
 		if dmInfo == nil {
 			// No dm info means this is the raw namespace. Use the namespace UUID.
 			deviceStack = append(deviceStack, nvmeDev.Info())
-			attachState.DevicePath = nvmeDev.Path()
 			continue
 		}
 
 		switch dmInfo.Target() {
 		case block.DMTargetCrypt:
-			luksDev, err := d.luks.DeviceByUUID(ctx, dmInfo.UUID())
-			if err != nil {
-				if errors.IsNotFoundError(err) {
-					Logc(ctx).WithFields(fields).WithField("dmUUID", dmInfo.UUID()).
-						Warn("LUKS device disappeared during discovery; skipping crypt layer.")
-					continue
-				}
-				return nil, err
-			}
-			if luksDev == nil {
-				return nil, fmt.Errorf("no LUKS device returned for dm UUID %s", dmInfo.UUID())
-			}
-
 			deviceStack = append(deviceStack, models.BlockDeviceInfo{
-				ID:   luksDev.ID(),
-				Name: luksDev.Name(),
+				ID:   dmInfo.UUID(),
+				Name: dmInfo.Name(), // Device name should be the visible name.
 				Type: models.BlockDeviceCrypt,
 				Base: nvmeDev.ID(),
 			})
-			attachState.DevicePath = luksDev.Path()
 		default:
 			// dm-multipath over NVMe is unsupported, so an mpath layer is never expected here.
 			Logc(ctx).WithField("dmUUID", dmInfo.UUID()).

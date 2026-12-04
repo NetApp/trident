@@ -199,6 +199,81 @@ func TestRefreshNodeInfo(t *testing.T) {
 		assert.Equal(t, nqn1, core.registeredNode.NQN)
 	})
 
+	t.Run("a failed NVMe registration keeps the service listed and the NQN empty", func(t *testing.T) {
+		for name, registerErr := range map[string]error{
+			"host NQN error":  errors.New("nvme config unreadable"),
+			"broken protocol": storage.ErrBrokenProtocol,
+		} {
+			t.Run(name, func(t *testing.T) {
+				core, mocks := newTestCore(t)
+				expectHost(mocks, &fakeHost{ips: ips1, nqn: nqn1})
+				mocks.NVMeHost.hostNQN = func(context.Context) (string, error) { return "", registerErr }
+
+				node, unknown := core.buildNodeInfo(context.Background(), false)
+
+				assert.Empty(t, node.NQN)
+				assert.Equal(t, []string{"nvme"}, node.HostInfo.Services, "the probe passed, so the service is active")
+				assert.Empty(t, unknown)
+				assert.Equal(t, ips1, node.IPs, "other discovery is unaffected")
+			})
+		}
+	})
+
+	t.Run("a failed NVMe registration keeps the registered service and NQN on refresh", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		nqnErr := errors.New("nvme config unreadable")
+		expectHost(mocks, &fakeHost{ips: ips1, nqn: nqn1})
+		core.registeredNode, _ = core.buildNodeInfo(context.Background(), false)
+		mocks.NVMeHost.hostNQN = func(context.Context) (string, error) { return "", nqnErr }
+
+		// The mocks fail the test if register calls RegisterNode: nothing changed.
+		assert.NoError(t, core.register(context.Background(), nodeInfoRefreshInterval, false))
+		assert.Equal(t, []string{"nvme"}, core.registeredNode.HostInfo.Services)
+		assert.Equal(t, nqn1, core.registeredNode.NQN)
+	})
+
+	t.Run("a successful NVMe registration lists the service and sets the NQN", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		expectHost(mocks, &fakeHost{ips: ips1, nqn: nqn1})
+
+		node, unknown := core.buildNodeInfo(context.Background(), false)
+
+		assert.Equal(t, nqn1, node.NQN)
+		assert.Equal(t, []string{"nvme"}, node.HostInfo.Services)
+		assert.Empty(t, unknown)
+	})
+
+	t.Run("an inactive transport skips registration", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		expectHost(mocks, &fakeHost{ips: ips1})
+		// A call to Register on the NVMe driver would run the fake's hostNQN.
+		mocks.NVMeHost.hostNQN = func(context.Context) (string, error) {
+			t.Error("Register must not be called when the probe reports the transport not loaded")
+			return nqn1, nil
+		}
+
+		node, unknown := core.buildNodeInfo(context.Background(), false)
+
+		assert.Empty(t, node.NQN)
+		assert.Empty(t, node.HostInfo.Services)
+		assert.Empty(t, unknown)
+	})
+
+	t.Run("a probe error marks NVMe unknown and skips registration", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		expectHost(mocks, &fakeHost{ips: ips1, nqn: nqn1})
+		mocks.NVMeHost.preChecks = func(context.Context) error { return errors.New("nvme not found") }
+		mocks.NVMeHost.hostNQN = func(context.Context) (string, error) {
+			t.Error("Register must not be called when the probe fails")
+			return nqn1, nil
+		}
+
+		node, unknown := core.buildNodeInfo(context.Background(), false)
+
+		assert.Empty(t, node.NQN)
+		assert.Equal(t, []string{"nvme"}, unknown)
+	})
+
 	t.Run("a probe that keeps failing does not block other services", func(t *testing.T) {
 		core, mocks := newTestCore(t)
 		iscsiActive := false

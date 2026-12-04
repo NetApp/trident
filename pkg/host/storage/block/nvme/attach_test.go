@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/netapp/trident/config"
+	adapter "github.com/netapp/trident/pkg/host/adapter/nvme"
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
@@ -74,7 +75,7 @@ func TestCloseStaleMapper(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			d := New(WithLUKS(tc.luks), WithBlock(tc.block))
+			d := newDriver(WithLUKS(tc.luks), WithBlock(tc.block))
 
 			err := d.closeStaleMapper(ctx, "trident_pvc_1", "nvme0n1")
 
@@ -130,11 +131,15 @@ type failingConnectNVMe struct {
 
 func (n *failingConnectNVMe) PreChecks(context.Context) error { return nil }
 
+func (n *failingConnectNVMe) Subsystem(_ context.Context, nqn string) (*nvme.Subsystem, error) {
+	return adapter.NewSubsystemForTest(nqn), nil
+}
+
 func (n *failingConnectNVMe) EnsureConnections(context.Context, string, []string) error {
 	return errors.New("connection refused")
 }
 
-func (n *failingConnectNVMe) EnsureDisconnect(_ context.Context, nqn, _ string, _ bool) error {
+func (n *failingConnectNVMe) Disconnect(_ context.Context, nqn string) error {
 	n.disconnects = append(n.disconnects, nqn)
 	return nil
 }
@@ -147,18 +152,18 @@ func TestAttach_FailedAttachByDriverContext(t *testing.T) {
 
 	t.Run("CSI removes the session it published and disconnects", func(t *testing.T) {
 		n := &failingConnectNVMe{}
-		d := New(WithDriverContext(config.ContextCSI), WithNVMe(n))
+		d := newDriver(WithDriverContext(config.ContextCSI), WithNVMe(n))
 
 		_, err := d.Attach(context.Background(), "pvc-1", spec)
 
 		require.ErrorContains(t, err, "connection refused")
 		assert.False(t, d.sessionStore.SessionExists("nqn.sub"))
-		assert.Equal(t, []string{"nqn.sub"}, n.disconnects)
+		assert.Contains(t, n.disconnects, "nqn.sub")
 	})
 
 	t.Run("Docker publishes nothing and leaves the subsystem connected", func(t *testing.T) {
 		n := &failingConnectNVMe{}
-		d := New(WithDriverContext(config.ContextDocker), WithNVMe(n))
+		d := newDriver(WithDriverContext(config.ContextDocker), WithNVMe(n))
 
 		_, err := d.Attach(context.Background(), "pvc-1", spec)
 
@@ -192,7 +197,7 @@ func TestEnsureAttachedPassphrase(t *testing.T) {
 
 	t.Run("records against the volume", func(t *testing.T) {
 		l := &passphraseLUKS{}
-		d := New(WithLUKS(l))
+		d := newDriver(WithLUKS(l))
 
 		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "pvc-1", spec, "/dev/nvme0n1"))
 		assert.Equal(t, "trident_pvc_1", l.internalID)
@@ -202,7 +207,7 @@ func TestEnsureAttachedPassphrase(t *testing.T) {
 
 	t.Run("failure is a passphrase error", func(t *testing.T) {
 		rotateErr := errors.New("no working passphrase provided")
-		d := New(WithLUKS(&passphraseLUKS{err: rotateErr}))
+		d := newDriver(WithLUKS(&passphraseLUKS{err: rotateErr}))
 
 		err := d.ensureAttachedPassphrase(context.Background(), "pvc-1", spec, "/dev/nvme0n1")
 
@@ -213,7 +218,7 @@ func TestEnsureAttachedPassphrase(t *testing.T) {
 
 	t.Run("not encrypted", func(t *testing.T) {
 		l := &passphraseLUKS{}
-		d := New(WithLUKS(l))
+		d := newDriver(WithLUKS(l))
 
 		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "pvc-1", &models.VolumeAttachSpec{}, ""))
 		assert.Nil(t, l.opts)

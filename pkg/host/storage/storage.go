@@ -16,16 +16,28 @@ import (
 	"github.com/netapp/trident/utils/models"
 )
 
-// ErrTransportNotLoaded is returned, wrapped, by PreChecks when the host has the protocol's tools but its
-// transport is not loaded, so the protocol is not active on the host.
-var ErrTransportNotLoaded = errors.New("transport is not loaded on the host")
+var (
+	// ErrTransportNotLoaded is returned, wrapped, by PreChecks when the host has the protocol's tools but its
+	// transport is not loaded, so the protocol is not active on the host.
+	ErrTransportNotLoaded = errors.New("protocol transport is not loaded on the host")
+
+	// ErrBrokenProtocol is returned when a protocol transport is present, but
+	// the protocol is broken or unidentifiable.
+	ErrBrokenProtocol = errors.New("protocol cannot be used in current state")
+)
 
 type Protocol interface {
 	// PreChecks reports whether the host can run the protocol.
 	PreChecks(ctx context.Context) error
 
-	// HostID returns the host's identity for the protocol, such as the NVMe host NQN.
-	HostID(ctx context.Context) (string, error)
+	// Register allows concrete Protocol's to store Protocol specific
+	// details on a supplied node model.
+	Register(ctx context.Context, n *models.Node) error
+
+	// Discover observes existing host state for a previously-attached volume
+	// and returns the current attachment state without creating or modifying anything.
+	// Returns nil state if the device is not currently live on the host.
+	Discover(ctx context.Context, publishInfo *models.VolumePublishInfo) (*models.VolumeAttachState, error)
 
 	// Attach establishes connectivity to a storage volume and makes it
 	// usable on the host. This includes session/path setup, device
@@ -63,19 +75,12 @@ type Protocol interface {
 	// spec is the desired specification for the expansion.
 	Expand(ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeExpandSpec) error
 
-	// Discover observes existing host state for a previously-attached volume
-	// and returns the current attachment state without creating or modifying anything.
-	// Returns nil state if the device is not currently live on the host.
-	Discover(ctx context.Context, publishInfo *models.VolumePublishInfo) (*models.VolumeAttachState, error)
-
 	// Graft and Prune take state as the attachment as known, and the request's access info as the desired one:
 	// the targets come from the request, and an identity in the request that differs from state's is rejected.
 	//
 	// Graft connects the attachment to the request's targets that it is not yet connected to, and returns the
 	// refreshed state.
-	Graft(
-		ctx context.Context, state *models.VolumeAttachState, req *models.GraftAttachmentRequest,
-	) (*models.VolumeAttachState, error)
+	Graft(ctx context.Context, state *models.VolumeAttachState, req *models.GraftAttachmentRequest) (*models.VolumeAttachState, error)
 
 	// Prune removes the attachment's paths to targets that are not in the request.
 	Prune(ctx context.Context, state *models.VolumeAttachState, req *models.PruneAttachmentRequest) error
@@ -90,12 +95,12 @@ type HealConfig struct {
 
 type Healer interface {
 	// Start spawns a background thread for self-healing that the Protocol driver owns.
-	Start(ctx context.Context, cfg *HealConfig) error
+	Start(parentCtx context.Context, cfg *HealConfig) error
 	// Stop may be unnecessary.
 	Stop()
-	// Register records an attached volume, read from its tracking info at startup, in the self-healing state.
+	// Store records an attached volume, read from its tracking info at startup, in the self-healing state.
 	// Attach and detach keep that state up to date afterwards.
-	Register(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo)
+	Store(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo)
 }
 
 // CountingRWMutex is a sync.RWMutex that counts the readers waiting for it, so that a long-running writer can
@@ -115,9 +120,7 @@ func (m *CountingRWMutex) RLock() {
 	m.waiting.Add(-1)
 }
 
-func (m *CountingRWMutex) RUnlock() { m.mu.RUnlock() }
-func (m *CountingRWMutex) Lock()    { m.mu.Lock() }
-func (m *CountingRWMutex) Unlock()  { m.mu.Unlock() }
-
-// Waiting returns the number of readers blocked in RLock.
+func (m *CountingRWMutex) RUnlock()       { m.mu.RUnlock() }
+func (m *CountingRWMutex) Lock()          { m.mu.Lock() }
+func (m *CountingRWMutex) Unlock()        { m.mu.Unlock() }
 func (m *CountingRWMutex) Waiting() int32 { return m.waiting.Load() }

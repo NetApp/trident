@@ -65,7 +65,7 @@ func (c *Core) populatePublishedSessions(ctx context.Context) {
 			newCtx := context.WithValue(ctx, iscsi.SessionInfoSource, iscsi.SessionSourceTrackingInfo)
 			c.iscsi.AddSession(newCtx, publishedISCSISessions, publishInfo, volumeID, "", models.NotInvalid)
 		} else {
-			c.nvmeDriver.Register(ctx, volumeID, trackingInfo)
+			c.nvmeDriver.Store(ctx, volumeID, trackingInfo)
 		}
 	}
 }
@@ -77,9 +77,12 @@ func (c *Core) startSelfHealing(ctx context.Context) {
 	c.startISCSISelfHealingThread(ctx)
 
 	// Halve the interval for the first pass to run the iSCSI and NVMe self-healing apart.
-	nvmeCtx := GenerateRequestContext(nil, "", ContextSourcePeriodic, WorkflowNodeHealNVMe, LogLayerCore)
-	cfg := &storage.HealConfig{Interval: c.nvmeSelfHealingInterval, Delay: c.nvmeSelfHealingInterval / 2}
-	if err := c.nvmeDriver.Start(nvmeCtx, cfg); err != nil {
+	// Not all protocols can auto-heal.
+	cfg := &storage.HealConfig{
+		Interval: c.nvmeSelfHealingInterval,
+		Delay:    c.nvmeSelfHealingInterval / 2,
+	}
+	if err := c.nvmeDriver.Start(ctx, cfg); err != nil {
 		Logc(ctx).WithError(err).Error("Failed to start NVMe self-healing.")
 	}
 }

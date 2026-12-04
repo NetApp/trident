@@ -31,7 +31,6 @@ func (d *Driver) Mount(
 	targetPath := spec.MountPoint // MountPoint is the publish target path (location in a pod).
 	filesystemType := state.Filesystem
 	mountOptions := spec.MountOptions
-
 	fields := LogFields{
 		"volumeID":       volumeID,
 		"subsystem":      nqn,
@@ -43,17 +42,17 @@ func (d *Driver) Mount(
 	}
 	Logc(ctx).WithFields(fields).Info("Mounting NVMe volume.")
 
-	release, err := d.acquireLimiter(ctx, mountKey)
-	if err != nil {
-		return err
-	}
-	defer release()
-
 	// Phase 0: Validate.
 	if targetPath == "" {
 		Logc(ctx).WithFields(fields).Error("Cannot mount NVMe volume with unspecified target path.")
 		return fmt.Errorf("target path is required for mounting NVMe volume")
 	}
+
+	release, err := d.acquireLimiter(ctx, mountKey)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// Phase 0: Note the transport state. The staged device is what matters for publish;
 	// do not reject — EnsureMount is idempotent and the namespace head may still be accessible.

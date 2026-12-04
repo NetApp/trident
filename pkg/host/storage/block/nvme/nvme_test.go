@@ -33,7 +33,7 @@ func TestMapperByInternalID(t *testing.T) {
 	t.Run("found", func(t *testing.T) {
 		l := &mapperLUKS{dev: luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")}
 
-		info, err := New(WithLUKS(l)).mapperByInternalID(context.Background(), "trident_pvc_1")
+		info, err := newDriver(WithLUKS(l)).mapperByInternalID(context.Background(), "trident_pvc_1")
 
 		require.NoError(t, err)
 		assert.Equal(t, "trident_pvc_1", l.internalID)
@@ -44,7 +44,7 @@ func TestMapperByInternalID(t *testing.T) {
 	t.Run("not found", func(t *testing.T) {
 		l := &mapperLUKS{err: tridenterrors.NotFoundError("gone")}
 
-		info, err := New(WithLUKS(l)).mapperByInternalID(context.Background(), "trident_pvc_1")
+		info, err := newDriver(WithLUKS(l)).mapperByInternalID(context.Background(), "trident_pvc_1")
 
 		require.NoError(t, err)
 		assert.Nil(t, info)
@@ -53,7 +53,7 @@ func TestMapperByInternalID(t *testing.T) {
 	t.Run("lookup failure", func(t *testing.T) {
 		lookupErr := errors.New("sysfs unreadable")
 
-		info, err := New(WithLUKS(&mapperLUKS{err: lookupErr})).mapperByInternalID(context.Background(), "trident_pvc_1")
+		info, err := newDriver(WithLUKS(&mapperLUKS{err: lookupErr})).mapperByInternalID(context.Background(), "trident_pvc_1")
 
 		assert.ErrorIs(t, err, lookupErr)
 		assert.Nil(t, info)
@@ -70,13 +70,63 @@ func (n preCheckNVMe) PreChecks(context.Context) error { return n.err }
 func TestPreChecks(t *testing.T) {
 	ctx := context.Background()
 
-	assert.NoError(t, New(WithNVMe(preCheckNVMe{})).PreChecks(ctx))
+	assert.NoError(t, newDriver(WithNVMe(preCheckNVMe{})).PreChecks(ctx))
 
-	err := New(WithNVMe(preCheckNVMe{err: nvme.ErrTransportNotLoaded})).PreChecks(ctx)
+	err := newDriver(WithNVMe(preCheckNVMe{err: nvme.ErrTransportNotLoaded})).PreChecks(ctx)
 	assert.ErrorIs(t, err, storage.ErrTransportNotLoaded, "the caller sees an inactive protocol")
 	assert.ErrorIs(t, err, nvme.ErrTransportNotLoaded)
 
 	cliErr := errors.New("nvme-cli not found")
-	err = New(WithNVMe(preCheckNVMe{err: cliErr})).PreChecks(ctx)
+	err = newDriver(WithNVMe(preCheckNVMe{err: cliErr})).PreChecks(ctx)
 	assert.Same(t, cliErr, err)
+}
+
+// hostNQNService answers only HostNQN. Any other Service method panics on the nil embedded interface.
+type hostNQNService struct {
+	nvme.Service
+
+	nqn string
+	err error
+}
+
+func (h hostNQNService) HostNQN(context.Context) (string, error) { return h.nqn, h.err }
+
+func TestDriver_RegisterNode(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("writes the host NQN on the node", func(t *testing.T) {
+		d := newDriver(WithNVMe(hostNQNService{nqn: "nqn.host"}))
+		node := &models.Node{Name: "node1", IQN: "iqn.keep"}
+
+		assert.NoError(t, d.Register(ctx, node))
+
+		assert.Equal(t, "nqn.host", node.NQN)
+		assert.Equal(t, "node1", node.Name, "Register writes only the protocol's own fields")
+		assert.Equal(t, "iqn.keep", node.IQN)
+	})
+
+	t.Run("a nil node is rejected", func(t *testing.T) {
+		d := newDriver(WithNVMe(hostNQNService{nqn: "nqn.host"}))
+
+		assert.Error(t, d.Register(ctx, nil))
+	})
+
+	t.Run("a host NQN error is returned and the node is unchanged", func(t *testing.T) {
+		nqnErr := errors.New("nvme config unreadable")
+		d := newDriver(WithNVMe(hostNQNService{err: nqnErr}))
+		node := &models.Node{NQN: "nqn.previous"}
+
+		assert.ErrorIs(t, d.Register(ctx, node), nqnErr)
+
+		assert.Equal(t, "nqn.previous", node.NQN)
+	})
+
+	t.Run("an empty host NQN is a broken protocol and the node is unchanged", func(t *testing.T) {
+		d := newDriver(WithNVMe(hostNQNService{nqn: ""}))
+		node := &models.Node{NQN: "nqn.previous"}
+
+		assert.ErrorIs(t, d.Register(ctx, node), storage.ErrBrokenProtocol)
+
+		assert.Equal(t, "nqn.previous", node.NQN)
+	})
 }

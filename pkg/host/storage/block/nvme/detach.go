@@ -45,14 +45,28 @@ var (
 func (d *Driver) Detach(
 	ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeDetachSpec,
 ) error {
+	if state == nil {
+		return fmt.Errorf("nil attachment state for volume %s detach", volumeID)
+	}
+	subNQN := state.NVMeSubsystemNQN
+	nsUUID := state.NVMeNamespaceUUID
+	targetIPs := state.NVMeTargetIPs
+	fields := LogFields{
+		"volumeID":  volumeID,
+		"subsystem": subNQN,
+		"namespace": nsUUID,
+		"targetIPs": targetIPs,
+	}
+	Logc(ctx).WithFields(fields).Info("Detaching NVMe volume.")
+
 	release, err := d.acquireLimiter(ctx, detachKey)
 	if err != nil {
 		return err
 	}
 	defer release()
 
-	d.healingLock.RLock()
-	defer d.healingLock.RUnlock()
+	d.waitLock.RLock()
+	defer d.waitLock.RUnlock()
 
 	if err := d.resolveDevices(ctx, state, spec.InternalID); err != nil {
 		return err
@@ -72,9 +86,17 @@ func (d *Driver) Detach(
 		return err
 	}
 
-	d.removeMapper(ctx, state)
+	mapperClosed := d.removeMapper(ctx, state)
 	if luksInfo, ok := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); ok {
 		d.clearFailure(d.luksCloseFailedAt, luksInfo.ID)
+	}
+
+	// A mapper that was still open at the first check kept a subsystem with no live path connected. Now that it
+	// is closed, check again so the subsystem is not left connected with dead paths.
+	if mapperClosed {
+		if err := d.disconnectIfUnpublished(ctx, state, false); err != nil {
+			Logc(ctx).WithError(err).Warn("Error during subsystem disconnect check after removing the mapper.")
+		}
 	}
 	return nil
 }
@@ -115,8 +137,10 @@ func (d *Driver) detachBlockStack(
 	// close: a mapper mounted there cannot close.
 	if globalMount != "" {
 		if err := d.filesystem.RemoveExpandMount(ctx, globalMount); err != nil {
-			Logc(ctx).WithFields(fields).WithError(err).Error("Failed to remove the temporary expand mount.")
-			return fmt.Errorf("failed to remove temporary directory in staging target path %s; %w", globalMount, err)
+			if !forceDetach {
+				return fmt.Errorf("failed to remove temporary directory in staging target path %s; %w", globalMount, err)
+			}
+			Logc(ctx).WithFields(fields).WithError(err).Warn("Failed to remove temporary expand mount; ignoring.")
 		}
 	}
 
@@ -188,12 +212,16 @@ func (d *Driver) detachBlockStack(
 				return err
 			}
 			if elapsed := d.failingFor(d.nvmeFlushFailedAt, nsUUID); elapsed <= flushMaxWait {
-				Logc(ctx).WithFields(LogFields{"namespace": nsUUID, "elapsed": elapsed}).WithError(err).
-					Debug("Could not flush NVMe device.")
+				Logc(ctx).WithFields(LogFields{
+					"namespace": nsUUID,
+					"elapsed":   elapsed,
+				}).WithError(err).Debug("Could not flush NVMe device.")
 				return fmt.Errorf("failed to flush NVMe device; %v", err)
 			}
-			Logc(ctx).WithFields(LogFields{"namespace": nsUUID, "maxWait": flushMaxWait}).
-				Warn("Could not flush device within expected time period.")
+			Logc(ctx).WithFields(LogFields{
+				"namespace": nsUUID,
+				"maxWait":   flushMaxWait,
+			}).Warn("Could not flush device within expected time period.")
 		}
 		d.clearFailure(d.nvmeFlushFailedAt, nsUUID)
 	}
@@ -202,34 +230,45 @@ func (d *Driver) detachBlockStack(
 	return nil
 }
 
-// disconnect disconnects the namespace's subsystem from the host, unless the host still shows other
-// namespaces on it. The caller has already found that no published namespace uses the subsystem and holds
-// its subsystem lock, so a subsystem whose paths are all down (namespaces cannot be enumerated) is
-// disconnected too.
+// disconnect disconnects the namespace's subsystem from the host unless a namespace device on it may be in use.
+// The caller has already found that no published namespace uses the subsystem and holds its subsystem lock.
+// Idle namespaces of other volumes do not keep the subsystem connected, since they would leave dead paths behind.
 func (d *Driver) disconnect(ctx context.Context, state *models.VolumeAttachState) error {
-	fields := LogFields{"subsystem": state.NVMeSubsystemNQN, "namespace": state.NVMeNamespaceUUID}
-	if err := d.nvme.EnsureDisconnect(ctx, state.NVMeSubsystemNQN, state.NVMeNamespaceUUID, true); err != nil {
-		Logc(ctx).WithFields(fields).WithError(err).Debug("Error disconnecting subsystem.")
+	nqn := state.NVMeSubsystemNQN
+	sub, err := d.nvme.Subsystem(ctx, nqn)
+	if err != nil {
+		if tridenterrors.IsNotFoundError(err) {
+			return nil
+		}
+		Logc(ctx).WithField("subsystem", nqn).WithError(err).Debug("Error disconnecting subsystem.")
 		return err
 	}
-	return nil
+	return d.disconnectIfIdle(ctx, nqn, sub, "is idle")
 }
 
 // removeMapper closes the volume's LUKS mapper if one is still open after the disconnect step, whether or not
 // the subsystem was disconnected: a mapper left over may be a ghost with dirty buffers. A mapper that is still
-// busy is left open. Failures are logged, not returned.
-func (d *Driver) removeMapper(ctx context.Context, state *models.VolumeAttachState) {
+// busy is left open. Failures are logged, not returned. It reports whether it closed a mapper that was open.
+func (d *Driver) removeMapper(ctx context.Context, state *models.VolumeAttachState) bool {
 	luksInfo, ok := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt)
 	if !ok || luksInfo.ID == "" {
-		return
+		return false
 	}
 	Logc(ctx).WithField("UUID", luksInfo.ID).Info("Ensuring LUKS device is removed.")
+	// EnsureClose runs either way: it also removes a ghost mapper whose dm node is gone.
+	_, lookupErr := d.luks.DeviceByUUID(ctx, luksInfo.ID)
+	wasOpen := lookupErr == nil
 	if err := d.luks.EnsureClose(ctx, luksInfo.ID, true); err != nil {
 		Logc(ctx).WithField("UUID", luksInfo.ID).WithError(err).Warn("Unable to remove LUKS mapper device.")
+		return false
 	}
+	return wasOpen
 }
 
 // failingFor starts the clock for key in failures if this is its first failure, and returns the time since then.
+// Entries are cleared by clearFailure on the success path. A volume deleted mid-detach never calls clearFailure,
+// so its entry remains until the process exits — the same behavior as master's LuksCloseDurations. The maps
+// are small (one entry per volume in its retry window) and reset on restart, so this is acceptable.
 func (d *Driver) failingFor(failures map[string]time.Time, key string) time.Duration {
 	d.failuresLock.Lock()
 	defer d.failuresLock.Unlock()

@@ -57,7 +57,7 @@ type Service interface {
 	IsEmpty(ctx context.Context, devicePath string) (bool, error)
 
 	// ResolveTopDevice walks each candidate name's holder chain in
-	// /sys/block/<name>/holders/ and returns the first device whose top
+	// /sys/class/block/<name>/holders/ and returns the first device whose top
 	// holder differs from itself. Multiple paths to the same underlying
 	// disk can share the same higher-layer holder (multipath, NVMe, etc.);
 	// trying each candidate absorbs transient races where one path's
@@ -82,6 +82,10 @@ type Service interface {
 	// If a device has slaves but none of them resolve (the block device under a
 	// mapper was removed), the error wraps ErrOrphanMapperDevice.
 	ResolveDeviceStack(ctx context.Context, blockDeviceName string) ([]*Device, error)
+
+	// Device returns the block device by kernel name, such as "nvme0n1" or its partition "nvme0n1p1".
+	// A device that is not on the host returns NotFoundError.
+	Device(ctx context.Context, deviceName string) (*Device, error)
 
 	// IsMapperStale reports whether the device-mapper device with dmUUID no longer sits on the block device
 	// baseDeviceName (kernel name, e.g. "nvme0n1"). It is stale when it is orphaned (no slaves, or every slave
@@ -200,6 +204,17 @@ func (s *service) ResolveDeviceStack(ctx context.Context, blockDeviceName string
 
 	Logc(ctx).WithField("stack", stack).Debug("Resolved device stack.")
 	return stack, nil
+}
+
+func (s *service) Device(ctx context.Context, deviceName string) (*Device, error) {
+	Logc(ctx).WithField("deviceName", deviceName).Trace(">>>> device.Device")
+	defer Logc(ctx).Trace("<<<< device.Device")
+
+	dev, err := s.block.DeviceByName(ctx, deviceName)
+	if err != nil {
+		return nil, translateErr(err)
+	}
+	return dev, nil
 }
 
 func (s *service) IsMapperStale(ctx context.Context, dmUUID, baseDeviceName string) (bool, error) {

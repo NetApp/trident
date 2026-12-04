@@ -18,7 +18,17 @@ import (
 // There is no NVMe-specific teardown step; the filesystem unmount is protocol-agnostic.
 // An unmounted target path is left in place; the caller owns its removal.
 func (d *Driver) Unmount(ctx context.Context, volumeID string, spec *models.VolumeUnmountSpec) error {
+	if volumeID == "" {
+		return errors.New("no volumeId for unmount empty")
+	}
+	if spec == nil {
+		return errors.New("no volume spec for unmount empty")
+	}
+
 	targetPath := spec.MountPoint
+	if targetPath == "" {
+		return errors.New("no target mount point to remove specified")
+	}
 	fields := LogFields{
 		"volumeID":   volumeID,
 		"targetPath": targetPath,
