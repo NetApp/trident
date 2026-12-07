@@ -377,6 +377,9 @@ func main() {
 	flag.Parse()
 	preBootstrapFrontends := make([]frontend.Plugin, 0)
 	postBootstrapFrontends := make([]frontend.Plugin, 0)
+	// Pre-bootstrap frontends whose activation failure is fatal rather than logged: Trident must not keep
+	// running without a REST interface it was asked to serve.
+	requiredFrontends := make(map[frontend.Plugin]bool)
 
 	// Declared here, rather than inside the CSI setup block below, so that shutdown can call
 	// nodeCore.Deactivate() directly - mirroring how nodeCore.Bootstrap() is driven directly
@@ -739,6 +742,7 @@ func main() {
 			}
 			httpServer := rest.NewHTTPServer(orchestrator, *address, *port, *httpRequestTimeout)
 			preBootstrapFrontends = append(preBootstrapFrontends, httpServer)
+			requiredFrontends[httpServer] = true
 			Log().WithFields(LogFields{"name": httpServer.GetName()}).Info("Added frontend.")
 		}
 	}
@@ -755,6 +759,7 @@ func main() {
 				Log().Fatalf("Unable to start the HTTPS REST frontend. %v", err)
 			}
 			preBootstrapFrontends = append(preBootstrapFrontends, httpsServer)
+			requiredFrontends[httpsServer] = true
 			Log().WithFields(LogFields{"name": httpsServer.GetName()}).Info("Added frontend.")
 		}
 	}
@@ -773,6 +778,9 @@ func main() {
 	// the core is ready.
 	for _, f := range preBootstrapFrontends {
 		if err := f.Activate(); err != nil {
+			if requiredFrontends[f] {
+				Log().WithFields(LogFields{"name": f.GetName()}).WithError(err).Fatal("Failed to activate frontend.")
+			}
 			Log().Error(err)
 		}
 	}

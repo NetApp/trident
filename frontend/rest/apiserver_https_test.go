@@ -154,6 +154,24 @@ func createTestCertificates(t *testing.T, tempDir string) (caCertFile, serverCer
 	return caCertFile, serverCertFile, serverKeyFile, clientCertFile, clientKeyFile
 }
 
+// waitForTLSServer blocks until a TLS handshake with the server at addr completes. Activate() binds
+// the address and then starts a goroutine that loads the certificate files from disk again before it
+// serves, so a test must not remove those files until the server is answering handshakes.
+func waitForTLSServer(t *testing.T, addr string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		conn, err := tls.DialWithDialer(
+			&net.Dialer{Timeout: 100 * time.Millisecond}, "tcp", addr,
+			&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		)
+		if err != nil {
+			return false
+		}
+		_ = conn.Close()
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "expected a TLS handshake with the server on %s", addr)
+}
+
 func TestNewHTTPSServer(t *testing.T) {
 	// Create temporary directory for test certificates
 	tempDir, err := os.MkdirTemp("", "trident_https_test")
@@ -357,19 +375,16 @@ func TestAPIServerHTTPS_Activate(t *testing.T) {
 	tests := []struct {
 		name     string
 		address  string
-		port     string
 		testFunc func(t *testing.T, server *APIServerHTTPS)
 	}{
 		{
 			name:    "successful activation",
-			address: "localhost",
-			port:    "0", // Use port 0 to get a random available port
+			address: "127.0.0.1",
 			testFunc: func(t *testing.T, server *APIServerHTTPS) {
 				err := server.Activate()
 				assert.NoError(t, err)
 
-				// Give the server a moment to start
-				time.Sleep(100 * time.Millisecond)
+				waitForTLSServer(t, server.Address())
 			},
 		},
 	}
@@ -390,7 +405,7 @@ func TestAPIServerHTTPS_Activate(t *testing.T) {
 			server, err := NewHTTPSServer(
 				mockOrchestrator,
 				tt.address,
-				tt.port,
+				"0",
 				"",
 				serverCertFile,
 				serverKeyFile,
@@ -442,7 +457,7 @@ func TestAPIServerHTTPS_Deactivate(t *testing.T) {
 
 			server, err := NewHTTPSServer(
 				mockOrchestrator,
-				"localhost",
+				"127.0.0.1",
 				"0",
 				"",
 				serverCertFile,
@@ -455,7 +470,7 @@ func TestAPIServerHTTPS_Deactivate(t *testing.T) {
 
 			if tt.activate {
 				require.NoError(t, server.Activate())
-				time.Sleep(100 * time.Millisecond)
+				waitForTLSServer(t, server.Address())
 			}
 
 			err = server.Deactivate()
@@ -598,7 +613,7 @@ func TestAPIServerHTTPS_ActivateDeactivateCycle(t *testing.T) {
 
 			server, err := NewHTTPSServer(
 				mockOrchestrator,
-				"localhost",
+				"127.0.0.1",
 				"0",
 				"",
 				serverCertFile,
@@ -610,12 +625,52 @@ func TestAPIServerHTTPS_ActivateDeactivateCycle(t *testing.T) {
 			require.NoError(t, err)
 
 			require.NoError(t, server.Activate())
-			time.Sleep(50 * time.Millisecond)
+			waitForTLSServer(t, server.Address())
 
 			require.NoError(t, server.Deactivate())
-			time.Sleep(50 * time.Millisecond)
 		})
 	}
+}
+
+func TestAPIServerHTTPS_ActivateReturnsErrors(t *testing.T) {
+	newServer := func(t *testing.T, address, port, certFile, keyFile string) *APIServerHTTPS {
+		t.Helper()
+		mockCtrl := gomock.NewController(t)
+		server, err := NewHTTPSServer(
+			mockcore.NewMockOrchestrator(mockCtrl), address, port, "", certFile, keyFile, false,
+			http.DefaultServeMux, 30*time.Second,
+		)
+		require.NoError(t, err)
+		return server
+	}
+
+	t.Run("missing server certificate", func(t *testing.T) {
+		server := newServer(t, "127.0.0.1", "0", "/nonexistent/server.crt", "/nonexistent/server.key")
+
+		err := server.Activate()
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "could not load server certificate")
+		assert.Empty(t, server.Address(), "a server that failed to activate has no address")
+	})
+
+	t.Run("address already in use", func(t *testing.T) {
+		tempDir := t.TempDir()
+		_, serverCertFile, serverKeyFile, _, _ := createTestCertificates(t, tempDir)
+
+		occupied, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = occupied.Close() })
+		_, port, err := net.SplitHostPort(occupied.Addr().String())
+		require.NoError(t, err)
+		server := newServer(t, "127.0.0.1", port, serverCertFile, serverKeyFile)
+
+		err = server.Activate()
+
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "could not listen on")
+		assert.Empty(t, server.Address())
+	})
 }
 
 func TestAPIServerHTTPS_ServerConfiguration(t *testing.T) {

@@ -335,26 +335,32 @@ func TestAPIServerHTTP_InvalidPortNumbers(t *testing.T) {
 		name        string
 		port        string
 		description string
+		// An empty port is not an error: net.Listen treats it as "choose a free port".
+		wantErr bool
 	}{
 		{
 			name:        "negative port number",
 			port:        "-1",
 			description: "Port number cannot be negative",
+			wantErr:     true,
 		},
 		{
 			name:        "port number exceeds maximum",
 			port:        "65536",
 			description: "Port number exceeds maximum valid port (65535)",
+			wantErr:     true,
 		},
 		{
 			name:        "very large port number",
 			port:        "99999",
 			description: "Port number far exceeds valid range",
+			wantErr:     true,
 		},
 		{
 			name:        "non-numeric port",
 			port:        "abc",
 			description: "Port must be numeric",
+			wantErr:     true,
 		},
 		{
 			name:        "empty port",
@@ -365,6 +371,7 @@ func TestAPIServerHTTP_InvalidPortNumbers(t *testing.T) {
 			name:        "port with special characters",
 			port:        "80!@",
 			description: "Port contains special characters",
+			wantErr:     true,
 		},
 	}
 
@@ -385,18 +392,22 @@ func TestAPIServerHTTP_InvalidPortNumbers(t *testing.T) {
 			expectedAddr := fmt.Sprintf("localhost:%s", tt.port)
 			assert.Equal(t, expectedAddr, server.server.Addr, tt.description)
 
-			// Note: Activate() runs in a goroutine and will fail asynchronously
-			// We don't test activation here as it would cause the test to fail
-			// via Log().Fatal() in the goroutine
+			// Activate() binds the address itself, so an invalid port is returned as an error.
+			err := server.Activate()
+			if !tt.wantErr {
+				require.NoError(t, err)
+				assert.NoError(t, server.Deactivate())
+				return
+			}
+			assert.Error(t, err, tt.description)
+			assert.Empty(t, server.Address(), "a server that failed to activate has no address")
 		})
 	}
 }
 
 func TestAPIServerHTTP_AlreadyBoundPort(t *testing.T) {
 	// This test verifies that when two servers try to bind to the same port,
-	// the second one will have the address configured but won't actually bind.
-	// Note: We can't fully test the activation failure because Activate() runs
-	// in a goroutine and calls Log().Fatal() on error, which would kill the test.
+	// the second one's Activate() returns an error instead of exiting the process.
 
 	// Setup
 	mockCtrl := gomock.NewController(t)
@@ -404,23 +415,28 @@ func TestAPIServerHTTP_AlreadyBoundPort(t *testing.T) {
 	mockOrchestrator1 := mockcore.NewMockOrchestrator(mockCtrl)
 	mockOrchestrator2 := mockcore.NewMockOrchestrator(mockCtrl)
 
-	// Create and activate first server
-	server1 := NewHTTPServer(mockOrchestrator1, "localhost", "0", 30*time.Second)
-	err := server1.Activate()
-	require.NoError(t, err)
-	time.Sleep(100 * time.Millisecond)
+	// Create and activate first server on a port chosen by the system.
+	server1 := NewHTTPServer(mockOrchestrator1, "127.0.0.1", "0", 30*time.Second)
+	require.NoError(t, server1.Activate())
+	defer func() { _ = server1.Deactivate() }()
 
-	// Create second server with same configuration
-	server2 := NewHTTPServer(mockOrchestrator2, "localhost", "0", 30*time.Second)
+	// The bound address is available as soon as Activate() returns, and is connectable.
+	conn, err := net.DialTimeout("tcp", server1.Address(), time.Second)
+	require.NoError(t, err)
+	_ = conn.Close()
+
+	// Create second server on the port the first one is using.
+	_, port, err := net.SplitHostPort(server1.Address())
+	require.NoError(t, err)
+	server2 := NewHTTPServer(mockOrchestrator2, "127.0.0.1", port, 30*time.Second)
 	assert.NotNil(t, server2)
 	assert.NotNil(t, server2.server)
 
-	// We don't activate server2 because:
-	// 1. It would try to bind to a random port (port 0) which would likely succeed
-	// 2. If we used the same port as server1, activation would call Log().Fatal()
+	err = server2.Activate()
 
-	// Clean up
-	server1.Deactivate()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "could not listen on")
+	assert.Empty(t, server2.Address())
 }
 
 func TestAPIServerHTTP_InvalidAddresses(t *testing.T) {
@@ -473,9 +489,8 @@ func TestAPIServerHTTP_InvalidAddresses(t *testing.T) {
 			expectedAddr := fmt.Sprintf("%s:0", tt.address)
 			assert.Equal(t, expectedAddr, server.server.Addr, tt.description)
 
-			// Note: Activate() runs in a goroutine and will fail asynchronously
-			// We don't test activation here as it would cause the test to fail
-			// via Log().Fatal() in the goroutine
+			// Activation is not exercised here: whether a host name such as "localhost:8080" or
+			// "999.999.999.999" fails to resolve depends on the resolver, not on the server.
 		})
 	}
 }

@@ -5,7 +5,9 @@ package rest
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/netapp/trident/config"
@@ -15,7 +17,29 @@ import (
 
 var orchestrator core.Orchestrator
 
+// boundAddress records the address of the most recent listener a server bound in Activate. It lets
+// callers that configure port 0 find the port the server is actually using.
+type boundAddress struct {
+	lock sync.RWMutex
+	addr string
+}
+
+func (b *boundAddress) set(addr string) {
+	b.lock.Lock()
+	defer b.lock.Unlock()
+	b.addr = addr
+}
+
+// Address returns the address the server is listening on, or an empty string if it has not been
+// activated.
+func (b *boundAddress) Address() string {
+	b.lock.RLock()
+	defer b.lock.RUnlock()
+	return b.addr
+}
+
 type APIServerHTTP struct {
+	boundAddress
 	server *http.Server
 }
 
@@ -36,11 +60,19 @@ func NewHTTPServer(p core.Orchestrator, address, port string, writeTimeout time.
 	return apiServer
 }
 
+// Activate binds the server's address and starts serving in the background. A failure to bind is
+// returned to the caller.
 func (s *APIServerHTTP) Activate() error {
-	go func() {
-		Log().WithField("address", s.server.Addr).Info("Activating HTTP REST frontend.")
+	Log().WithField("address", s.server.Addr).Info("Activating HTTP REST frontend.")
 
-		err := s.server.ListenAndServe()
+	listener, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return fmt.Errorf("could not listen on %s: %w", s.server.Addr, err)
+	}
+	s.set(listener.Addr().String())
+
+	go func() {
+		err := s.server.Serve(listener)
 		if err == http.ErrServerClosed {
 			Log().WithField("address", s.server.Addr).Info("HTTP REST frontend server has closed.")
 		} else if err != nil {

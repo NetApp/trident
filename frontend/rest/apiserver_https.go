@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type APIServerHTTPS struct {
+	boundAddress
 	server         *http.Server
 	caCertFile     string
 	serverCertFile string
@@ -65,11 +67,23 @@ func NewHTTPSServer(
 	return apiServer, nil
 }
 
+// Activate checks that the server certificate can be loaded, binds the server's address, and starts
+// serving in the background. A bad certificate or a failure to bind is returned to the caller.
 func (s *APIServerHTTPS) Activate() error {
-	go func() {
-		Log().WithField("address", s.server.Addr).Info("Activating HTTPS REST frontend.")
+	Log().WithField("address", s.server.Addr).Info("Activating HTTPS REST frontend.")
 
-		err := s.server.ListenAndServeTLS(s.serverCertFile, s.serverKeyFile)
+	if _, err := tls.LoadX509KeyPair(s.serverCertFile, s.serverKeyFile); err != nil {
+		return fmt.Errorf("could not load server certificate: %w", err)
+	}
+
+	listener, err := net.Listen("tcp", s.server.Addr)
+	if err != nil {
+		return fmt.Errorf("could not listen on %s: %w", s.server.Addr, err)
+	}
+	s.set(listener.Addr().String())
+
+	go func() {
+		err := s.server.ServeTLS(listener, s.serverCertFile, s.serverKeyFile)
 		if err == http.ErrServerClosed {
 			Log().WithField("address", s.server.Addr).Info("HTTPS REST frontend server has closed.")
 		} else if err != nil {
