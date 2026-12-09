@@ -3,6 +3,7 @@
 package metrics
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
@@ -221,21 +223,49 @@ func TestNewHTTPSMetricsServerMissingCACert(t *testing.T) {
 	assert.Contains(t, err.Error(), "could not read CA certificate file")
 }
 
+// TestServer_Activate pins that Activate serves the configured handler and that Deactivate stops it. The server
+// listens on an ephemeral loopback port, so the bind cannot fail and reach the Fatal call in Activate's goroutine.
 func TestServer_Activate(t *testing.T) {
+	// Activate registers "/metrics" on http.DefaultServeMux; a fresh mux lets the test run more than once per process.
+	prevMux := http.DefaultServeMux
+	http.DefaultServeMux = http.NewServeMux()
+	t.Cleanup(func() { http.DefaultServeMux = prevMux })
+
 	mux := http.NewServeMux()
-	rh := http.RedirectHandler("trident-metrics.com", 307)
-	mux.Handle("/endpoint", rh)
+	mux.Handle("/endpoint", http.RedirectHandler("trident-metrics.com", http.StatusTemporaryRedirect))
+	listening := make(chan string, 1)
 	serv := http.Server{
-		Addr:    "10.10.10.10:90",
+		Addr:    "127.0.0.1:0",
 		Handler: mux,
+		// Serve calls BaseContext once the listener is open, after Activate's goroutine has registered "/metrics".
+		BaseContext: func(l net.Listener) context.Context {
+			listening <- l.Addr().String()
+			return context.Background()
+		},
 	}
 	server := Server{&serv}
-	result := server.Activate()
 
-	// Stop the server after the test run
-	_ = server.Deactivate()
+	require.NoError(t, server.Activate(), "Activate must not return an error")
 
-	assert.Nil(t, result, "server not active")
+	var addr string
+	select {
+	case addr = <-listening:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the metrics server did not start listening")
+	}
+
+	client := &http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get("http://" + addr + "/endpoint")
+	require.NoError(t, err, "the active server must answer requests")
+	assert.NoError(t, resp.Body.Close(), "closing the response body must not fail")
+	assert.Equal(t, http.StatusTemporaryRedirect, resp.StatusCode, "the server must use its configured handler")
+
+	require.NoError(t, server.Deactivate(), "Deactivate must shut the server down cleanly")
+	_, err = net.DialTimeout("tcp", addr, time.Second)
+	assert.Error(t, err, "the server must stop accepting connections after Deactivate")
 }
 
 func TestServer_Deactivate(t *testing.T) {
