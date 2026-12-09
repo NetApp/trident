@@ -15,17 +15,12 @@ const (
 	ServiceMultipathtools = "multipathd"
 )
 
-const (
-	defaultCommandTimeout   = 10 * time.Second
-	defaultLogCommandOutput = true
-)
-
 type Debian struct {
 	*systemctl.Systemctl
 }
 
 func New() *Debian {
-	return NewDetailed(exec.NewCommand(), defaultCommandTimeout, defaultLogCommandOutput)
+	return NewDetailed(exec.NewCommand(), systemctl.DefaultCommandTimeout, systemctl.DefaultLogCommandOutput)
 }
 
 func NewDetailed(command exec.Command, commandTimeout time.Duration, logCommandOutput bool) *Debian {

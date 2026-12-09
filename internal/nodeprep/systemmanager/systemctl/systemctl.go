@@ -14,6 +14,11 @@ import (
 
 const activeStateActive = "ActiveState=active"
 
+const (
+	DefaultCommandTimeout   = 60 * time.Second
+	DefaultLogCommandOutput = true
+)
+
 type Systemctl struct {
 	command          exec.Command
 	commandTimeout   time.Duration

@@ -4,7 +4,6 @@ package rhel
 
 import (
 	"context"
-	"time"
 
 	"github.com/netapp/trident/internal/nodeprep/systemmanager/systemctl"
 	"github.com/netapp/trident/utils/exec"
@@ -15,17 +14,13 @@ const (
 	ServiceMultipathd = "multipathd"
 )
 
-const (
-	defaultCommandTimeout   = 10 * time.Second
-	defaultLogCommandOutput = true
-)
-
 type RHEL struct {
 	*systemctl.Systemctl
 }
 
 func New() *RHEL {
-	return NewDetailed(systemctl.NewSystemctlDetailed(exec.NewCommand(), defaultCommandTimeout, defaultLogCommandOutput))
+	return NewDetailed(systemctl.NewSystemctlDetailed(exec.NewCommand(), systemctl.DefaultCommandTimeout,
+		systemctl.DefaultLogCommandOutput))
 }
 
 func NewDetailed(systemctl *systemctl.Systemctl) *RHEL {

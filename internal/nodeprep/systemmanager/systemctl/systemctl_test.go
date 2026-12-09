@@ -21,6 +21,11 @@ func TestNewSystemctlDetailed(t *testing.T) {
 	assert.NotNil(t, systemctlClient)
 }
 
+func TestDefaults(t *testing.T) {
+	assert.Equal(t, 60*time.Second, systemctl.DefaultCommandTimeout)
+	assert.True(t, systemctl.DefaultLogCommandOutput)
+}
+
 func TestSystemctl_EnableServiceWithValidation(t *testing.T) {
 	type parameters struct {
 		getCommand  func(controller *gomock.Controller) *mockexec.MockCommand
