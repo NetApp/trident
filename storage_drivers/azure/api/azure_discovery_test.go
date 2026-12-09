@@ -4,12 +4,17 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	resourcegraph "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resourcegraph/armresourcegraph"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/netapp/trident/storage"
 )
@@ -1170,4 +1175,619 @@ func TestFilteredCapacityPoolMap(t *testing.T) {
 			assert.Nil(t, cpList)
 		}
 	}
+}
+
+const fakeGraphPath = "/providers/Microsoft.ResourceGraph/resources"
+
+// armGraph returns a resource graph query reply holding rows.
+func armGraph(t *testing.T, rows ...any) fakeARMResponse {
+	t.Helper()
+	if rows == nil {
+		rows = []any{}
+	}
+	body, err := json.Marshal(map[string]any{
+		"count": len(rows), "totalRecords": len(rows), "resultTruncated": "false", "data": rows,
+	})
+	require.NoError(t, err, "the graph reply must marshal to JSON")
+	return armJSON(http.StatusOK, string(body))
+}
+
+// graphPoolRow returns a resource graph row for a capacity pool.
+func graphPoolRow(resourceGroup, netappAccount, cPool, serviceLevel string) map[string]any {
+	return map[string]any{
+		"id": fakePoolPath(resourceGroup, netappAccount, cPool),
+		"properties": map[string]any{
+			"qosType":           QOSManual,
+			"poolId":            "pool-uuid-" + cPool,
+			"serviceLevel":      serviceLevel,
+			"provisioningState": StateAvailable,
+		},
+	}
+}
+
+// graphSubnetRow returns a resource graph row for an ANF-delegated subnet.
+func graphSubnetRow(resourceGroup, virtualNetwork, subnet string) map[string]any {
+	return map[string]any{"subnetID": CreateSubnetID(fakeARMSubscription, resourceGroup, virtualNetwork, subnet)}
+}
+
+// fakeFeaturePath returns the ARM path of a Microsoft.NetApp preview feature.
+func fakeFeaturePath(feature string) string {
+	return "/subscriptions/" + fakeARMSubscription +
+		"/providers/Microsoft.Features/providers/Microsoft.NetApp/features/" + feature
+}
+
+// armFeature returns a preview feature reply in the given registration state.
+func armFeature(state string) fakeARMResponse {
+	return armJSON(http.StatusOK, fmt.Sprintf(`{"name":"Microsoft.NetApp/f","properties":{"state":%q}}`, state))
+}
+
+// TestClient_DiscoverCapacityPoolsWithRetry pins the capacity pool graph query, the mapping of each row, the
+// skipping of malformed rows, and that a failure other than throttling is not retried.
+func TestClient_DiscoverCapacityPoolsWithRetry(t *testing.T) {
+	t.Run("MapsValidRowsSkipsMalformed", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		withProperty := func(key string, value any) map[string]any {
+			row := graphPoolRow("RG1", "NA1", "CPX", ServiceLevelUltra)
+			row["properties"].(map[string]any)[key] = value
+			return row
+		}
+		server.on(http.MethodPost, fakeGraphPath, armGraph(t,
+			graphPoolRow("RG1", "NA1", "CP1", ServiceLevelPremium),
+			"not-a-map",
+			map[string]any{"id": 42},
+			map[string]any{"id": "/subscriptions/" + fakeARMSubscription + "/not/a/pool"},
+			map[string]any{"id": fakePoolPath("RG1", "NA1", "CPX"), "properties": "not-a-map"},
+			withProperty("qosType", 1),
+			withProperty("poolId", 1),
+			withProperty("serviceLevel", 1),
+			withProperty("provisioningState", 1),
+			graphPoolRow("RG2", "NA2", "CP2", ServiceLevelStandard),
+		))
+
+		pools, err := client.discoverCapacityPoolsWithRetry(ctx)
+
+		require.NoError(t, err, "a query with valid rows must succeed")
+		require.NotNil(t, pools, "the discovered pools must be returned")
+		assert.Equal(t, []*CapacityPool{
+			{
+				ID:                fakePoolPath("RG1", "NA1", "CP1"),
+				ResourceGroup:     "RG1",
+				NetAppAccount:     "NA1",
+				Name:              "CP1",
+				FullName:          "RG1/NA1/CP1",
+				Location:          fakeARMLocation,
+				Type:              "microsoft.netapp/netappaccounts/capacitypools",
+				PoolID:            "pool-uuid-CP1",
+				ServiceLevel:      ServiceLevelPremium,
+				ProvisioningState: StateAvailable,
+				QosType:           QOSManual,
+			},
+			{
+				ID:                fakePoolPath("RG2", "NA2", "CP2"),
+				ResourceGroup:     "RG2",
+				NetAppAccount:     "NA2",
+				Name:              "CP2",
+				FullName:          "RG2/NA2/CP2",
+				Location:          fakeARMLocation,
+				Type:              "microsoft.netapp/netappaccounts/capacitypools",
+				PoolID:            "pool-uuid-CP2",
+				ServiceLevel:      ServiceLevelStandard,
+				ProvisioningState: StateAvailable,
+				QosType:           QOSManual,
+			},
+		}, *pools, "only well-formed rows may become capacity pools, each fully mapped")
+
+		sent := server.sent(http.MethodPost, fakeGraphPath)
+		require.Len(t, sent, 1, "exactly one graph query must be sent")
+		var query resourcegraph.QueryRequest
+		require.NoError(t, json.Unmarshal([]byte(sent[0].body), &query), "the query body must be a graph query")
+		assert.Equal(t, []string{fakeARMSubscription}, DerefStringPtrArray(query.Subscriptions),
+			"the query must be scoped to the configured subscription")
+		assert.Contains(t, DerefString(query.Query), "Microsoft.NetApp/netAppAccounts/capacityPools",
+			"the query must select capacity pools")
+		assert.Contains(t, DerefString(query.Query), "location =~ '"+fakeARMLocation+"'",
+			"the query must be scoped to the configured location")
+	})
+
+	tests := []struct {
+		name     string
+		response fakeARMResponse
+		errText  string
+	}{
+		{
+			name:     "QueryFailsWithoutRetry",
+			response: armError(http.StatusForbidden, "AuthorizationFailed", "no graph access"),
+			errText:  "AuthorizationFailed",
+		},
+		{
+			name:     "NoData",
+			response: armGraph(t),
+			errText:  "capacity pool query returned no data",
+		},
+		{
+			name:     "DataNotAList",
+			response: armJSON(http.StatusOK, `{"count":1,"totalRecords":1,"resultTruncated":"false","data":{"a":1}}`),
+			errText:  "capacity pool query returned invalid data",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeARM(t)
+			client := newFakeARMClient(t, server)
+			server.on(http.MethodPost, fakeGraphPath, tt.response)
+
+			pools, err := client.discoverCapacityPoolsWithRetry(ctx)
+
+			assert.ErrorContains(t, err, tt.errText, "an unusable graph reply must fail discovery")
+			assert.Nil(t, pools, "no pools may be returned when discovery fails")
+			assert.Equal(t, 1, server.requestCount(), "a failure other than throttling must not be retried")
+		})
+	}
+}
+
+// TestClient_DiscoverSubnetsWithRetry pins the subnet graph query, the mapping of each row, the skipping of
+// malformed rows, and that a failure other than throttling is not retried.
+func TestClient_DiscoverSubnetsWithRetry(t *testing.T) {
+	t.Run("MapsValidRowsSkipsMalformed", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		server.on(http.MethodPost, fakeGraphPath, armGraph(t,
+			graphSubnetRow("RG1", "VN1", "SN1"),
+			"not-a-map",
+			map[string]any{"subnetID": 42},
+			map[string]any{"subnetID": "/subscriptions/" + fakeARMSubscription + "/not/a/subnet"},
+			graphSubnetRow("RG2", "VN2", "SN2"),
+		))
+
+		subnets, err := client.discoverSubnetsWithRetry(ctx)
+
+		require.NoError(t, err, "a query with valid rows must succeed")
+		require.NotNil(t, subnets, "the discovered subnets must be returned")
+		assert.Equal(t, []*Subnet{
+			{
+				ID:             CreateSubnetID(fakeARMSubscription, "RG1", "VN1", "SN1"),
+				ResourceGroup:  "RG1",
+				VirtualNetwork: "VN1",
+				Name:           "SN1",
+				FullName:       "RG1/VN1/SN1",
+				Location:       fakeARMLocation,
+				Type:           "Microsoft.Network/virtualNetworks/subnets",
+			},
+			{
+				ID:             CreateSubnetID(fakeARMSubscription, "RG2", "VN2", "SN2"),
+				ResourceGroup:  "RG2",
+				VirtualNetwork: "VN2",
+				Name:           "SN2",
+				FullName:       "RG2/VN2/SN2",
+				Location:       fakeARMLocation,
+				Type:           "Microsoft.Network/virtualNetworks/subnets",
+			},
+		}, *subnets, "only well-formed rows may become subnets, each fully mapped")
+
+		sent := server.sent(http.MethodPost, fakeGraphPath)
+		require.Len(t, sent, 1, "exactly one graph query must be sent")
+		var query resourcegraph.QueryRequest
+		require.NoError(t, json.Unmarshal([]byte(sent[0].body), &query), "the query body must be a graph query")
+		assert.Equal(t, []string{fakeARMSubscription}, DerefStringPtrArray(query.Subscriptions),
+			"the query must be scoped to the configured subscription")
+		assert.Contains(t, DerefString(query.Query), "serviceName =~ 'Microsoft.NetApp/volumes'",
+			"the query must select only ANF-delegated subnets")
+		assert.Contains(t, DerefString(query.Query), "location =~ '"+fakeARMLocation+"'",
+			"the query must be scoped to the configured location")
+	})
+
+	tests := []struct {
+		name     string
+		response fakeARMResponse
+		errText  string
+	}{
+		{
+			name:     "QueryFailsWithoutRetry",
+			response: armError(http.StatusForbidden, "AuthorizationFailed", "no graph access"),
+			errText:  "AuthorizationFailed",
+		},
+		{
+			name:     "NoData",
+			response: armGraph(t),
+			errText:  "subnet query returned no data",
+		},
+		{
+			name:     "DataNotAList",
+			response: armJSON(http.StatusOK, `{"count":1,"totalRecords":1,"resultTruncated":"false","data":{"a":1}}`),
+			// The product message reads "subnet pool query ..."; only the stable tail is matched.
+			errText: "query returned invalid data",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeARM(t)
+			client := newFakeARMClient(t, server)
+			server.on(http.MethodPost, fakeGraphPath, tt.response)
+
+			subnets, err := client.discoverSubnetsWithRetry(ctx)
+
+			assert.ErrorContains(t, err, tt.errText, "an unusable graph reply must fail discovery")
+			assert.Nil(t, subnets, "no subnets may be returned when discovery fails")
+			assert.Equal(t, 1, server.requestCount(), "a failure other than throttling must not be retried")
+		})
+	}
+}
+
+// TestClient_DiscoverAzureResources pins how discovered pools and subnets are assembled into the resource cache,
+// and that a failed discovery keeps the previous cache.
+func TestClient_DiscoverAzureResources(t *testing.T) {
+	t.Run("BuildsHierarchy", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		server.on(http.MethodPost, fakeGraphPath,
+			armGraph(t,
+				graphPoolRow("RG1", "NA1", "CP1", ServiceLevelPremium),
+				graphPoolRow("RG1", "NA1", "CP2", ServiceLevelUltra),
+				graphPoolRow("RG2", "NA3", "CP4", ServiceLevelStandard),
+			),
+			armGraph(t,
+				graphSubnetRow("RG1", "VN1", "SN1"),
+				graphSubnetRow("RG1", "VN1", "SN2"),
+				graphSubnetRow("RG3", "VN5", "SN9"),
+			),
+		)
+
+		err := client.DiscoverAzureResources(ctx)
+
+		require.NoError(t, err, "discovery with pools and subnets must succeed")
+		resources := client.sdkClient.resources
+		rgs := resources.GetResourceGroups()
+		require.Len(t, rgs, 3, "a resource group must exist for every pool and subnet resource group")
+		assert.Equal(t, "RG1", rgs[0].Name, "resource groups must be in discovery order")
+		assert.Equal(t, "RG2", rgs[1].Name, "resource groups must be in discovery order")
+		assert.Equal(t, "RG3", rgs[2].Name, "a resource group holding only subnets must be created too")
+
+		require.Len(t, rgs[0].NetAppAccounts, 1, "pools in one account must share the account")
+		na1 := rgs[0].NetAppAccounts[0]
+		assert.Equal(t, CreateNetappAccountID(fakeARMSubscription, "RG1", "NA1"), na1.ID,
+			"the account ID must be built")
+		assert.Equal(t, "RG1/NA1", na1.FullName, "the account full name must be built")
+		assert.Equal(t, fakeARMLocation, na1.Location, "the account location must come from its pools")
+		require.Len(t, na1.CapacityPools, 2, "both pools of the account must be nested under it")
+		assert.Equal(t, "CP1", na1.CapacityPools[0].Name, "pools must be nested in discovery order")
+		assert.Equal(t, "CP2", na1.CapacityPools[1].Name, "pools must be nested in discovery order")
+		assert.Empty(t, rgs[1].VirtualNetworks, "a resource group without subnets must have no networks")
+
+		require.Len(t, rgs[0].VirtualNetworks, 1, "subnets in one network must share the network")
+		vn1 := rgs[0].VirtualNetworks[0]
+		assert.Equal(t, CreateVirtualNetworkID(fakeARMSubscription, "RG1", "VN1"), vn1.ID,
+			"the network ID must be built")
+		assert.Equal(t, "RG1/VN1", vn1.FullName, "the network full name must be built")
+		require.Len(t, vn1.Subnets, 2, "both subnets of the network must be nested under it")
+		assert.Empty(t, rgs[2].NetAppAccounts, "a resource group without pools must have no accounts")
+
+		assert.Equal(t, 3, resources.GetCapacityPools().Length(), "every discovered pool must be cached")
+		assert.Equal(t, 3, resources.GetSubnetMap().Length(), "every discovered subnet must be cached")
+		assert.Equal(t, 2, resources.GetVirtualNetworkMap().Length(), "every discovered network must be cached")
+		assert.Equal(t, 2, resources.GetNetAppAccountMap().Length(), "every discovered account must be cached")
+		assert.NotNil(t, client.capacityPool("RG2/NA3/CP4"), "the newly discovered pools must replace the cache")
+	})
+
+	tests := []struct {
+		name      string
+		responses func(t *testing.T) []fakeARMResponse
+		errText   string
+		// discardedPool is a pool the failed discovery found, which must not reach the cache.
+		discardedPool string
+	}{
+		{
+			name: "PoolQueryFails",
+			responses: func(*testing.T) []fakeARMResponse {
+				return []fakeARMResponse{armError(http.StatusForbidden, "AuthorizationFailed", "no access")}
+			},
+			errText: "AuthorizationFailed",
+		},
+		{
+			name: "SubnetQueryFails",
+			responses: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{
+					armGraph(t, graphPoolRow("RG1", "NA1", "CP7", ServiceLevelPremium)),
+					armError(http.StatusForbidden, "AuthorizationFailed", "no network access"),
+				}
+			},
+			errText:       "no network access",
+			discardedPool: "RG1/NA1/CP7",
+		},
+		{
+			name: "NoValidRows",
+			responses: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{armGraph(t, "bad-pool"), armGraph(t, "bad-subnet")}
+			},
+			errText: "no resource groups discovered",
+		},
+		{
+			name: "NoValidPools",
+			responses: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{armGraph(t, "bad-pool"), armGraph(t, graphSubnetRow("RG1", "VN1", "SN1"))}
+			},
+			errText: "no capacity pools discovered",
+		},
+		{
+			name: "NoValidSubnets",
+			responses: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{
+					armGraph(t, graphPoolRow("RG1", "NA1", "CP7", ServiceLevelPremium)), armGraph(t, "bad-subnet"),
+				}
+			},
+			errText:       "no ANF subnets discovered",
+			discardedPool: "RG1/NA1/CP7",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeARM(t)
+			client := newFakeARMClient(t, server)
+			before := client.sdkClient.resources.GetCapacityPools()
+			server.on(http.MethodPost, fakeGraphPath, tt.responses(t)...)
+
+			err := client.DiscoverAzureResources(ctx)
+
+			assert.ErrorContains(t, err, tt.errText, "discovery must fail when Azure returns no usable resources")
+			assert.Same(t, before, client.sdkClient.resources.GetCapacityPools(),
+				"a failed discovery must keep the previous resource cache")
+			if tt.discardedPool != "" {
+				assert.Nil(t, client.capacityPool(tt.discardedPool), "no pool from a failed discovery may be cached")
+			}
+		})
+	}
+}
+
+// TestClient_RefreshAzureResources pins when the cache is refreshed and how discovery, pool, and feature errors
+// are combined.
+func TestClient_RefreshAzureResources(t *testing.T) {
+	t.Run("FreshCacheSkipsDiscovery", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		client.config.MaxCacheAge = time.Hour
+
+		err := client.RefreshAzureResources(ctx)
+
+		require.NoError(t, err, "a fresh cache must not be refreshed")
+		assert.Zero(t, server.requestCount(), "a fresh cache must not call Azure")
+	})
+
+	tests := []struct {
+		name         string
+		graph        func(t *testing.T) []fakeARMResponse
+		storagePool  string
+		feature      fakeARMResponse
+		assertErr    assert.ErrorAssertionFunc
+		errTexts     []string
+		wantNewPool  bool
+		wantFeature  bool
+		wantOldCache bool
+	}{
+		{
+			name: "RefreshesCacheAndFeatures",
+			graph: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{
+					armGraph(t, graphPoolRow("RG1", "NA1", "CP7", ServiceLevelPremium)),
+					armGraph(t, graphSubnetRow("RG1", "VN1", "SN1")),
+				}
+			},
+			storagePool: "CP7",
+			feature:     armFeature("Registered"),
+			assertErr:   assert.NoError,
+			wantNewPool: true,
+			wantFeature: true,
+		},
+		{
+			name: "UnsatisfiedStoragePool",
+			graph: func(t *testing.T) []fakeARMResponse {
+				return []fakeARMResponse{
+					armGraph(t, graphPoolRow("RG1", "NA1", "CP7", ServiceLevelPremium)),
+					armGraph(t, graphSubnetRow("RG1", "VN1", "SN1")),
+				}
+			},
+			storagePool: "CP-missing",
+			feature:     armFeature("Registered"),
+			assertErr:   assert.Error,
+			errTexts:    []string{"no capacity pools found for storage pool anf-pool"},
+			wantNewPool: true,
+			wantFeature: true,
+		},
+		{
+			name: "DiscoveryAndFeatureErrorsCombined",
+			graph: func(*testing.T) []fakeARMResponse {
+				return []fakeARMResponse{armError(http.StatusForbidden, "AuthorizationFailed", "no graph access")}
+			},
+			storagePool:  "CP1",
+			feature:      armError(http.StatusForbidden, "AuthorizationFailed", "no feature access"),
+			assertErr:    assert.Error,
+			errTexts:     []string{"no graph access", "no feature access"},
+			wantOldCache: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeARM(t)
+			client := newFakeARMClient(t, server)
+			sPool := storage.NewStoragePool(nil, "anf-pool")
+			sPool.InternalAttributes()[capacityPools] = tt.storagePool
+			client.registerStoragePools(map[string]storage.Pool{"anf-pool": sPool})
+			server.on(http.MethodPost, fakeGraphPath, tt.graph(t)...)
+			server.on(http.MethodGet, fakeFeaturePath(FeatureUnixPermissions), tt.feature)
+
+			err := client.RefreshAzureResources(ctx)
+
+			tt.assertErr(t, err, "RefreshAzureResources must report every discovery problem")
+			for _, text := range tt.errTexts {
+				assert.ErrorContains(t, err, text, "each discovery problem must be in the combined error")
+			}
+			assert.Equal(t, tt.wantNewPool, client.capacityPool("RG1/NA1/CP7") != nil,
+				"the cache must hold the newly discovered pools only after a successful discovery")
+			assert.Equal(t, tt.wantOldCache, client.capacityPool("RG1/NA1/CP1") != nil,
+				"a failed discovery must keep the previous pools")
+			assert.Equal(t, tt.wantFeature, client.HasFeature(FeatureUnixPermissions),
+				"the feature must be available only when Azure reports it registered")
+		})
+	}
+}
+
+// TestClient_EnableAzureFeatures pins how each preview feature state maps to availability, when a feature is
+// registered, and that a failed check keeps the previous feature cache.
+func TestClient_EnableAzureFeatures(t *testing.T) {
+	tests := []struct {
+		name         string
+		get          fakeARMResponse
+		register     *fakeARMResponse
+		assertErr    assert.ErrorAssertionFunc
+		errText      string
+		wantFeatures map[string]bool
+	}{
+		{
+			name:         "Registered",
+			get:          armFeature("Registered"),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": true},
+		},
+		{
+			name:         "NotFoundMeansGA",
+			get:          armError(http.StatusNotFound, "FeatureNotFound", "no such feature"),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": true},
+		},
+		{
+			name:         "PendingNotAvailable",
+			get:          armFeature("Pending"),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": false},
+		},
+		{
+			name:         "NotRegisteredTriggersRegistration",
+			get:          armFeature("NotRegistered"),
+			register:     new(armFeature("Registering")),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": false},
+		},
+		{
+			name:         "UnregisteredTriggersRegistration",
+			get:          armFeature("Unregistered"),
+			register:     new(armFeature("Registering")),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": false},
+		},
+		{
+			name:         "RegisterFailureIsNotAnError",
+			get:          armFeature("NotRegistered"),
+			register:     new(armError(http.StatusForbidden, "AuthorizationFailed", "cannot register")),
+			assertErr:    assert.NoError,
+			wantFeatures: map[string]bool{"F1": false},
+		},
+		{
+			name:         "CheckFailsKeepsCache",
+			get:          armError(http.StatusForbidden, "AuthorizationFailed", "no feature access"),
+			assertErr:    assert.Error,
+			errText:      "no feature access",
+			wantFeatures: map[string]bool{"previous": true},
+		},
+		{
+			name:         "NoPropertiesKeepsCache",
+			get:          armJSON(http.StatusOK, `{"name":"Microsoft.NetApp/F1"}`),
+			assertErr:    assert.Error,
+			errText:      "invalid response while checking for F1 feature",
+			wantFeatures: map[string]bool{"previous": true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeARM(t)
+			client := newFakeARMClient(t, server)
+			client.sdkClient.resources.SetFeatures(map[string]bool{"previous": true})
+			server.on(http.MethodGet, fakeFeaturePath("F1"), tt.get)
+			if tt.register != nil {
+				server.on(http.MethodPost, fakeFeaturePath("F1")+"/register", *tt.register)
+			}
+
+			err := client.EnableAzureFeatures(ctx, "F1")
+
+			tt.assertErr(t, err, "EnableAzureFeatures must fail only when the feature state cannot be read")
+			if tt.errText != "" {
+				assert.ErrorContains(t, err, tt.errText, "the error must say why the feature check failed")
+			}
+			assert.Equal(t, tt.wantFeatures, client.Features(),
+				"a successful check must replace the feature cache; a failed one must keep it")
+		})
+	}
+
+	t.Run("EveryFeatureChecked", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		server.on(http.MethodGet, fakeFeaturePath("F1"), armFeature("Registered"))
+		server.on(http.MethodGet, fakeFeaturePath("F2"), armFeature("Pending"))
+
+		err := client.EnableAzureFeatures(ctx, "F1", "F2")
+
+		require.NoError(t, err, "checking several readable features must succeed")
+		assert.Equal(t, map[string]bool{"F1": true, "F2": false}, client.Features(),
+			"every requested feature must be checked")
+	})
+
+	t.Run("OneFeatureFailsKeepsCache", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		client.sdkClient.resources.SetFeatures(map[string]bool{"previous": true})
+		server.on(http.MethodGet, fakeFeaturePath("F1"), armFeature("Registered"))
+		server.on(http.MethodGet, fakeFeaturePath("F2"),
+			armError(http.StatusForbidden, "AuthorizationFailed", "no access to F2"))
+
+		err := client.EnableAzureFeatures(ctx, "F1", "F2")
+
+		assert.ErrorContains(t, err, "no access to F2", "the failing feature's error must be returned")
+		assert.Equal(t, map[string]bool{"previous": true}, client.Features(),
+			"one failed feature check must keep the whole previous feature cache")
+	})
+}
+
+// TestClient_AvailabilityZones pins that only zones Azure reports as available are returned.
+func TestClient_AvailabilityZones(t *testing.T) {
+	regionInfoPath := "/subscriptions/" + fakeARMSubscription + "/providers/Microsoft.NetApp/locations/" +
+		fakeARMLocation + "/regionInfo"
+
+	t.Run("OnlyAvailableZones", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		server.on(http.MethodGet, regionInfoPath, armJSON(http.StatusOK, `{"availabilityZoneMappings":[
+			{"availabilityZone":"1","isAvailable":true},
+			{"availabilityZone":"2","isAvailable":false},
+			{"isAvailable":true},
+			{"availabilityZone":"3"},
+			{"availabilityZone":"4","isAvailable":true}]}`))
+
+		zones, err := client.AvailabilityZones(ctx)
+
+		require.NoError(t, err, "reading the region info must succeed")
+		assert.Equal(t, []string{"1", "4"}, zones, "only named zones marked available may be returned")
+	})
+
+	t.Run("QueryFails", func(t *testing.T) {
+		server := newFakeARM(t)
+		client := newFakeARMClient(t, server)
+		server.on(http.MethodGet, regionInfoPath, armError(http.StatusForbidden, "AuthorizationFailed", "no access"))
+
+		zones, err := client.AvailabilityZones(ctx)
+
+		assert.ErrorContains(t, err, "AuthorizationFailed", "a failed region query must be returned")
+		assert.Empty(t, zones, "no zones may be returned when the region query fails")
+	})
+}
+
+// TestClient_FeaturesWithZeroValueCache pins that a resource cache whose features were never set reports no
+// preview features.
+func TestClient_FeaturesWithZeroValueCache(t *testing.T) {
+	client := Client{config: &ClientConfig{}, sdkClient: &AzureClient{resources: &AzureResources{}}}
+
+	assert.Equal(t, map[string]bool{}, client.Features(), "no features may be reported before discovery")
+	assert.False(t, client.HasFeature(FeatureUnixPermissions), "no feature may be available before discovery")
 }
