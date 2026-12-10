@@ -16771,12 +16771,10 @@ func TestBootstrapInternal_Orchestrator(t *testing.T) {
 			assertErr:  assert.NoError,
 		},
 		{
-			name:       "empty deleting backend store delete fails",
+			name:       "empty deleting backend store delete fails continues bootstrap",
 			deletingBE: true,
 			deleteErr:  failed,
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorContains(t, err, backendUUID, "the error must name the backend")
-			},
+			assertErr:  assert.NoError,
 		},
 	}
 
@@ -16800,9 +16798,16 @@ func TestBootstrapInternal_Orchestrator(t *testing.T) {
 			var backend *mockstorage.MockBackend
 			if tt.deletingBE {
 				backend = mockstorage.NewMockBackend(mockCtrl)
-				backend.EXPECT().State().Return(storage.Deleting).Times(2)
 				backend.EXPECT().HasVolumes().Return(false).Times(1)
-				backend.EXPECT().Terminate(gomock.Any()).Times(1)
+				if tt.deleteErr == nil {
+					backend.EXPECT().State().Return(storage.Deleting).Times(2)
+					backend.EXPECT().Terminate(gomock.Any()).Times(1)
+				} else {
+					backend.EXPECT().State().Return(storage.Deleting).Times(3)
+					backend.EXPECT().GetDriverName().Return("ontap-nas").Times(1)
+					backend.EXPECT().Name().Return("deleting-backend").Times(1)
+					backend.EXPECT().BackendUUID().Return(backendUUID).Times(1)
+				}
 				store.EXPECT().DeleteBackend(gomock.Any(), backend).Return(tt.deleteErr).Times(1)
 				o.backends[backendUUID] = backend
 			}
@@ -16811,7 +16816,12 @@ func TestBootstrapInternal_Orchestrator(t *testing.T) {
 
 			tt.assertErr(t, err, "bootstrap must stop only on errors that are not a missing key")
 			if tt.deletingBE {
-				assert.NotContains(t, o.backends, backendUUID, "an empty deleting backend must leave the cache")
+				if tt.deleteErr == nil {
+					assert.NotContains(t, o.backends, backendUUID, "an empty deleting backend must leave the cache")
+				} else {
+					assert.Contains(t, o.backends, backendUUID,
+						"an empty deleting backend whose store delete failed must stay cached for retry")
+				}
 			}
 		})
 	}
@@ -17409,25 +17419,22 @@ func TestUpdateMetrics_SubordinateAutogrowVolumes(t *testing.T) {
 		"a subordinate volume with an effective policy must be counted once")
 }
 
-// SUSPECTED BUG: bootstrapVolumePublications overwrites the accumulated error on every loop pass, so a rejected publication followed by a valid one is lost.
-// Expected: the rejected publication is reported whatever its position, as the multierr.Append accumulation intends and as it is when the rejected one comes last.
-// Today: err is reassigned by the next o.volumePublications.Set call, so the function returns nil and bootstrap carries on without the publication in the cache.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestBootstrapVolumePublications_SuspectedBug_RejectedPublicationReportedInAnyOrder(t *testing.T) {
-// 	setDriverContextOnCleanup(t, config.ContextCSI)
-// 	mockCtrl := gomock.NewController(t)
-// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
-// 	vps := []*models.VolumePublication{
-// 		{Name: "vp-orphan.", VolumeName: "vp-orphan"},
-// 		{Name: "vp-other.vp-node", VolumeName: "vp-other", NodeName: "vp-node"},
-// 	}
-// 	store.EXPECT().GetVolumePublications(coreCtx).Return(vps, nil).Times(1)
-//
-// 	err := o.bootstrapVolumePublications(coreCtx)
-//
-// 	assert.ErrorContains(t, err, "vp-orphan", "a rejected publication must be reported whatever follows it")
-// }
+// TestBootstrapVolumePublications_RejectedPublicationReportedInAnyOrder pins that a rejected
+// publication is reported even when a later publication is cached.
+func TestBootstrapVolumePublications_RejectedPublicationReportedInAnyOrder(t *testing.T) {
+	setDriverContextOnCleanup(t, config.ContextCSI)
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	vps := []*models.VolumePublication{
+		{Name: "vp-orphan.", VolumeName: "vp-orphan"},
+		{Name: "vp-other.vp-node", VolumeName: "vp-other", NodeName: "vp-node"},
+	}
+	store.EXPECT().GetVolumePublications(coreCtx).Return(vps, nil).Times(1)
+
+	err := o.bootstrapVolumePublications(coreCtx)
+
+	assert.ErrorContains(t, err, "vp-orphan", "a rejected publication must be reported whatever follows it")
+}
 
 // fakeBackendConfigWith returns a fake backend config with extra top-level fields set.
 func fakeBackendConfigWith(t *testing.T, failing bool, fields map[string]interface{}) string {
@@ -18154,48 +18161,42 @@ func TestCreateGroupSnapshot_Success(t *testing.T) {
 	assert.Same(t, f.snaps[1], f.o.snapshots[f.snaps[1].ID()], "each snapshot must be cached")
 }
 
-// SUSPECTED BUG: addGroupSnapshotCleanup assigns ParseSnapshotID's error to its err parameter, so the original create failure is replaced by nil once a snapshot ID parses.
-// Expected: the store failure is returned with no group snapshot, as the concurrent core does by using a separate parseErr.
-// Today: CreateGroupSnapshot returns a nil group snapshot and a nil error after AddGroupSnapshot fails and the backend snapshots are cleaned up.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestCreateGroupSnapshot_SuspectedBug_StoreFailureAfterCleanupIsReturned(t *testing.T) {
-// 	f := newGroupSnapshotFixture(t)
-// 	f.expectValidated()
-// 	f.expectTxn()
-// 	f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
-// 	f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config, []*storage.VolumeConfig{f.volA, f.volB}).
-// 		Return(f.snaps, nil).Times(1)
-// 	f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1)
-// 	f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(failed).Times(1)
-// 	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
-// 	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
-// 	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-// 	allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
-//
-// 	result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
-//
-// 	assert.ErrorIs(t, err, failed, "the store failure must be returned after the backend cleanup")
-// 	assert.Nil(t, result, "a failed create must return no group snapshot")
-// }
+// TestCreateGroupSnapshot_StoreFailureAfterCleanupIsReturned pins that a store failure is still
+// returned after the backend snapshots are cleaned up.
+func TestCreateGroupSnapshot_StoreFailureAfterCleanupIsReturned(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+	f.expectValidated()
+	f.expectTxn()
+	f.backend.EXPECT().CreateGroupSnapshot(gomock.Any(), f.config, f.target).Return(nil).Times(1)
+	f.backend.EXPECT().ProcessGroupSnapshot(gomock.Any(), f.config, []*storage.VolumeConfig{f.volA, f.volB}).
+		Return(f.snaps, nil).Times(1)
+	f.backend.EXPECT().ConstructGroupSnapshot(gomock.Any(), f.config, f.snaps).Return(f.group, nil).Times(1)
+	f.store.EXPECT().AddGroupSnapshot(gomock.Any(), f.group).Return(failed).Times(1)
+	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[0].Config, f.volA).Return(nil).Times(1)
+	f.backend.EXPECT().DeleteSnapshot(gomock.Any(), f.snaps[1].Config, f.volB).Return(nil).Times(1)
+	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	allowBackendIdentityGetters(f.backend, "gs-backend", "gs-backend-uuid")
 
-// SUSPECTED BUG: addGroupSnapshotCleanup records a missing backend as not found but does not skip it, so it calls DeleteSnapshot on a nil backend.
-// Expected: the missing backend is reported as a not-found cleanup error and skipped; the concurrent core continues past it.
-// Today: a nil pointer panic in addGroupSnapshotCleanup when a backend in backendsToVolumes is no longer cached.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestAddGroupSnapshotCleanup_SuspectedBug_MissingBackendIsReportedWithoutPanic(t *testing.T) {
-// 	f := newGroupSnapshotFixture(t)
-// 	txn := &storage.VolumeTransaction{GroupSnapshotConfig: f.config, Op: storage.AddGroupSnapshot}
-// 	backendsToVolumes := map[string][]*storage.VolumeConfig{"gone-backend-uuid": {f.volA}}
-// 	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Times(0)
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		err = f.o.addGroupSnapshotCleanup(ctx(), failed, backendsToVolumes, nil, f.snaps[:1], txn, f.config)
-// 	}, "cleanup must not call a backend that is not cached")
-// 	assert.True(t, errors.IsNotFoundError(err), "a missing backend must be reported as not found")
-// }
+	result, err := f.o.CreateGroupSnapshot(ctx(), f.config)
+
+	assert.ErrorIs(t, err, failed, "the store failure must be returned after the backend cleanup")
+	assert.Nil(t, result, "a failed create must return no group snapshot")
+}
+
+// TestAddGroupSnapshotCleanup_MissingBackendIsReportedWithoutPanic pins that a backend missing from
+// the cache is reported and skipped.
+func TestAddGroupSnapshotCleanup_MissingBackendIsReportedWithoutPanic(t *testing.T) {
+	f := newGroupSnapshotFixture(t)
+	txn := &storage.VolumeTransaction{GroupSnapshotConfig: f.config, Op: storage.AddGroupSnapshot}
+	backendsToVolumes := map[string][]*storage.VolumeConfig{"gone-backend-uuid": {f.volA}}
+	f.store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Times(0)
+
+	var err error
+	assert.NotPanics(t, func() {
+		err = f.o.addGroupSnapshotCleanup(ctx(), failed, backendsToVolumes, nil, f.snaps[:1], txn, f.config)
+	}, "cleanup must not call a backend that is not cached")
+	assert.True(t, errors.IsNotFoundError(err), "a missing backend must be reported as not found")
+}
 
 // TestGetGroupSnapshot_Errors pins the bootstrap and not-found paths of GetGroupSnapshot.
 func TestGetGroupSnapshot_Errors(t *testing.T) {
@@ -18932,33 +18933,30 @@ func TestImportVolumeCleanup_Orchestrator(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: importVolumeCleanup assigns the store DeleteVolume result to err, so a successful store cleanup replaces the import failure with nil.
-// Expected: the original import error is returned with any cleanup errors, as the concurrent core does by combining importErr with them.
-// Today: importVolumeCleanup returns nil, so ImportVolume returns a nil volume and a nil error when it fails after the volume was cached (driverTypeForBackend failing).
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestImportVolumeCleanup_SuspectedBug_ImportFailureKeptAfterStoreCleanup(t *testing.T) {
-// 	const backendUUID = "import-cleanup-uuid"
-// 	mockCtrl := gomock.NewController(t)
-// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
-// 	cfg := &storage.VolumeConfig{
-// 		Name: "imp-vol", InternalName: "trident_imp_vol", ImportOriginalName: "legacy_vol",
-// 		ImportBackendUUID: backendUUID,
-// 	}
-// 	txn := &storage.VolumeTransaction{Config: cfg, Op: storage.ImportVolume}
-// 	backend := mockstorage.NewMockBackend(mockCtrl)
-// 	o.backends[backendUUID] = backend
-// 	vol := &storage.Volume{Config: cfg, BackendUUID: backendUUID}
-// 	o.volumes[cfg.Name] = vol
-// 	backend.EXPECT().RenameVolume(gomock.Any(), cfg, "legacy_vol").Return(nil).Times(1)
-// 	backend.EXPECT().RemoveCachedVolume("imp-vol").Times(1)
-// 	store.EXPECT().DeleteVolume(gomock.Any(), vol).Return(nil).Times(1)
-// 	store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
-//
-// 	err := o.importVolumeCleanup(ctx(), failed, cfg, txn)
-//
-// 	assert.ErrorIs(t, err, failed, "the import failure must be returned after the cleanup succeeds")
-// }
+// TestImportVolumeCleanup_ImportFailureKeptAfterStoreCleanup pins that a successful store cleanup
+// does not replace the import failure.
+func TestImportVolumeCleanup_ImportFailureKeptAfterStoreCleanup(t *testing.T) {
+	const backendUUID = "import-cleanup-uuid"
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	cfg := &storage.VolumeConfig{
+		Name: "imp-vol", InternalName: "trident_imp_vol", ImportOriginalName: "legacy_vol",
+		ImportBackendUUID: backendUUID,
+	}
+	txn := &storage.VolumeTransaction{Config: cfg, Op: storage.ImportVolume}
+	backend := mockstorage.NewMockBackend(mockCtrl)
+	o.backends[backendUUID] = backend
+	vol := &storage.Volume{Config: cfg, BackendUUID: backendUUID}
+	o.volumes[cfg.Name] = vol
+	backend.EXPECT().RenameVolume(gomock.Any(), cfg, "legacy_vol").Return(nil).Times(1)
+	backend.EXPECT().RemoveCachedVolume("imp-vol").Times(1)
+	store.EXPECT().DeleteVolume(gomock.Any(), vol).Return(nil).Times(1)
+	store.EXPECT().DeleteVolumeTransaction(gomock.Any(), txn).Return(nil).Times(1)
+
+	err := o.importVolumeCleanup(ctx(), failed, cfg, txn)
+
+	assert.ErrorIs(t, err, failed, "the import failure must be returned after the cleanup succeeds")
+}
 
 // importFixture holds an orchestrator with one mock backend whose pool serves storage class imp-sc.
 type importFixture struct {
@@ -20022,49 +20020,43 @@ func TestUpdateVolumeLUKSPassphraseNames_Concurrent(t *testing.T) {
 	assert.Contains(t, written, final, "the cache must end on one of the written name sets")
 }
 
-// SUSPECTED BUG: UpdateVolumeLUKSPassphraseNames rebuilds the cached volume with storage.NewVolume, dropping its EffectiveAGPolicy and AutogrowStatus.
-// Expected: only LUKSPassphraseNames changes; the concurrent core deep-copies the volume and keeps both fields.
-// Today: after a passphrase update the cached volume has an empty effective Autogrow policy and a nil Autogrow status.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestUpdateVolumeLUKSPassphraseNames_SuspectedBug_KeepsAutogrowState(t *testing.T) {
-// 	mockCtrl := gomock.NewController(t)
-// 	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
-// 	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
-// 	o.volumes["luks-vol"] = &storage.Volume{
-// 		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
-// 		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
-// 		AutogrowStatus:    status,
-// 	}
-// 	store.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "luks-vol", gomock.Any()).Return(nil).Times(1)
-//
-// 	err := o.UpdateVolumeLUKSPassphraseNames(ctx(), "luks-vol", &[]string{"luks-b"})
-//
-// 	require.NoError(t, err, "the passphrase update must succeed")
-// 	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
-// 		"a passphrase update must keep the effective Autogrow policy")
-// 	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a passphrase update must keep the Autogrow status")
-// }
+// TestUpdateVolumeLUKSPassphraseNames_KeepsAutogrowState pins that a passphrase update changes only
+// the LUKS names and keeps the volume's Autogrow policy and status.
+func TestUpdateVolumeLUKSPassphraseNames_KeepsAutogrowState(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, store := newMockStoreTestOrchestrator(t, mockCtrl)
+	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
+	o.volumes["luks-vol"] = &storage.Volume{
+		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
+		AutogrowStatus:    status,
+	}
+	store.EXPECT().UpdateVolumeNodeConfig(gomock.Any(), "luks-vol", gomock.Any()).Return(nil).Times(1)
 
-// SUSPECTED BUG: RefreshVolumeNodeConfig rebuilds the cached volume with storage.NewVolume, dropping its EffectiveAGPolicy and AutogrowStatus.
-// Expected: only LUKSPassphraseNames changes; the concurrent core updates the copied volume in place and keeps both fields.
-// Today: after a refresh the cached volume has an empty effective Autogrow policy and a nil Autogrow status.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestRefreshVolumeNodeConfig_SuspectedBug_KeepsAutogrowState(t *testing.T) {
-// 	mockCtrl := gomock.NewController(t)
-// 	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
-// 	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
-// 	o.volumes["luks-vol"] = &storage.Volume{
-// 		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
-// 		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
-// 		AutogrowStatus:    status,
-// 	}
-//
-// 	err := o.RefreshVolumeNodeConfig(ctx(), "luks-vol", []string{"luks-b"})
-//
-// 	require.NoError(t, err, "the refresh must succeed")
-// 	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
-// 		"a refresh must keep the effective Autogrow policy")
-// 	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a refresh must keep the Autogrow status")
-// }
+	err := o.UpdateVolumeLUKSPassphraseNames(ctx(), "luks-vol", &[]string{"luks-b"})
+
+	require.NoError(t, err, "the passphrase update must succeed")
+	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
+		"a passphrase update must keep the effective Autogrow policy")
+	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a passphrase update must keep the Autogrow status")
+}
+
+// TestRefreshVolumeNodeConfig_KeepsAutogrowState pins that a node-config refresh changes only
+// the LUKS names and keeps the volume's Autogrow policy and status.
+func TestRefreshVolumeNodeConfig_KeepsAutogrowState(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	o, _ := newMockStoreTestOrchestrator(t, mockCtrl)
+	status := &models.VolumeAutogrowStatus{LastAutogrowPolicyUsed: "gold"}
+	o.volumes["luks-vol"] = &storage.Volume{
+		Config:            &storage.VolumeConfig{Name: "luks-vol", LUKSPassphraseNames: []string{"luks-a"}},
+		EffectiveAGPolicy: models.EffectiveAutogrowPolicyInfo{PolicyName: "gold"},
+		AutogrowStatus:    status,
+	}
+
+	err := o.RefreshVolumeNodeConfig(ctx(), "luks-vol", []string{"luks-b"})
+
+	require.NoError(t, err, "the refresh must succeed")
+	assert.Equal(t, "gold", o.volumes["luks-vol"].EffectiveAGPolicy.PolicyName,
+		"a refresh must keep the effective Autogrow policy")
+	assert.Equal(t, status, o.volumes["luks-vol"].AutogrowStatus, "a refresh must keep the Autogrow status")
+}

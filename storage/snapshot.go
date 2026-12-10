@@ -204,11 +204,11 @@ func ParseSnapshotID(snapshotID string) (string, string, error) {
 
 	volumeName, ok := paramsMap["volume"]
 	if !ok {
-		return "", "", fmt.Errorf("snapshot ID %s does not contain a volume name", volumeName)
+		return "", "", fmt.Errorf("snapshot ID %s does not contain a volume name", snapshotID)
 	}
 	snapshotName, ok := paramsMap["snapshot"]
 	if !ok {
-		return "", "", fmt.Errorf("snapshot ID %s does not contain a snapshot name", volumeName)
+		return "", "", fmt.Errorf("snapshot ID %s does not contain a snapshot name", snapshotID)
 	}
 
 	return volumeName, snapshotName, nil

@@ -301,42 +301,37 @@ func TestGenerateRandomPassword_DefaultCharsetAndRandFailure(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: GenerateRandomPassword loops forever when the chosen character sets or the length can never yield both
-//   a letter and a digit (lowercase only, digits only, specials only, or length 0 or 1).
-// Expected: a password of the requested length for every flag combination the signature accepts, requiring a letter and
-//   a digit only when both are possible, or an empty password like its other failure paths.
-// Today: the retry loop never exits, so the call spins one CPU forever and never returns.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestGenerateRandomPassword_SuspectedBug_ReturnsForEveryCharsetChoice(t *testing.T) {
-// 	tests := []struct {
-// 		name                          string
-// 		length                        int
-// 		lower, upper, digit, specials bool
-// 	}{
-// 		{name: "lowercase only", length: 10, lower: true},
-// 		{name: "digits only", length: 10, digit: true},
-// 		{name: "special characters only", length: 10, specials: true},
-// 		{name: "one character from every set", length: 1, lower: true, upper: true, digit: true, specials: true},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			done := make(chan string, 1)
-// 			go func() {
-// 				done <- GenerateRandomPassword(context.Background(), tc.length, tc.lower, tc.upper, tc.digit,
-// 					tc.specials)
-// 			}()
-//
-// 			select {
-// 			case password := <-done:
-// 				assert.Len(t, password, tc.length, "the password must have the requested length")
-// 			case <-time.After(5 * time.Second):
-// 				assert.Fail(t, "GenerateRandomPassword must return for every character set choice")
-// 			}
-// 		})
-// 	}
-// }
+// TestGenerateRandomPassword_ReturnsForEveryCharsetChoice pins that every charset and length the
+// signature accepts returns a password.
+func TestGenerateRandomPassword_ReturnsForEveryCharsetChoice(t *testing.T) {
+	tests := []struct {
+		name                          string
+		length                        int
+		lower, upper, digit, specials bool
+	}{
+		{name: "lowercase only", length: 10, lower: true},
+		{name: "digits only", length: 10, digit: true},
+		{name: "special characters only", length: 10, specials: true},
+		{name: "one character from every set", length: 1, lower: true, upper: true, digit: true, specials: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan string, 1)
+			go func() {
+				done <- GenerateRandomPassword(context.Background(), tc.length, tc.lower, tc.upper, tc.digit,
+					tc.specials)
+			}()
+
+			select {
+			case password := <-done:
+				assert.Len(t, password, tc.length, "the password must have the requested length")
+			case <-time.After(5 * time.Second):
+				assert.Fail(t, "GenerateRandomPassword must return for every character set choice")
+			}
+		})
+	}
+}
 
 type failingReader struct{}
 
@@ -666,24 +661,18 @@ func TestPKCS7Unpad_InvalidPadding(t *testing.T) {
 	assert.Nil(t, out, "a rejected unpad must not return data")
 }
 
-// SUSPECTED BUG: DecryptStringWithAES panics on a ciphertext of exactly one AES block (IV only): PKCS7Unpad indexes
-//   input[-1] on the empty payload.
-// Expected: an error, like the too-short check just above it, which rejects anything under aes.BlockSize; its callers
-//   in frontend/csi/utils.go and core/node/graft.go decrypt CHAP secrets and handle errors, not panics.
-// Today: an index out of range [-1] panic.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestDecryptStringWithAES_SuspectedBug_IVOnlyInputIsAnError(t *testing.T) {
-// 	key := make([]byte, 32)
-// 	ivOnly := base64.StdEncoding.EncodeToString(make([]byte, aes.BlockSize))
-//
-// 	var plainText string
-// 	var err error
-// 	require.NotPanics(t, func() { plainText, err = DecryptStringWithAES(ivOnly, key) },
-// 		"an IV without an encrypted block must not panic")
-// 	assert.Error(t, err, "an IV without an encrypted block must be rejected")
-// 	assert.Empty(t, plainText, "a rejected ciphertext must not return plaintext")
-// }
+// TestDecryptStringWithAES_IVOnlyInputIsAnError pins that a ciphertext of only the IV is an error.
+func TestDecryptStringWithAES_IVOnlyInputIsAnError(t *testing.T) {
+	key := make([]byte, 32)
+	ivOnly := base64.StdEncoding.EncodeToString(make([]byte, aes.BlockSize))
+
+	var plainText string
+	var err error
+	require.NotPanics(t, func() { plainText, err = DecryptStringWithAES(ivOnly, key) },
+		"an IV without an encrypted block must not panic")
+	assert.Error(t, err, "an IV without an encrypted block must be rejected")
+	assert.Empty(t, plainText, "a rejected ciphertext must not return plaintext")
+}
 
 // TestPKCS7Pad_BlockSizeLimit pins that PKCS7Pad accepts a pad length of up to 255 bytes and panics, rather than
 // writing a truncated pad byte, when the pad length does not fit in one byte.

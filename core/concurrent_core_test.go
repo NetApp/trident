@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/multierr"
 	"golang.org/x/time/rate"
 
 	"github.com/netapp/trident/config"
@@ -30038,33 +30039,30 @@ func TestPublishVolumeConcurrentCore_PublishEnforcement(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: publishVolume enables publish enforcement when the volume's only existing publication is on another node.
-// Expected: enforcement is enabled only when there is no publication or the only one is this volume on this node, as in the serial core, which adds the current publication before it counts them.
-// Today: the publication list is read before the new one is added, so one publication on node2 counts as safe and EnablePublishEnforcement unmaps every igroup, cutting node2 off.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestPublishVolumeConcurrentCore_SuspectedBug_PublicationOnAnotherNodeSkipsEnforcement(t *testing.T) {
-// 	o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
-// 	vol, mockBackend := publishEnforcementFixture(t, mockCtrl, models.NodeClean)
-// 	addVolumePublicationsToCache(t, &models.VolumePublication{
-// 		Name: "vol1.node2", VolumeName: "vol1", NodeName: "node2",
-// 	})
-// 	publishInfo := &models.VolumePublishInfo{HostName: "node1"}
-// 	enabled := 0
-// 	mockBackend.EXPECT().EnablePublishEnforcement(gomock.Any(), vol).DoAndReturn(
-// 		func(context.Context, *storage.Volume) error {
-// 			enabled++
-// 			return nil
-// 		}).MaxTimes(1)
-// 	mockBackend.EXPECT().PublishVolume(gomock.Any(), vol.Config, publishInfo).Return(nil).Times(1)
-// 	mockStoreClient.EXPECT().AddVolumePublication(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-// 	mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), vol).Return(nil).Times(1)
-//
-// 	err := o.PublishVolume(testCtx, "vol1", publishInfo)
-//
-// 	require.NoError(t, err, "the publish itself must succeed")
-// 	assert.Zero(t, enabled, "enforcement must not be enabled while node2 still holds a publication of the volume")
-// }
+// TestPublishVolumeConcurrentCore_PublicationOnAnotherNodeSkipsEnforcement pins that publish
+// enforcement stays off while another node still has a publication of the volume.
+func TestPublishVolumeConcurrentCore_PublicationOnAnotherNodeSkipsEnforcement(t *testing.T) {
+	o, mockStoreClient, mockCtrl := newStrictConcurrentOrchestrator(t)
+	vol, mockBackend := publishEnforcementFixture(t, mockCtrl, models.NodeClean)
+	addVolumePublicationsToCache(t, &models.VolumePublication{
+		Name: "vol1.node2", VolumeName: "vol1", NodeName: "node2",
+	})
+	publishInfo := &models.VolumePublishInfo{HostName: "node1"}
+	enabled := 0
+	mockBackend.EXPECT().EnablePublishEnforcement(gomock.Any(), vol).DoAndReturn(
+		func(context.Context, *storage.Volume) error {
+			enabled++
+			return nil
+		}).MaxTimes(1)
+	mockBackend.EXPECT().PublishVolume(gomock.Any(), vol.Config, publishInfo).Return(nil).Times(1)
+	mockStoreClient.EXPECT().AddVolumePublication(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	mockStoreClient.EXPECT().UpdateVolume(gomock.Any(), vol).Return(nil).Times(1)
+
+	err := o.PublishVolume(testCtx, "vol1", publishInfo)
+
+	require.NoError(t, err, "the publish itself must succeed")
+	assert.Zero(t, enabled, "enforcement must not be enabled while node2 still holds a publication of the volume")
+}
 
 // TestUnpublishVolumeConcurrentCore_FailuresKeepPublication pins the failure paths of an unpublish: a backend
 // error other than not-found and a failing store call keep the publication cached, a backend not-found error
@@ -30617,25 +30615,22 @@ func TestGrantBucketAccessConcurrentCore_Paths(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: GrantBucketAccess creates credentials on the store before it finds the access is already cached on another store.
-// Expected: the cross-store conflict is detected before store.GrantBucketAccess, or the new grant is revoked, so no unrecorded credentials are left; the code comment says leaked object store users must be prevented.
-// Today: the driver grant runs first, then a ConflictError is returned and the new credentials on the store are never recorded or revoked.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestGrantBucketAccessConcurrentCore_SuspectedBug_CrossStoreAccessIsRefusedBeforeGrant(t *testing.T) {
-// 	o, _, _ := newStrictConcurrentOrchestrator(t)
-// 	store := cacheObjectStoreWithErrors(t, "store1", "store-uuid1")
-// 	require.NoError(t, store.CreateBucket(testCtx, &object.Bucket{Name: "bucket1"}),
-// 		"creating the bucket on the fake store must succeed")
-// 	cacheBucket(t, &object.Bucket{Name: "bucket1", StoreUUID: "store-uuid1"})
-// 	cacheBucketAccess(t, &object.BucketAccess{Name: "access1", StoreUUID: "store-uuid-other"})
-//
-// 	_, _, err := o.GrantBucketAccess(testCtx,
-// 		[]object.BucketAccessMode{{BucketName: "bucket1", AccessMode: object.AccessModeRead}}, "access1")
-//
-// 	assert.True(t, errors.IsConflictError(err), "an access on another store must be refused")
-// 	assert.Zero(t, store.grants, "no credentials may be created on store1 for a refused access")
-// }
+// TestGrantBucketAccessConcurrentCore_CrossStoreAccessIsRefusedBeforeGrant pins that an access
+// name already used on another store is refused before any credentials are created.
+func TestGrantBucketAccessConcurrentCore_CrossStoreAccessIsRefusedBeforeGrant(t *testing.T) {
+	o, _, _ := newStrictConcurrentOrchestrator(t)
+	store := cacheObjectStoreWithErrors(t, "store1", "store-uuid1")
+	require.NoError(t, store.CreateBucket(testCtx, &object.Bucket{Name: "bucket1"}),
+		"creating the bucket on the fake store must succeed")
+	cacheBucket(t, &object.Bucket{Name: "bucket1", StoreUUID: "store-uuid1"})
+	cacheBucketAccess(t, &object.BucketAccess{Name: "access1", StoreUUID: "store-uuid-other"})
+
+	_, _, err := o.GrantBucketAccess(testCtx,
+		[]object.BucketAccessMode{{BucketName: "bucket1", AccessMode: object.AccessModeRead}}, "access1")
+
+	assert.True(t, errors.IsConflictError(err), "an access on another store must be refused")
+	assert.Zero(t, store.grants, "no credentials may be created on store1 for a refused access")
+}
 
 // cacheAutogrowPolicyVolume caches an autogrow policy, a fake backend and a volume that requests no policy, and
 // returns the volume.
@@ -31300,6 +31295,74 @@ func TestConcurrentCore_ContextCancelledBetweenLocks(t *testing.T) {
 			if tt.verify != nil {
 				tt.verify(t)
 			}
+		})
+	}
+}
+
+// TestReconcileNodeAccessOnAllBackendsConcurrentCore_ConcurrentErrors pins that concurrent backend
+// reconciliations collect every backend failure without racing on shared error state.
+func TestReconcileNodeAccessOnAllBackendsConcurrentCore_ConcurrentErrors(t *testing.T) {
+	restoreDriverContextOnCleanup(t)
+	config.CurrentDriverContext = config.ContextCSI
+
+	tests := []struct {
+		name        string
+		total       int
+		failIndices map[int]bool
+	}{
+		{
+			name:        "all backends fail",
+			total:       8,
+			failIndices: map[int]bool{0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true, 7: true},
+		},
+		{
+			name:        "mix of failing and succeeding backends",
+			total:       8,
+			failIndices: map[int]bool{1: true, 3: true, 5: true, 7: true},
+		},
+		{
+			name:        "all backends succeed",
+			total:       4,
+			failIndices: map[int]bool{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o, _, mockCtrl := newStrictConcurrentOrchestrator(t)
+
+			backends := make([]storage.Backend, 0, tt.total)
+			var wantErrs []string
+			for i := 0; i < tt.total; i++ {
+				uuid := fmt.Sprintf("uuid-%d", i)
+				b := getMockBackend(mockCtrl, fmt.Sprintf("backend-%d", i), uuid)
+				b.EXPECT().IsNodeAccessUpToDate().Return(false).Times(1)
+				b.EXPECT().CanEnablePublishEnforcement().Return(false).Times(1)
+				if tt.failIndices[i] {
+					reconcileErr := fmt.Errorf("reconcile failed on %s", uuid)
+					wantErrs = append(wantErrs, reconcileErr.Error())
+					b.EXPECT().ReconcileNodeAccess(gomock.Any(), gomock.Any(), gomock.Any()).Return(reconcileErr).Times(1)
+				} else {
+					b.EXPECT().ReconcileNodeAccess(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+					b.EXPECT().SetNodeAccessUpToDate().Times(1)
+				}
+				backends = append(backends, b)
+			}
+			addBackendsToCache(t, backends...)
+
+			err := o.reconcileNodeAccessOnAllBackends(testCtx)
+
+			if len(wantErrs) == 0 {
+				assert.NoError(t, err, "expected nil error when all backends succeed")
+			} else {
+				gotErrs := multierr.Errors(err)
+				gotMsgs := make([]string, len(gotErrs))
+				for i, e := range gotErrs {
+					gotMsgs[i] = e.Error()
+				}
+				assert.ElementsMatch(t, wantErrs, gotMsgs, "every failing backend error must be returned")
+			}
+			requireCacheUnlocked(t)
 		})
 	}
 }

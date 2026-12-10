@@ -1037,8 +1037,8 @@ func (c *Controller) installTridentAndUpdateStatus(tridentCR netappv1.TridentOrc
 		statusMessage := fmt.Sprintf("Failed to install Trident; err: %s", err.Error())
 
 		if _, crErr := c.updateTorcEventAndStatus(&tridentCR, debugMessage, statusMessage,
-			string(operatorV1.AppStatusFailed), "", "", tridentCR.Spec.Namespace, corev1.EventTypeWarning,
-			identifiedSpecValues); crErr != nil {
+			string(operatorV1.AppStatusFailed), currentInstalledTridentVersion, "", tridentCR.Spec.Namespace,
+			corev1.EventTypeWarning, &tridentCR.Status.CurrentInstallationParams); crErr != nil {
 			Log().Error(crErr)
 		}
 

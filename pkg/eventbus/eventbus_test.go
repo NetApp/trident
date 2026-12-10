@@ -176,41 +176,35 @@ func TestNew_DefaultAndTypeMismatch(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: defaultConfigFor type-switches on the zero value of K, which is a nil interface when K is an EventBus
-//   interface, so it always takes the default case.
-// Expected: New[T, types.EventBus[T]](ctx) with no config returns a bus built from the default config, as the first
-//   example in New's doc comment and the per-interface default configs intend.
-// Today: an InterfaceNotSupportedError for requested type "<nil>" for every interface K; only concrete K such as
-//   *simple.EventBus[T] gets a default.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestNew_SuspectedBug_InterfaceTypeWithoutConfigGetsDefault(t *testing.T) {
-// 	ctx := context.Background()
-//
-// 	tests := []struct {
-// 		name  string
-// 		build func() (types.EventBus[string], error)
-// 	}{
-// 		{
-// 			name: "basic interface",
-// 			build: func() (types.EventBus[string], error) {
-// 				return New[string, types.EventBus[string]](ctx)
-// 			},
-// 		},
-// 		{
-// 			name: "complete interface",
-// 			build: func() (types.EventBus[string], error) {
-// 				return New[string, types.EventBusHooksMetricsOptions[string]](ctx)
-// 			},
-// 		},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			bus, err := tc.build()
-// 			require.NoError(t, err, "an EventBus interface with no config must get the default config")
-// 			require.NotNil(t, bus, "a bus must be returned")
-// 			assert.NoError(t, bus.Close(ctx), "the default bus must close and stop its own pool")
-// 		})
-// 	}
-// }
+// TestNew_InterfaceTypeWithoutConfigGetsDefault pins that an EventBus interface with no config gets
+// the default bus.
+func TestNew_InterfaceTypeWithoutConfigGetsDefault(t *testing.T) {
+	ctx := context.Background()
+
+	tests := []struct {
+		name  string
+		build func() (types.EventBus[string], error)
+	}{
+		{
+			name: "basic interface",
+			build: func() (types.EventBus[string], error) {
+				return New[string, types.EventBus[string]](ctx)
+			},
+		},
+		{
+			name: "complete interface",
+			build: func() (types.EventBus[string], error) {
+				return New[string, types.EventBusHooksMetricsOptions[string]](ctx)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bus, err := tc.build()
+			require.NoError(t, err, "an EventBus interface with no config must get the default config")
+			require.NotNil(t, bus, "a bus must be returned")
+			assert.NoError(t, bus.Close(ctx), "the default bus must close and stop its own pool")
+		})
+	}
+}

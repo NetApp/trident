@@ -1,8 +1,11 @@
 package cmd
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -10,6 +13,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
 	tridentconfig "github.com/netapp/trident/config"
@@ -544,7 +550,7 @@ func TestUninstallTrident_ContinuesAfterDeleteFailures(t *testing.T) {
 	deletedYAML := expectUninstallWithFailingDeletes(m, ns)
 
 	err := uninstallTrident()
-	// Whether a partial uninstall reports an error is the suspected bug below; it is never a namespace clash.
+	// The error from a partial uninstall is never a namespace clash.
 	if err != nil {
 		assert.NotContains(t, err.Error(), "not in specified namespace", "no object was in another namespace")
 	}
@@ -557,24 +563,95 @@ func TestUninstallTrident_ContinuesAfterDeleteFailures(t *testing.T) {
 		(*deletedYAML)[len(*deletedYAML)-1], "the CSI driver must be deleted last")
 }
 
-// SUSPECTED BUG: uninstallTrident returns nil when deletes failed (anyErrors is true), so tridentctl uninstall exits 0.
-// Expected: an error when any delete failed, as installTrident does for removeRBACObjects; the log tells the user to
-//   resolve the errors and run the uninstaller again, which scripts can only see through the exit code.
-// Today: nil; only an Error log line reports the leftover objects.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestUninstallTrident_SuspectedBug_DeleteFailuresAreReported(t *testing.T) {
-// 	const ns = "trident"
-// 	prevClient, prevNS := client, TridentPodNamespace
-// 	prevLabel, prevKey, prevValue := appLabel, appLabelKey, appLabelValue
-// 	t.Cleanup(func() {
-// 		client, TridentPodNamespace = prevClient, prevNS
-// 		appLabel, appLabelKey, appLabelValue = prevLabel, prevKey, prevValue
-// 	})
-// 	TridentPodNamespace = ns
-// 	m := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
-// 	client = m
-// 	expectUninstallWithFailingDeletes(m, ns)
-//
-// 	assert.Error(t, uninstallTrident(), "an uninstall that left Trident objects behind must fail")
-// }
+// TestUninstallTrident_DeleteFailuresAreReported pins that an uninstall that left objects behind
+// returns an error.
+func TestUninstallTrident_DeleteFailuresAreReported(t *testing.T) {
+	const ns = "trident"
+	prevClient, prevNS := client, TridentPodNamespace
+	prevLabel, prevKey, prevValue := appLabel, appLabelKey, appLabelValue
+	t.Cleanup(func() {
+		client, TridentPodNamespace = prevClient, prevNS
+		appLabel, appLabelKey, appLabelValue = prevLabel, prevKey, prevValue
+	})
+	TridentPodNamespace = ns
+	m := mockK8sClient.NewMockKubernetesClient(gomock.NewController(t))
+	client = m
+	expectUninstallWithFailingDeletes(m, ns)
+
+	assert.Error(t, uninstallTrident(), "an uninstall that left Trident objects behind must fail")
+}
+
+// TestUninstallTrident_IdempotentWhenRemediationTemplateNotServed pins that uninstallTrident stays
+// idempotent and returns nil when TridentNodeRemediationTemplate is not served by the API server
+// (e.g., after obliviate crd, on an empty cluster, or against an older Trident without that CRD).
+func TestUninstallTrident_IdempotentWhenRemediationTemplateNotServed(t *testing.T) {
+	const notFound = `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"not found",` +
+		`"reason":"NotFound","code":404}`
+	tests := []struct {
+		name              string
+		tridentGroupCode  int
+		tridentGroupReply string
+	}{
+		{"trident.netapp.io/v1 group not served", http.StatusNotFound, notFound},
+		{
+			"TridentNodeRemediationTemplate kind absent from trident.netapp.io/v1", http.StatusOK,
+			`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"trident.netapp.io/v1",` +
+				`"resources":[{"name":"tridentbackends","namespaced":true,"kind":"TridentBackend","verbs":["delete"]}]}`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "trident"
+			prevClient, prevNS := client, TridentPodNamespace
+			prevLabel, prevKey, prevValue := appLabel, appLabelKey, appLabelValue
+			t.Cleanup(func() {
+				client, TridentPodNamespace = prevClient, prevNS
+				appLabel, appLabelKey, appLabelValue = prevLabel, prevKey, prevValue
+			})
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.Path == "/version":
+					w.Write([]byte(`{"major":"1","minor":"30","gitVersion":"v1.30.0"}`))
+				case r.URL.Path == "/apis":
+					w.Write([]byte(`{"kind":"APIGroupList","apiVersion":"v1","groups":[]}`))
+				case r.URL.Path == "/api/v1":
+					w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"serviceaccounts","namespaced":true,"kind":"ServiceAccount","verbs":["get","list","delete"]}]}`))
+				case r.URL.Path == "/apis/rbac.authorization.k8s.io/v1":
+					w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"rbac.authorization.k8s.io/v1","resources":[{"name":"clusterroles","namespaced":false,"kind":"ClusterRole","verbs":["get","list","delete"]},{"name":"clusterrolebindings","namespaced":false,"kind":"ClusterRoleBinding","verbs":["get","list","delete"]},{"name":"roles","namespaced":true,"kind":"Role","verbs":["get","list","delete"]},{"name":"rolebindings","namespaced":true,"kind":"RoleBinding","verbs":["get","list","delete"]}]}`))
+				case r.URL.Path == "/apis/storage.k8s.io/v1":
+					w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"storage.k8s.io/v1","resources":[{"name":"csidrivers","namespaced":false,"kind":"CSIDriver","verbs":["get","list","delete"]}]}`))
+				case r.URL.Path == "/apis/trident.netapp.io/v1":
+					w.WriteHeader(tc.tridentGroupCode)
+					w.Write([]byte(tc.tridentGroupReply))
+				case r.Method == http.MethodGet:
+					w.Write([]byte(`{"kind":"List","apiVersion":"v1","items":[]}`))
+				case r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNotFound)
+					w.Write([]byte(notFound))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			cfg := &rest.Config{
+				Host: server.URL,
+				ContentConfig: rest.ContentConfig{
+					GroupVersion:         &schema.GroupVersion{Group: "", Version: "v1"},
+					NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				},
+			}
+			realClient, err := k8sclient.NewKubeClient(cfg, ns, 5*time.Second)
+			require.NoError(t, err)
+
+			client = realClient
+			TridentPodNamespace = ns
+
+			assert.NoError(t, uninstallTrident(),
+				"uninstall must succeed when TridentNodeRemediationTemplate is not served")
+		})
+	}
+}

@@ -89,9 +89,9 @@ func (s *State) compareAndSwap(oldState, newState State) bool {
 	return atomic.CompareAndSwapInt32((*int32)(s), int32(oldState), int32(newState))
 }
 
-// String returns the string representation of the State
-func (s *State) String() string {
-	switch *s {
+// String returns the string representation of the State.
+func (s State) String() string {
+	switch s {
 	case StateStopped:
 		return "Stopped"
 	case StateStarting:

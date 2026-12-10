@@ -247,7 +247,7 @@ func DecryptStringWithAES(encryptedText string, key []byte) (string, error) {
 	if err2 != nil {
 		return "", err2
 	}
-	if len(encryptedBytes) < aes.BlockSize {
+	if len(encryptedBytes) <= aes.BlockSize {
 		return "", fmt.Errorf("encrypted text too short")
 	}
 
@@ -380,6 +380,10 @@ func GenerateRandomPassword(ctx context.Context, length int, lowerChar, upperCha
 		allChars = lowerChars + upperChars + digitChars
 	}
 
+	// A letter and a digit can only both appear when allChars has both and the password is long enough.
+	requireLetterAndDigit := length > 1 && strings.ContainsAny(allChars, lowerChars+upperChars) &&
+		strings.ContainsAny(allChars, digitChars)
+
 	for {
 		passwordBytes := make([]byte, length)
 		hasLetter, hasDigit := false, false
@@ -408,7 +412,7 @@ func GenerateRandomPassword(ctx context.Context, length int, lowerChar, upperCha
 		}
 
 		password := string(passwordBytes)
-		if hasLetter && hasDigit && !strings.Contains(password, "admin") {
+		if (hasLetter && hasDigit || !requireLetterAndDigit) && !strings.Contains(password, "admin") {
 			return password
 		}
 	}

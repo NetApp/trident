@@ -7,6 +7,7 @@ package eventbus
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"github.com/netapp/trident/pkg/eventbus/mutexbus/simple"
 	"github.com/netapp/trident/pkg/eventbus/types"
@@ -51,38 +52,38 @@ var (
 // Each interface type has its own default config variable for clarity and potential
 // future customization per interface type.
 func defaultConfigFor[T any, K types.EventBus[T]]() (types.Config, error) {
-	var zero K
-
 	// Check what interface K is and return the appropriate default config copy
 	// Order matters: check most specific interfaces first, then fall back to less specific
-	switch any(zero).(type) {
-	case types.EventBusHooksMetricsOptions[T]:
+	// K's type is checked rather than a zero K, which is nil when K is an interface.
+	k := reflect.TypeFor[K]()
+	switch {
+	case k.Implements(reflect.TypeFor[types.EventBusHooksMetricsOptions[T]]()):
 		// User requested complete interface with all features (hooks + metrics + options)
 		return defaultConfigEventBusHooksMetricsOptions.Copy(), nil
-	case types.EventBusHooksMetrics[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusHooksMetrics[T]]()):
 		// User requested hooks + metrics (no options)
 		return defaultConfigEventBusHooksMetrics.Copy(), nil
-	case types.EventBusHooksOptions[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusHooksOptions[T]]()):
 		// User requested hooks + options (without metrics)
 		return defaultConfigEventBusHooksOptions.Copy(), nil
-	case types.EventBusMetricsOptions[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusMetricsOptions[T]]()):
 		// User requested metrics + options (no hooks)
 		return defaultConfigEventBusMetricsOptions.Copy(), nil
-	case types.EventBusWithHooks[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusWithHooks[T]]()):
 		// User requested hooks interface
 		return defaultConfigEventBusWithHooks.Copy(), nil
-	case types.EventBusWithMetrics[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusWithMetrics[T]]()):
 		// User requested metrics interface
 		return defaultConfigEventBusWithMetrics.Copy(), nil
-	case types.EventBusWithOptions[T]:
+	case k.Implements(reflect.TypeFor[types.EventBusWithOptions[T]]()):
 		// User requested options interface
 		return defaultConfigEventBusWithOptions.Copy(), nil
-	case types.EventBus[T]:
+	case k.Implements(reflect.TypeFor[types.EventBus[T]]()):
 		// User requested basic EventBus interface
 		return defaultConfigEventBus.Copy(), nil
 	default:
 		return nil, errors.InterfaceNotSupportedError(
-			fmt.Sprintf("%T", zero),
+			k.String(),
 			"types.EventBus[T], types.EventBusWithOptions[T], types.EventBusWithHooks[T], "+
 				"types.EventBusWithMetrics[T], types.EventBusHooksOptions[T], types.EventBusMetricsOptions[T], "+
 				"types.EventBusHooksMetrics[T], or types.EventBusHooksMetricsOptions[T]",

@@ -2551,44 +2551,44 @@ func TestController_InstallTridentAndUpdateStatus_InstallFails(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: installTridentAndUpdateStatus clears status.version and status.currentInstallationParams when a reinstall over a running Trident fails.
-// Expected: the Failed status keeps the installed version and parameters, as the namespace-check, version-detection and uninstall failure paths do by passing the current values.
-// Today: the Failed status is written with version '' and nil spec values, so the CR forgets what is still running.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestController_InstallTridentAndUpdateStatus_SuspectedBug_FailedUpgradeKeepsInstalledVersion(t *testing.T) {
-// 	const installedVersion = "25.06.0"
-// 	tests := []struct {
-// 		name         string
-// 		shouldUpdate bool
-// 	}{
-// 		{name: "upgrade after a Kubernetes version change", shouldUpdate: true},
-// 		{name: "reinstall without a version change", shouldUpdate: false},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			c, srv, _, _ := newServerBackedController(t)
-// 			serveVersion(srv)
-// 			cr := testTorc("torc", operatorV1.AppStatusInstalled)
-// 			cr.Status.Version = installedVersion
-// 			cr.Status.CurrentInstallationParams = netappv1.TridentOrchestratorSpecValues{
-// 				LogFormat: "json", K8sTimeout: "30", HTTPRequestTimeout: "90s",
-// 			}
-// 			cr.Spec.HTTPRequestTimeout = "ninety-seconds"
-// 			srv.put(torcCollection+"/torc", cr)
-//
-// 			err := c.installTridentAndUpdateStatus(*cr, installedVersion, tc.shouldUpdate)
-// 			require.Error(t, err, "the invalid timeout must fail the install")
-// 			stored := srv.getTorc("torc")
-// 			require.Equal(t, string(operatorV1.AppStatusFailed), stored.Status.Status, "the CR must be marked Failed")
-// 			assert.Equal(t, installedVersion, stored.Status.Version,
-// 				"the running Trident's version must stay in the status after a failed reinstall")
-// 			assert.Equal(t, cr.Status.CurrentInstallationParams, stored.Status.CurrentInstallationParams,
-// 				"the running Trident's installation parameters must stay in the status after a failed reinstall")
-// 		})
-// 	}
-// }
+// TestController_InstallTridentAndUpdateStatus_FailedUpgradeKeepsInstalledVersion pins that a failed
+// reinstall keeps the installed version and parameters.
+func TestController_InstallTridentAndUpdateStatus_FailedUpgradeKeepsInstalledVersion(t *testing.T) {
+	const installedVersion = "25.06.0"
+	tests := []struct {
+		name         string
+		shouldUpdate bool
+	}{
+		{name: "upgrade after a Kubernetes version change", shouldUpdate: true},
+		{name: "reinstall without a version change", shouldUpdate: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c, srv, _, _ := newServerBackedController(t)
+			serveVersion(srv)
+			cr := testTorc("torc", operatorV1.AppStatusInstalled)
+			cr.Status.Version = installedVersion
+			cr.Status.ACPVersion = installedVersion
+			cr.Status.CurrentInstallationParams = netappv1.TridentOrchestratorSpecValues{
+				LogFormat: "json", K8sTimeout: "30", HTTPRequestTimeout: "90s",
+			}
+			cr.Spec.HTTPRequestTimeout = "ninety-seconds"
+			srv.put(torcCollection+"/torc", cr)
+
+			err := c.installTridentAndUpdateStatus(*cr, installedVersion, tc.shouldUpdate)
+			require.Error(t, err, "the invalid timeout must fail the install")
+			stored := srv.getTorc("torc")
+			require.Equal(t, string(operatorV1.AppStatusFailed), stored.Status.Status, "the CR must be marked Failed")
+			assert.Equal(t, installedVersion, stored.Status.Version,
+				"the running Trident's version must stay in the status after a failed reinstall")
+			assert.Equal(t, installedVersion, stored.Status.ACPVersion,
+				"the running ACP version must stay in the status after a failed reinstall")
+			assert.Equal(t, cr.Status.CurrentInstallationParams, stored.Status.CurrentInstallationParams,
+				"the running Trident's installation parameters must stay in the status after a failed reinstall")
+		})
+	}
+}
 
 // TestController_WarnIfCOSIObjectsAbandoned pins that a warning event is recorded only when COSI is disabled
 // and a Trident-installed COSI CRD still holds objects, and that every lookup failure is swallowed without

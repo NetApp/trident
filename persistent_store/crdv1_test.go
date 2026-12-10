@@ -2389,26 +2389,23 @@ func TestCRDClientV1_AddGroupSnapshot_Success(t *testing.T) {
 	assert.Equal(t, groupSnapshot.ID(), retrieved.ID())
 }
 
-// SUSPECTED BUG: AddGroupSnapshot returns at once on AlreadyExists ("err != nil || !IsAlreadyExists(err)").
-// Expected: a leftover CR is replaced, as AddSnapshot does with "err == nil || !IsAlreadyExists(err)".
-// Today: AddGroupSnapshot returns the AlreadyExists error and its replace path is unreachable.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestCRDClientV1_AddGroupSnapshot_SuspectedBug_ExistingGroupSnapshotIsReplaced(t *testing.T) {
-// 	p, _ := GetTestKubernetesClient()
-// 	stale := newTestGroupSnapshot("groupsnapshot-1")
-// 	stale.SnapshotIDs = []string{"vol1/stale"}
-// 	require.NoError(t, p.AddGroupSnapshot(ctx(), stale), "seeding the stale group snapshot must succeed")
-// 	fresh := newTestGroupSnapshot("groupsnapshot-1")
-// 	fresh.SnapshotIDs = []string{"vol1/fresh"}
-//
-// 	err := p.AddGroupSnapshot(ctx(), fresh)
-//
-// 	require.NoError(t, err, "a leftover group snapshot CR must be replaced, not reported as existing")
-// 	got, err := p.GetGroupSnapshot(ctx(), fresh.ID())
-// 	require.NoError(t, err, "the replaced group snapshot must be found")
-// 	assert.Equal(t, []string{"vol1/fresh"}, got.GetSnapshotIDs(), "the new group snapshot must replace the old one")
-// }
+// TestCRDClientV1_AddGroupSnapshot_ExistingGroupSnapshotIsReplaced pins that a leftover group
+// snapshot CR is replaced.
+func TestCRDClientV1_AddGroupSnapshot_ExistingGroupSnapshotIsReplaced(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+	stale := newTestGroupSnapshot("groupsnapshot-1")
+	stale.SnapshotIDs = []string{"vol1/stale"}
+	require.NoError(t, p.AddGroupSnapshot(ctx(), stale), "seeding the stale group snapshot must succeed")
+	fresh := newTestGroupSnapshot("groupsnapshot-1")
+	fresh.SnapshotIDs = []string{"vol1/fresh"}
+
+	err := p.AddGroupSnapshot(ctx(), fresh)
+
+	require.NoError(t, err, "a leftover group snapshot CR must be replaced, not reported as existing")
+	got, err := p.GetGroupSnapshot(ctx(), fresh.ID())
+	require.NoError(t, err, "the replaced group snapshot must be found")
+	assert.Equal(t, []string{"vol1/fresh"}, got.GetSnapshotIDs(), "the new group snapshot must replace the old one")
+}
 
 func TestCRDClientV1_GetGroupSnapshot_Success(t *testing.T) {
 	crdClient, _ := GetTestKubernetesClient()
@@ -4278,65 +4275,62 @@ func TestCRDClientV1_UpdateBackend_ConversionErrors(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: updateBackendPersistent returns the shadowed, nil err instead of secretError.
-// Expected: UpdateBackend returns the secret create, get or update error after restoring the CR.
-// Today: the CR is rolled back but UpdateBackend returns nil, so the new credentials look stored.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestCRDClientV1_UpdateBackend_SuspectedBug_SecretFailureIsReturned(t *testing.T) {
-// 	apiErr := fmt.Errorf("secret api unavailable")
-//
-// 	tests := []struct {
-// 		name  string
-// 		setup func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string)
-// 	}{
-// 		{
-// 			name: "secret create fails",
-// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string) {
-// 				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
-// 				m.EXPECT().CreateSecret(backendSecretFor(secretName, namespace)).
-// 					Return(nil, apiErr).Times(1)
-// 			},
-// 		},
-// 		{
-// 			name: "secret get fails",
-// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
-// 				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
-// 				m.EXPECT().GetSecret(secretName).Return(nil, apiErr).Times(1)
-// 			},
-// 		},
-// 		{
-// 			name: "secret update fails",
-// 			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
-// 				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
-// 				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
-// 					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
-// 				}, nil).Times(1)
-// 				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
-// 					Return(nil, apiErr).Times(1)
-// 			},
-// 		},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			p, _ := GetTestKubernetesClient()
-// 			backend := newTestNASBackend("backend1", nil)
-// 			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
-// 			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
-// 			p.k8sClient = mockK8s
-// 			tc.setup(mockK8s, "tbe-"+backend.BackendUUID(), p.namespace)
-// 			backend.SetState(storage.Offline)
-//
-// 			err := p.UpdateBackend(ctx(), backend)
-//
-// 			assert.ErrorIs(t, err, apiErr, "the secret failure must be returned")
-// 			after, getErr := p.getBackendCRD(ctx(), "backend1")
-// 			require.NoError(t, getErr, "the backend CR must still exist")
-// 			assert.Equal(t, string(storage.Online), after.State, "the backend CR must be restored after the failure")
-// 		})
-// 	}
-// }
+// TestCRDClientV1_UpdateBackend_SecretFailureIsReturned pins that a secret failure is returned after
+// the backend CR is restored.
+func TestCRDClientV1_UpdateBackend_SecretFailureIsReturned(t *testing.T) {
+	apiErr := fmt.Errorf("secret api unavailable")
+
+	tests := []struct {
+		name  string
+		setup func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string)
+	}{
+		{
+			name: "secret create fails",
+			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, namespace string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(false, nil).Times(1)
+				m.EXPECT().CreateSecret(backendSecretFor(secretName, namespace)).
+					Return(nil, apiErr).Times(1)
+			},
+		},
+		{
+			name: "secret get fails",
+			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().GetSecret(secretName).Return(nil, apiErr).Times(1)
+			},
+		},
+		{
+			name: "secret update fails",
+			setup: func(m *mockk8sclient.MockKubernetesClient, secretName, _ string) {
+				m.EXPECT().CheckSecretExists(secretName).Return(true, nil).Times(1)
+				m.EXPECT().GetSecret(secretName).Return(&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: testBackendSecretNamespace},
+				}, nil).Times(1)
+				m.EXPECT().UpdateSecret(backendSecretFor(secretName, testBackendSecretNamespace)).
+					Return(nil, apiErr).Times(1)
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _ := GetTestKubernetesClient()
+			backend := newTestNASBackend("backend1", nil)
+			require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+			mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+			p.k8sClient = mockK8s
+			tc.setup(mockK8s, "tbe-"+backend.BackendUUID(), p.namespace)
+			backend.SetState(storage.Offline)
+
+			err := p.UpdateBackend(ctx(), backend)
+
+			assert.ErrorIs(t, err, apiErr, "the secret failure must be returned")
+			after, getErr := p.getBackendCRD(ctx(), "backend1")
+			require.NoError(t, getErr, "the backend CR must still exist")
+			assert.Equal(t, string(storage.Online), after.State, "the backend CR must be restored after the failure")
+		})
+	}
+}
 
 // TestCRDClientV1_UpdateBackend_NotFound pins that updating a backend that was never persisted reports KeyNotFound.
 func TestCRDClientV1_UpdateBackend_NotFound(t *testing.T) {
@@ -4349,8 +4343,7 @@ func TestCRDClientV1_UpdateBackend_NotFound(t *testing.T) {
 
 // TestCRDClientV1_DeleteBackend_Errors pins that DeleteBackend deletes the Trident secret even when the backend CR
 // is missing, ignores a missing secret, returns secret and backend delete failures and combines a finalizer removal
-// failure with the secret error. A finalizer lookup failure is left out: the product drops it when nothing else
-// failed (crdv1.go:637-642).
+// failure with the secret error.
 func TestCRDClientV1_DeleteBackend_Errors(t *testing.T) {
 	apiErr := fmt.Errorf("api unavailable")
 
@@ -4446,26 +4439,40 @@ func TestCRDClientV1_DeleteBackend_FinalizerLookupFailure(t *testing.T) {
 	assert.ErrorContains(t, err, "secret api unavailable", "the secret delete failure must be reported")
 }
 
-// SUSPECTED BUG: DeleteBackend drops a finalizer removal failure when nothing else failed.
-// Expected: the deferred handler returns the finalizer error, which it already formats, so a stuck CR is reported.
-// Today: DeleteBackend returns nil and the backend CR stays terminating with the Trident finalizer.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestCRDClientV1_DeleteBackend_SuspectedBug_FinalizerFailureIsReturned(t *testing.T) {
-// 	p, _ := GetTestKubernetesClient()
-// 	backend := newTestNASBackend("backend1", nil)
-// 	require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
-// 	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
-// 	p.k8sClient = mockK8s
-// 	failCRDCalls(p, "delete", "tridentbackends", 0, nil)
-// 	failCRDCalls(p, "update", "tridentbackends", 0, fmt.Errorf("update failed"))
-// 	mockK8s.EXPECT().DeleteSecretDefault("tbe-"+backend.BackendUUID()).Return(nil).Times(1)
-//
-// 	err := p.DeleteBackend(ctx(), backend)
-//
-// 	assert.ErrorContains(t, err, "unable to remove backend finalizer: update failed",
-// 		"a finalizer removal failure must be returned so the backend is not left terminating unnoticed")
-// }
+// TestCRDClientV1_DeleteBackend_FinalizerFailureIsReturned pins that a finalizer removal failure is
+// returned when nothing else failed.
+func TestCRDClientV1_DeleteBackend_FinalizerFailureIsReturned(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+	backend := newTestNASBackend("backend1", nil)
+	require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+	p.k8sClient = mockK8s
+	failCRDCalls(p, "delete", "tridentbackends", 0, nil)
+	failCRDCalls(p, "update", "tridentbackends", 0, fmt.Errorf("update failed"))
+	mockK8s.EXPECT().DeleteSecretDefault("tbe-" + backend.BackendUUID()).Return(nil).Times(1)
+
+	err := p.DeleteBackend(ctx(), backend)
+
+	assert.ErrorContains(t, err, "unable to remove backend finalizer: update failed",
+		"a finalizer removal failure must be returned so the backend is not left terminating unnoticed")
+}
+
+// TestCRDClientV1_DeleteBackend_BackendGoneBeforeFinalizerUpdate pins that a backend CR removed between the
+// finalizer lookup and its update counts as deleted.
+func TestCRDClientV1_DeleteBackend_BackendGoneBeforeFinalizerUpdate(t *testing.T) {
+	p, _ := GetTestKubernetesClient()
+	backend := newTestNASBackend("backend1", nil)
+	require.NoError(t, p.AddBackend(ctx(), backend), "seeding the backend must succeed")
+	mockK8s := mockk8sclient.NewMockKubernetesClient(gomock.NewController(t))
+	p.k8sClient = mockK8s
+	failCRDCalls(p, "delete", "tridentbackends", 0, nil)
+	failCRDCalls(p, "update", "tridentbackends", 0, errors.NewNotFound(netappv1.Resource("tridentbackend"), "backend1"))
+	mockK8s.EXPECT().DeleteSecretDefault("tbe-" + backend.BackendUUID()).Return(nil).Times(1)
+
+	err := p.DeleteBackend(ctx(), backend)
+
+	assert.NoError(t, err, "a backend that disappears before its finalizer update is already deleted")
+}
 
 // TestCRDClientV1_RemoveBackendFinalizer pins that a missing backend and a backend without finalizers need no
 // update, and that a failed lookup is returned.

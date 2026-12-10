@@ -430,7 +430,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Expect Activate to fail with StateStopping error
 				stoppingErr := errors.NewStateError(
-					string(autogrow.StateStopping),
+					autogrow.StateStopping.String(),
 					"cannot activate while stopping",
 				)
 				mockOrchestrator.EXPECT().
@@ -477,7 +477,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Expect Activate to fail with StateStarting error
 				startingErr := errors.NewStateError(
-					string(autogrow.StateStarting),
+					autogrow.StateStarting.String(),
 					"already starting",
 				)
 				mockOrchestrator.EXPECT().
@@ -571,7 +571,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Expect Deactivate to fail with StateStarting error
 				startingErr := errors.NewStateError(
-					string(autogrow.StateStarting),
+					autogrow.StateStarting.String(),
 					"cannot deactivate while starting",
 				)
 				mockOrchestrator.EXPECT().
@@ -617,7 +617,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Expect Deactivate to fail with StateStopping error
 				stoppingErr := errors.NewStateError(
-					string(autogrow.StateStopping),
+					autogrow.StateStopping.String(),
 					"already stopping",
 				)
 				mockOrchestrator.EXPECT().
@@ -752,7 +752,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Activate WILL be called (because isActive is false when state is Starting)
 				// and should return a state error indicating starting state
-				startingErr := errors.NewStateError(string(autogrow.StateStarting), "already starting")
+				startingErr := errors.NewStateError(autogrow.StateStarting.String(), "already starting")
 				mockOrchestrator.EXPECT().
 					Activate(gomock.Any()).
 					Return(startingErr).
@@ -796,7 +796,7 @@ func TestHandleTridentAutogrowPolicies(t *testing.T) {
 
 				// Deactivate WILL be called (because isStopped is false)
 				// and should return a state error indicating stopping state
-				stoppingErr := errors.NewStateError(string(autogrow.StateStopping), "already stopping")
+				stoppingErr := errors.NewStateError(autogrow.StateStopping.String(), "already stopping")
 				mockOrchestrator.EXPECT().
 					Deactivate(gomock.Any()).
 					Return(stoppingErr).
@@ -1126,77 +1126,74 @@ func TestHandleTridentAutogrowPolicies_Concurrent(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: handleTridentAutogrowPolicies matches StateError.State against string(autogrow.StateStopping) and string(autogrow.StateStarting), which convert the int32 State to the one-rune strings "\x03" and "\x01", so the names "Stopping" and "Starting" the orchestrator reports never match.
-// Expected: activate while Stopping and deactivate while Starting return a ReconcileDeferredError so the policy is retried; activate while Starting and deactivate while Stopping return nil (the comments in the handler and Autogrow.Activate/Deactivate, which build the error from State.String()).
-// Today: every orchestrator state error falls through to the permanent-failure branch and is returned unwrapped, so processNextWorkItem drops the policy event and autogrow stays stopped (or running) until the next policy change.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestHandleTridentAutogrowPolicies_SuspectedBug_OrchestratorStateErrorsAreClassified(t *testing.T) {
-// 	stateErr := func(state autogrow.State) error {
-// 		// The autogrow orchestrator reports its state by name, as Activate and Deactivate do.
-// 		return errors.NewStateError(state.String(), "transition in progress")
-// 	}
-//
-// 	tests := []struct {
-// 		name         string
-// 		policies     []*v1.TridentAutogrowPolicy
-// 		currentState autogrow.State
-// 		orchestratorErr  error
-// 		deactivate   bool
-// 		assertErr    assert.ErrorAssertionFunc
-// 	}{
-// 		{
-// 			name:         "activate while stopping is retried",
-// 			policies:     []*v1.TridentAutogrowPolicy{createTestAGP("policy-1")},
-// 			currentState: autogrow.StateStopping,
-// 			orchestratorErr:  stateErr(autogrow.StateStopping),
-// 			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
-// 				return assert.True(t, errors.IsReconcileDeferredError(err), msgAndArgs...)
-// 			},
-// 		},
-// 		{
-// 			name:         "activate while starting is not an error",
-// 			policies:     []*v1.TridentAutogrowPolicy{createTestAGP("policy-1")},
-// 			currentState: autogrow.StateStarting,
-// 			orchestratorErr:  stateErr(autogrow.StateStarting),
-// 			assertErr:    assert.NoError,
-// 		},
-// 		{
-// 			name:         "deactivate while starting is retried",
-// 			currentState: autogrow.StateStarting,
-// 			deactivate:   true,
-// 			orchestratorErr:  stateErr(autogrow.StateStarting),
-// 			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
-// 				return assert.True(t, errors.IsReconcileDeferredError(err), msgAndArgs...)
-// 			},
-// 		},
-// 		{
-// 			name:         "deactivate while stopping is not an error",
-// 			currentState: autogrow.StateStopping,
-// 			deactivate:   true,
-// 			orchestratorErr:  stateErr(autogrow.StateStopping),
-// 			assertErr:    assert.NoError,
-// 		},
-// 	}
-//
-// 	for _, tt := range tests {
-// 		t.Run(tt.name, func(t *testing.T) {
-// 			ctrl := gomock.NewController(t)
-// 			mockOrchestrator := mockFrontendAutogrow.NewMockAutogrowOrchestrator(ctrl)
-// 			mockOrchestrator.EXPECT().GetState().Return(tt.currentState).Times(2)
-// 			if tt.deactivate {
-// 				mockOrchestrator.EXPECT().Deactivate(getTestContext()).Return(tt.orchestratorErr).Times(1)
-// 			} else {
-// 				mockOrchestrator.EXPECT().Activate(getTestContext()).Return(tt.orchestratorErr).Times(1)
-// 			}
-// 			controller := &TridentNodeCrdController{
-// 				tridentAutogrowPolicyLister: setupTestAGPLister(t, tt.policies),
-// 				autogrowOrchestrator:        mockOrchestrator,
-// 			}
-//
-// 			err := controller.handleTridentAutogrowPolicies(&KeyItem{ctx: getTestContext(), key: "policy-1", event: "Add"})
-//
-// 			tt.assertErr(t, err, "a state error from the orchestrator must be retried or ignored by state name")
-// 		})
-// 	}
-// }
+// TestHandleTridentAutogrowPolicies_OrchestratorStateErrorsAreClassified pins that an orchestrator
+// state error is retried or ignored by the state's name.
+func TestHandleTridentAutogrowPolicies_OrchestratorStateErrorsAreClassified(t *testing.T) {
+	stateErr := func(state autogrow.State) error {
+		// The autogrow orchestrator reports its state by name, as Activate and Deactivate do.
+		return errors.NewStateError(state.String(), "transition in progress")
+	}
+
+	tests := []struct {
+		name            string
+		policies        []*v1.TridentAutogrowPolicy
+		currentState    autogrow.State
+		orchestratorErr error
+		deactivate      bool
+		assertErr       assert.ErrorAssertionFunc
+	}{
+		{
+			name:            "activate while stopping is retried",
+			policies:        []*v1.TridentAutogrowPolicy{createTestAGP("policy-1")},
+			currentState:    autogrow.StateStopping,
+			orchestratorErr: stateErr(autogrow.StateStopping),
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.True(t, errors.IsReconcileDeferredError(err), msgAndArgs...)
+			},
+		},
+		{
+			name:            "activate while starting is not an error",
+			policies:        []*v1.TridentAutogrowPolicy{createTestAGP("policy-1")},
+			currentState:    autogrow.StateStarting,
+			orchestratorErr: stateErr(autogrow.StateStarting),
+			assertErr:       assert.NoError,
+		},
+		{
+			name:            "deactivate while starting is retried",
+			currentState:    autogrow.StateStarting,
+			deactivate:      true,
+			orchestratorErr: stateErr(autogrow.StateStarting),
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.True(t, errors.IsReconcileDeferredError(err), msgAndArgs...)
+			},
+		},
+		{
+			name:            "deactivate while stopping is not an error",
+			currentState:    autogrow.StateStopping,
+			deactivate:      true,
+			orchestratorErr: stateErr(autogrow.StateStopping),
+			assertErr:       assert.NoError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockOrchestrator := mockFrontendAutogrow.NewMockAutogrowOrchestrator(ctrl)
+			mockOrchestrator.EXPECT().GetState().Return(tt.currentState).Times(2)
+			if tt.deactivate {
+				mockOrchestrator.EXPECT().Deactivate(getTestContext()).Return(tt.orchestratorErr).Times(1)
+			} else {
+				mockOrchestrator.EXPECT().Activate(getTestContext()).Return(tt.orchestratorErr).Times(1)
+			}
+			controller := &TridentNodeCrdController{
+				tridentAutogrowPolicyLister: setupTestAGPLister(t, tt.policies),
+				autogrowOrchestrator:        mockOrchestrator,
+			}
+
+			err := controller.handleTridentAutogrowPolicies(&KeyItem{ctx: getTestContext(), key: "policy-1", event: "Add"})
+
+			tt.assertErr(t, err, "a state error from the orchestrator must be retried or ignored by state name")
+		})
+	}
+}

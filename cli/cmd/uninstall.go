@@ -313,12 +313,10 @@ func uninstallTrident() error {
 
 	Log().Info("The uninstaller did not delete Trident's namespace in case it is going to be reused.")
 
-	if !anyErrors {
-		Log().Info("Trident uninstallation succeeded.")
-	} else {
-		Log().Error("Trident uninstallation completed with errors. " +
-			"Please resolve those and run the uninstaller again.")
+	if anyErrors {
+		return fmt.Errorf("uninstallation completed with errors; please resolve those and run the uninstaller again")
 	}
 
+	Log().Info("Trident uninstallation succeeded.")
 	return nil
 }

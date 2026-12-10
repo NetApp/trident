@@ -5294,3 +5294,66 @@ func TestAffinityEqualIgnoringMatchExpressionOrder_DoesNotMutateInput(t *testing
 	assert.Equal(t, aBefore, a)
 	assert.Equal(t, bBefore, b)
 }
+
+func TestDeleteObjectByYAML_UnservedResource(t *testing.T) {
+	const (
+		groupNotServed = `{"kind":"Status","apiVersion":"v1","status":"Failure",` +
+			`"message":"the server could not find the requested resource","reason":"NotFound","code":404}`
+		kindAbsent = `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"trident.netapp.io/v1",` +
+			`"resources":[{"name":"tridentbackends","namespaced":true,"kind":"TridentBackend","verbs":["delete"]}]}`
+		serverError = `{"kind":"Status","apiVersion":"v1","status":"Failure","message":"internal error",` +
+			`"reason":"InternalError","code":500}`
+	)
+	templateYAML := GetNodeRemediationTemplateYAML("trident")
+
+	tests := []struct {
+		name            string
+		discoveryStatus int
+		discoveryBody   string
+		ignoreNotFound  bool
+		wantErr         bool
+	}{
+		{"group not served ignored", http.StatusNotFound, groupNotServed, true, false},
+		{"group not served returned without ignoreNotFound", http.StatusNotFound, groupNotServed, false, true},
+		{"kind absent ignored", http.StatusOK, kindAbsent, true, false},
+		{"kind absent returned without ignoreNotFound", http.StatusOK, kindAbsent, false, true},
+		{"discovery server error returned", http.StatusInternalServerError, serverError, true, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/version":
+					w.Write([]byte(`{"major":"1","minor":"30","gitVersion":"v1.30.0"}`))
+				case "/apis":
+					w.Write([]byte(`{"kind":"APIGroupList","apiVersion":"v1","groups":[]}`))
+				case "/apis/trident.netapp.io/v1":
+					w.WriteHeader(tc.discoveryStatus)
+					w.Write([]byte(tc.discoveryBody))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			cfg := &rest.Config{
+				Host: server.URL,
+				ContentConfig: rest.ContentConfig{
+					GroupVersion:         &schema.GroupVersion{Group: "", Version: "v1"},
+					NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				},
+			}
+			k8sClient, err := NewKubeClient(cfg, "trident", testKubeClientTimeout)
+			require.NoError(t, err)
+
+			err = k8sClient.DeleteObjectByYAML(templateYAML, tc.ignoreNotFound)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

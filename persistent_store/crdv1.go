@@ -576,7 +576,7 @@ func (k *CRDClientV1) updateBackendPersistent(ctx context.Context, backendPersis
 				Logc(ctx).WithField("backend", crd.Name).Warning("Restored backend after secret update failure.")
 			}
 
-			return err
+			return secretError
 		}
 
 		Logc(ctx).WithField("secret", secretName).Debug("Updated backend secret.")
@@ -639,6 +639,8 @@ func (k *CRDClientV1) DeleteBackend(ctx context.Context, b storage.Backend) (err
 			finalizerErr = fmt.Errorf("unable to remove backend finalizer: %v", finalizerErr)
 			if err != nil {
 				err = fmt.Errorf("%v; %v", finalizerErr, err)
+			} else {
+				err = finalizerErr
 			}
 		}
 	}()
@@ -691,6 +693,10 @@ func (k *CRDClientV1) removeBackendFinalizer(ctx context.Context, b storage.Back
 		if _, err := k.crdClient.TridentV1().TridentBackends(backend.Namespace).Update(
 			ctx, backendCopy, updateOpts,
 		); err != nil {
+			if k8sapierrors.IsNotFound(err) {
+				Logc(ctx).WithFields(logFields).Debug("Backend resource already removed, no finalizers to remove.")
+				return nil
+			}
 			Logc(ctx).WithFields(logFields).Errorf("Problem removing finalizers: %v", err)
 			return err
 		}
@@ -1687,7 +1693,7 @@ func (k *CRDClientV1) AddGroupSnapshot(ctx context.Context, groupSnapshot *stora
 	}
 
 	_, err = k.crdClient.TridentV1().TridentGroupSnapshots(k.namespace).Create(ctx, persistedGroupSnapshot, createOpts)
-	if err != nil || !k8sapierrors.IsAlreadyExists(err) {
+	if err == nil || !k8sapierrors.IsAlreadyExists(err) {
 		return err
 	}
 

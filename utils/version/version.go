@@ -324,6 +324,9 @@ func (v *Version) compareInternal(other *Version) int {
 		}
 	}
 
+	if len(oPR) > len(vPR) {
+		return -1
+	}
 	return 0
 }
 

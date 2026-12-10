@@ -1277,12 +1277,10 @@ func (o *ConcurrentTridentOrchestrator) reconcileNodeAccessOnAllBackends(ctx con
 
 	var wg sync.WaitGroup
 	wg.Add(len(allBackends))
-	var reconcileErrors error
+	reconcileErrors := make([]error, len(allBackends))
 
-	for _, b := range allBackends {
-		backend := b
-
-		go func(backend storage.Backend) {
+	for i, b := range allBackends {
+		go func(i int, backend storage.Backend) {
 			defer wg.Done()
 
 			// Check if reconcile is needed to avoid taking backend write lock unnecessarily
@@ -1314,7 +1312,7 @@ func (o *ConcurrentTridentOrchestrator) reconcileNodeAccessOnAllBackends(ctx con
 
 			// Now we know a reconcile is needed, so take the write lock and do it.  If an error occurs,
 			// just log it and continue.
-			err = func() error {
+			backendErr := func() error {
 				_, results, unlocker, dbErr := db.Lock(ctx, db.Query(
 					db.ListVolumePublications(), db.ListNodes(), db.UpsertBackend(backend.BackendUUID(), "", "")))
 				defer unlocker()
@@ -1334,17 +1332,17 @@ func (o *ConcurrentTridentOrchestrator) reconcileNodeAccessOnAllBackends(ctx con
 				results[0].Backend.Upsert(upsertBackend)
 				return nil
 			}()
-			if err != nil {
-				reconcileErrors = multierr.Append(reconcileErrors, err)
-				Logc(ctx).WithError(err).WithField("backend", backend.Name()).Warn(
+			if backendErr != nil {
+				reconcileErrors[i] = backendErr
+				Logc(ctx).WithError(backendErr).WithField("backend", backend.Name()).Warn(
 					"Error during node access reconciliation.")
 			}
-		}(backend)
+		}(i, b)
 	}
 
 	wg.Wait()
 
-	return reconcileErrors
+	return multierr.Combine(reconcileErrors...)
 }
 
 func (o *ConcurrentTridentOrchestrator) reconcileNodeAccessOnBackend(ctx context.Context, b storage.Backend,
@@ -4796,8 +4794,10 @@ func (o *ConcurrentTridentOrchestrator) publishVolume(ctx context.Context, volum
 				publications = append(publications, vp)
 			}
 		}
+		// The publication being added is not in this list yet, so a lone entry is safe only on this node.
 		safeToEnable := len(publications) == 0 ||
-			(len(publications) == 1 && publications[0].VolumeName == volumeName)
+			(len(publications) == 1 && publications[0].VolumeName == volumeName &&
+				publications[0].NodeName == nodeName)
 		if safeToEnable {
 			if err := backend.EnablePublishEnforcement(ctx, volume); err != nil {
 				if !errors.IsUnsupportedError(err) {
@@ -10059,25 +10059,25 @@ func (o *ConcurrentTridentOrchestrator) GrantBucketAccess(
 		Name:      bucketAccessName,
 		StoreUUID: store.StoreUUID(),
 	}
-	secret, err := store.GrantBucketAccess(ctx, bucketAccessModes, access)
-	if err != nil {
-		return nil, nil, err
-	}
 
+	// Refuse a name used on another store before granting, or the new object-store user is leaked.
 	_, accessResults, accessUnlocker, accessErr := db.NestedLock(ctx, db.Query(db.UpsertBucketAccess(bucketAccessName, store.StoreUUID()), db.ReadObjectStore(store.StoreUUID())))
 	defer accessUnlocker()
 	if accessErr != nil {
 		return nil, nil, accessErr
 	}
-
 	cachedAccess := accessResults[0].BucketAccess.Read
+	if cachedAccess != nil && cachedAccess.GetObjectStoreID() != store.StoreUUID() {
+		return nil, nil, errors.ConflictError("bucket access %s is on a different store than %s", bucketAccessName, store.Name())
+	}
+
+	secret, err := store.GrantBucketAccess(ctx, bucketAccessModes, access)
+	if err != nil {
+		return nil, nil, err
+	}
 	if cachedAccess == nil {
 		cachedAccess = access
 	} else {
-		if cachedAccess.GetObjectStoreID() != store.StoreUUID() {
-			// User intervention is required to prevent leaked object store users
-			return nil, nil, errors.ConflictError("bucket access %s is on a different store than %s", bucketAccessName, store.Name())
-		}
 		cachedAccess.Name = bucketAccessName
 	}
 	accessResults[0].BucketAccess.Upsert(cachedAccess)

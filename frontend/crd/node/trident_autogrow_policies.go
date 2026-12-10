@@ -76,12 +76,12 @@ func (c *TridentNodeCrdController) handleTridentAutogrowPolicies(keyItem *KeyIte
 					var stateErr *errors.StateError
 					stderrors.As(err, &stateErr)
 					switch stateErr.State {
-					case string(autogrow.StateStopping):
+					case autogrow.StateStopping.String():
 						// Stopping state - retry
 						Logc(ctx).WithField("state", stateErr.State).Info("Autogrow in stopping state, will retry to activate")
 						return errors.WrapWithReconcileDeferredError(err, "Autogrow in state %s", stateErr.State)
 
-					case string(autogrow.StateStarting):
+					case autogrow.StateStarting.String():
 						Logc(ctx).WithField("state", stateErr.State).Info("Autogrow in starting state, not retrying to activate")
 						return nil
 
@@ -106,12 +106,12 @@ func (c *TridentNodeCrdController) handleTridentAutogrowPolicies(keyItem *KeyIte
 				var stateErr *errors.StateError
 				stderrors.As(err, &stateErr)
 				switch stateErr.State {
-				case string(autogrow.StateStarting):
+				case autogrow.StateStarting.String():
 					// Stating state - retry
 					Logc(ctx).WithField("state", stateErr.State).Info("Autogrow in starting state, will retry to deactivate")
 					return errors.WrapWithReconcileDeferredError(err, "autogrow in state %s", stateErr.State)
 
-				case string(autogrow.StateStopping):
+				case autogrow.StateStopping.String():
 					Logc(ctx).WithField("state", stateErr.State).Info("Autogrow in stopping state, not retrying to activate")
 					return nil
 

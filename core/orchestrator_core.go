@@ -677,9 +677,8 @@ func (o *TridentOrchestrator) bootstrapVolumePublications(ctx context.Context) e
 			"handler": "Bootstrap",
 		}
 		Logc(ctx).WithFields(fields).Debug("Added an existing volume publication.")
-		err = o.volumePublications.Set(vp.VolumeName, vp.NodeName, vp)
-		if err != nil {
-			bootstrapErr := fmt.Errorf("unable to bootstrap volume publication %s; %v", vp.Name, err)
+		if setErr := o.volumePublications.Set(vp.VolumeName, vp.NodeName, vp); setErr != nil {
+			bootstrapErr := fmt.Errorf("unable to bootstrap volume publication %s; %v", vp.Name, setErr)
 			err = multierr.Append(err, bootstrapErr)
 			Logc(ctx).WithFields(fields).WithError(bootstrapErr).Error("Unable to add an existing volume publication.")
 		}
@@ -768,12 +767,13 @@ func (o *TridentOrchestrator) bootstrap(ctx context.Context) error {
 		}
 
 		if !backend.HasVolumes() && (backend.State().IsDeleting() || o.storeClient.IsBackendDeleting(ctx, backend)) {
+			if err := o.storeClient.DeleteBackend(ctx, backend); err != nil {
+				Logc(ctx).WithField("backendUUID", backendUUID).WithError(err).Error(
+					"Failed to delete empty offline/deleting backend.")
+				continue
+			}
 			backend.Terminate(ctx)
 			delete(o.backends, backendUUID)
-			err := o.storeClient.DeleteBackend(ctx, backend)
-			if err != nil {
-				return fmt.Errorf("failed to delete empty offline/deleting backend %s: %v", backendUUID, err)
-			}
 		}
 	}
 
@@ -2571,7 +2571,7 @@ func (o *TridentOrchestrator) UpdateVolumeLUKSPassphraseNames(
 	if desired == nil {
 		desired = []string{}
 	}
-	newVolume := storage.NewVolume(vol.Config.ConstructClone(), vol.BackendUUID, vol.Pool, vol.Orphaned, vol.State)
+	newVolume := vol.SmartCopy().(*storage.Volume)
 	newVolume.Config.LUKSPassphraseNames = desired
 	o.volumes[volume] = newVolume
 	return nil
@@ -2608,7 +2608,7 @@ func (o *TridentOrchestrator) RefreshVolumeNodeConfig(
 		return nil
 	}
 
-	newVolume := storage.NewVolume(vol.Config.ConstructClone(), vol.BackendUUID, vol.Pool, vol.Orphaned, vol.State)
+	newVolume := vol.SmartCopy().(*storage.Volume)
 	newVolume.Config.LUKSPassphraseNames = luksPassphraseNames
 	o.volumes[volume] = newVolume
 	return nil
@@ -3515,8 +3515,8 @@ func (o *TridentOrchestrator) importVolumeCleanup(
 		// Remove volume from orchestrator cache
 		if volume, ok := o.volumes[volumeConfig.Name]; ok {
 			delete(o.volumes, volumeConfig.Name)
-			if err = o.storeClient.DeleteVolume(ctx, volume); err != nil {
-				return fmt.Errorf("error occurred removing volume from persistent store; %v", err)
+			if deleteErr := o.storeClient.DeleteVolume(ctx, volume); deleteErr != nil {
+				return fmt.Errorf("error occurred removing volume from persistent store; %v", deleteErr)
 			}
 		}
 	}
@@ -5011,20 +5011,23 @@ func (o *TridentOrchestrator) addGroupSnapshotCleanup(
 			backend, ok := o.backends[backendUUID]
 			if !ok {
 				cleanupErr = errors.Join(cleanupErr, errors.NotFoundError("backend not found"))
+				continue
 			}
 
 			for _, volConfig := range volConfigs {
-				var volName string
 				for _, snap := range snapshots {
-					volName, _, err = storage.ParseSnapshotID(snap.ID())
-					if err != nil {
-						cleanupErr = errors.Join(cleanupErr, err)
-					} else if volName != volConfig.Name {
+					volName, _, parseErr := storage.ParseSnapshotID(snap.ID())
+					if parseErr != nil {
+						cleanupErr = errors.Join(cleanupErr, parseErr)
+						continue
+					}
+					if volName != volConfig.Name {
 						continue
 					}
 
 					if deleteErr := backend.DeleteSnapshot(ctx, snap.Config, volConfig); deleteErr != nil {
-						cleanupErr = fmt.Errorf("unable to delete snapshot from backend during cleanup: %w", deleteErr)
+						cleanupErr = errors.Join(cleanupErr, fmt.Errorf(
+							"unable to delete snapshot from backend during cleanup: %w", deleteErr))
 					}
 				}
 			}

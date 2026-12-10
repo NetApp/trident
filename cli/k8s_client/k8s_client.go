@@ -2289,6 +2289,14 @@ func (k *KubeClient) deleteObjectByYAML(yamlData string, ignoreNotFound bool) er
 	// Get a matching API resource
 	gvr, namespaced, err := k.getDynamicResource(gvk)
 	if err != nil {
+		if ignoreNotFound && (errors.IsNotFoundError(err) || apierrors.IsNotFound(err)) {
+			Logc(ctx).WithFields(LogFields{
+				"group":   gvk.Group,
+				"version": gvk.Version,
+				"kind":    gvk.Kind,
+			}).Debug("API resource not found for delete, ignoring.")
+			return nil
+		}
 		return err
 	}
 

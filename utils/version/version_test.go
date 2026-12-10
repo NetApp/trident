@@ -601,32 +601,26 @@ func TestParse_NumericOverflow(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: compareInternal returns 0 when the receiver's pre-release is a strict prefix of the other's
-//   (1.0.0-alpha vs 1.0.0-alpha.1).
-// Expected: -1, so LessThan is true and AtLeast is false; semver 2.0 item 11 says a larger set of pre-release fields
-//   has higher precedence, and the reverse comparison already returns 1.
-// Today: 0, so 1.0.0-alpha.LessThan(1.0.0-alpha.1) is false and AtLeast is true, while
-//   1.0.0-alpha.1.GreaterThan(1.0.0-alpha) is also true.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestCompareInternal_SuspectedBug_ShorterPreReleasePrefixIsLower(t *testing.T) {
-// 	tests := []struct {
-// 		name    string
-// 		parse   func(string) *Version
-// 		shorter string
-// 		longer  string
-// 	}{
-// 		{"alpha below alpha.1", MustParseSemantic, "1.0.0-alpha", "1.0.0-alpha.1"},
-// 		{"rc.1 below rc.1.1", MustParseSemantic, "1.0.0-rc.1", "1.0.0-rc.1.1"},
-// 		{"date pre-release prefix", MustParseDate, "26.02.0-test", "26.02.0-test.1"},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			shorter, longer := tc.parse(tc.shorter), tc.parse(tc.longer)
-//
-// 			assert.True(t, shorter.LessThan(longer), "the shorter pre-release prefix must be less than the longer one")
-// 			assert.False(t, shorter.AtLeast(longer), "the shorter pre-release prefix must not be at least the longer")
-// 		})
-// 	}
-// }
+// TestCompareInternal_ShorterPreReleasePrefixIsLower pins that a shorter pre-release prefix is lower
+// than a longer one.
+func TestCompareInternal_ShorterPreReleasePrefixIsLower(t *testing.T) {
+	tests := []struct {
+		name    string
+		parse   func(string) *Version
+		shorter string
+		longer  string
+	}{
+		{"alpha below alpha.1", MustParseSemantic, "1.0.0-alpha", "1.0.0-alpha.1"},
+		{"rc.1 below rc.1.1", MustParseSemantic, "1.0.0-rc.1", "1.0.0-rc.1.1"},
+		{"date pre-release prefix", MustParseDate, "26.02.0-test", "26.02.0-test.1"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			shorter, longer := tc.parse(tc.shorter), tc.parse(tc.longer)
+
+			assert.True(t, shorter.LessThan(longer), "the shorter pre-release prefix must be less than the longer one")
+			assert.False(t, shorter.AtLeast(longer), "the shorter pre-release prefix must not be at least the longer")
+		})
+	}
+}
