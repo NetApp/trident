@@ -53,13 +53,11 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 		return errors.InvalidInputError("nil publishInfo")
 	}
 
-	protocol := publishInfo.GetStorageProtocol()
-	targetPath := publishInfo.GlobalMount
 	fields := LogFields{
 		"Method":     "Attach",
 		"Type":       "Node_Core",
 		"Volume":     volumeID,
-		"TargetPath": targetPath,
+		"TargetPath": publishInfo.GlobalMount,
 	}
 	Logc(ctx).WithFields(fields).Debug(">>>> Attach")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< Attach")
@@ -72,6 +70,15 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 		return err
 	}
 	defer release()
+
+	return c.attach(ctx, volumeID, req)
+}
+
+// attach stages a volume on the host. The caller must hold the volume lock.
+func (c *Core) attach(ctx context.Context, volumeID string, req AttachRequest) (err error) {
+	publishInfo := req.PublishInfo
+	protocol := publishInfo.GetStorageProtocol()
+	targetPath := publishInfo.GlobalMount
 
 	locker, err := c.nodeHelper.LockFor(ctx, volumeID, c.hostName, publishInfo)
 	if err != nil {

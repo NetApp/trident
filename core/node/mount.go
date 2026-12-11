@@ -21,11 +21,13 @@ import (
 const snswAlreadyPublishedElsewhereMsg = "volume uses SINGLE_NODE_SINGLE_WRITER access mode and is already mounted at a different target path"
 
 // MountRequest holds volume-specific publish options (CSI NodePublishVolume).
+// Restage, if set, stages a volume that has no tracking info but is still published to this node; see restage.
 type MountRequest struct {
 	TargetPath             string
 	ReadOnly               bool
 	Secrets                map[string]string
 	SingleNodeSingleWriter bool
+	Restage                *AttachRequest
 }
 
 func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) error {
@@ -56,6 +58,9 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 	defer release()
 
 	trackingInfo, err := c.nodeHelper.ReadTrackingInfo(ctx, volumeID)
+	if errors.IsNotFoundError(err) && req.Restage != nil && req.Restage.PublishInfo != nil {
+		trackingInfo, err = c.restage(ctx, volumeID, *req.Restage)
+	}
 	if err != nil {
 		if errors.IsNotFoundError(err) {
 			return errors.PreconditionError("volume %s is not staged: %v", volumeID, err)
@@ -102,6 +107,32 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 	default:
 		return errors.PreconditionError("unknown storage protocol")
 	}
+}
+
+// restage stages a volume whose tracking info is gone while the controller still publishes it to this node.
+// Stale publication cleanup force-detaches volumes that kubelet still considers staged, and kubelet never repeats
+// NodeStageVolume for those: when such a volume is published here again, only its publish can stage it.
+// The caller must hold the volume lock.
+func (c *Core) restage(ctx context.Context, volumeID string, req AttachRequest) (*models.VolumeTrackingInfo, error) {
+	publications, err := c.discoverDesiredPublicationState(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("volume %s has no tracking info and its publication could not be checked; %w",
+			volumeID, err)
+	}
+	if _, ok := publications[volumeID]; !ok {
+		return nil, errors.NotFoundError("volume %s has no tracking info and no publication on this node", volumeID)
+	}
+
+	Logc(ctx).WithField("volumeID", volumeID).Info("Staging a published volume that has no tracking info.")
+	if err = c.attach(ctx, volumeID, req); err != nil {
+		// Attach leaves tracking info even when it fails; remove it so the next publish stages the volume again.
+		// The request context may be what failed the attach, so the rollback must not depend on it.
+		if detachErr := c.detach(context.WithoutCancel(ctx), volumeID, false); detachErr != nil {
+			Logc(ctx).WithField("volumeID", volumeID).WithError(detachErr).Error("Failed to roll back the stage.")
+		}
+		return nil, err
+	}
+	return c.nodeHelper.ReadTrackingInfo(ctx, volumeID)
 }
 
 func (c *Core) mountNFSVolume(
