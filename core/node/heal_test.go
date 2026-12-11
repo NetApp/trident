@@ -456,7 +456,7 @@ func TestDiscoverDesiredPublicationState_ControllerError(t *testing.T) {
 		Return(nil, errors.New("controller boom"))
 
 	_, err := core.discoverDesiredPublicationState(context.Background())
-	require.Error(t, err)
+	assert.ErrorContains(t, err, "controller boom")
 }
 
 func TestDiscoverDesiredPublicationState_Success(t *testing.T) {
@@ -479,7 +479,7 @@ func TestDiscoverActualPublicationState_NonNotFoundErrorPropagates(t *testing.T)
 	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).Return(nil, errors.New("disk boom"))
 
 	_, err := core.discoverActualPublicationState(context.Background())
-	require.Error(t, err)
+	assert.ErrorContains(t, err, "disk boom")
 }
 
 func TestDiscoverActualPublicationState_NotFoundTolerated(t *testing.T) {
