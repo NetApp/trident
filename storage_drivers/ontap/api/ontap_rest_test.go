@@ -12610,7 +12610,6 @@ func TestOntapREST_StorageUnitSnapshotList(t *testing.T) {
 			assertErr: assert.NoError,
 			mockFunction: mockPaginatedResponse(firstPageNoCount,
 				mockJSONResponse(http.StatusOK, getStorageUnitSnapshotResponse("snap2"))),
-			// NumRecords is not asserted: a first page without num_records is counted as 0 (suspected product bug).
 			expectedNames: []string{"snap1", "snap2"},
 		},
 		{
@@ -13058,7 +13057,6 @@ func TestOntapREST_ExportRuleList_Pagination(t *testing.T) {
 			assertErr:       assert.NoError,
 			pages:           []any{rulePage("a", nextLink, nil), rulePage("b", nil, new(int64(1)))},
 			expectedMatches: []string{"a", "b"},
-			// NumRecords is not asserted: a first page without num_records is counted as 0 (suspected product bug).
 		},
 		{
 			name:            "NextPageWithoutCount",
@@ -13754,41 +13752,35 @@ func TestRestClient_VolumeOperations_UnexpectedResponse(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: renameVolumeByNameAndStyle checks volume == nil twice, so a volume without a UUID is dereferenced.
-// Expected: an error 'could not find volume uuid', as every other volume change checks volume.UUID == nil.
-// Today: a nil pointer dereference panic on *volume.UUID.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestRestClient_RenameVolume_SuspectedBug_MissingUUIDIsAnError(t *testing.T) {
-// 	rs := newRESTRouteServer(t, []restRoute{{
-// 		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
-// 	}})
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		err = rs.renameVolumeByNameAndStyle(ctx, "vol1", "vol1-renamed", models.VolumeStyleFlexvol)
-// 	}, "a volume without a UUID must not panic")
-// 	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
-// }
+// TestRestClient_RenameVolume_MissingUUIDIsAnError pins that renaming a volume
+// whose REST record omits its UUID returns an error without panicking.
+func TestRestClient_RenameVolume_MissingUUIDIsAnError(t *testing.T) {
+	rs := newRESTRouteServer(t, []restRoute{{
+		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
+	}})
 
-// SUSPECTED BUG: setVolumeQosPolicyGroupNameByNameAndStyle checks volume == nil twice, missing the UUID check.
-// Expected: an error 'could not find volume uuid', as every other volume change checks volume.UUID == nil.
-// Today: a nil pointer dereference panic on *volume.UUID.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestRestClient_SetVolumeQosPolicyGroupName_SuspectedBug_MissingUUIDIsAnError(t *testing.T) {
-// 	rs := newRESTRouteServer(t, []restRoute{{
-// 		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
-// 	}})
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		err = rs.setVolumeQosPolicyGroupNameByNameAndStyle(ctx, "vol1", QosPolicyGroup{
-// 			Name: "gold", Kind: QosPolicyGroupKind,
-// 		}, models.VolumeStyleFlexvol)
-// 	}, "a volume without a UUID must not panic")
-// 	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
-// }
+	var err error
+	assert.NotPanics(t, func() {
+		err = rs.renameVolumeByNameAndStyle(ctx, "vol1", "vol1-renamed", models.VolumeStyleFlexvol)
+	}, "a volume without a UUID must not panic")
+	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
+}
+
+// TestRestClient_SetVolumeQosPolicyGroupName_MissingUUIDIsAnError pins that setting
+// a QoS policy group on a volume whose REST record omits its UUID returns an error without panicking.
+func TestRestClient_SetVolumeQosPolicyGroupName_MissingUUIDIsAnError(t *testing.T) {
+	rs := newRESTRouteServer(t, []restRoute{{
+		http.MethodGet, "/api/storage/volumes", http.StatusOK, restVolumeRecords(map[string]any{"name": "vol1"}),
+	}})
+
+	var err error
+	assert.NotPanics(t, func() {
+		err = rs.setVolumeQosPolicyGroupNameByNameAndStyle(ctx, "vol1", QosPolicyGroup{
+			Name: "gold", Kind: QosPolicyGroupKind,
+		}, models.VolumeStyleFlexvol)
+	}, "a volume without a UUID must not panic")
+	assert.ErrorContains(t, err, "could not find volume uuid with name vol1", "a missing UUID must be an error")
+}
 
 // newRESTPagedServer starts an httptest server that answers every collection GET with three pages of one record
 // each, following the next links ONTAP sends. The first page omits num_records unless firstPageCounted is set, and
@@ -13944,8 +13936,7 @@ var restPagedCalls = map[string]restPagedCall{
 }
 
 // TestRestClient_PaginatedLists pins that every paginated list follows next links over three pages, keeps every
-// record, sums num_records over the pages, and returns the error of a failed later page. A first page without
-// num_records is counted as 0 (suspected product bug), so the sum is only pinned for pages that all carry it.
+// record, sums num_records over the pages, and returns the error of a failed later page.
 func TestRestClient_PaginatedLists(t *testing.T) {
 	for name, call := range restPagedCalls {
 		t.Run(name+" collects all pages", func(t *testing.T) {
@@ -14269,20 +14260,90 @@ func TestRestClient_LunOperations_AmbiguousName(t *testing.T) {
 	})
 }
 
-// SUSPECTED BUG: LunGetByName returns no LUN and no error when the name matches more than one LUN.
-// Expected: an error naming the ambiguity, as getVolumeByNameAndStyle does for volumes.
-// Today: (nil, nil): it returns the nil err from LunList, so callers report the LUN as missing.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestRestClient_LunGetByName_SuspectedBug_AmbiguousNameIsAnError(t *testing.T) {
-// 	rs := newRESTRouteServer(t, []restRoute{restAmbiguousLunLookup})
-//
-// 	lun, err := rs.LunGetByName(ctx, "/vol/vol1/lun0", []string{"name"})
-//
-// 	assert.Error(t, err, "an ambiguous LUN name must be an error")
-// 	assert.False(t, errors.IsNotFoundError(err), "an ambiguous LUN name must not look like a missing LUN")
-// 	assert.Nil(t, lun, "no LUN may be returned for an ambiguous name")
-// }
+// TestRestClient_LunGetByName_AmbiguousNameIsAnError pins that LunGetByName returns
+// an ambiguity error rather than (nil, nil) when multiple LUNs match the name.
+func TestRestClient_LunGetByName_AmbiguousNameIsAnError(t *testing.T) {
+	rs := newRESTRouteServer(t, []restRoute{restAmbiguousLunLookup})
+
+	lun, err := rs.LunGetByName(ctx, "/vol/vol1/lun0", []string{"name"})
+
+	assert.Error(t, err, "an ambiguous LUN name must be an error")
+	assert.False(t, errors.IsNotFoundError(err), "an ambiguous LUN name must not look like a missing LUN")
+	assert.Nil(t, lun, "no LUN may be returned for an ambiguous name")
+}
+
+// TestRestClient_LunGetByName_SingleRecordCountWithEmptyRecords pins that a malformed response
+// reporting num_records == 1 with an empty records slice returns a distinct error rather than
+// claiming multiple matching LUNs were found.
+func TestRestClient_LunGetByName_SingleRecordCountWithEmptyRecords(t *testing.T) {
+	rs := newRESTRouteServer(t, []restRoute{{
+		http.MethodGet, "/api/storage/luns", http.StatusOK,
+		map[string]any{"num_records": 1, "records": []any{}},
+	}})
+
+	lun, err := rs.LunGetByName(ctx, "/vol/vol1/lun0", []string{"name"})
+
+	assert.ErrorContains(t, err, "response reported 1 record but returned none")
+	assert.False(t, errors.IsNotFoundError(err))
+	assert.Nil(t, lun)
+}
+
+// TestRestClient_ExportRuleDestroy_NotFoundAndErrors pins that ExportRuleDestroy treats
+// ENTRY_DOESNT_EXIST as idempotent success and returns real or malformed ONTAP REST errors.
+func TestRestClient_ExportRuleDestroy_NotFoundAndErrors(t *testing.T) {
+	policyRoute := restRoute{
+		http.MethodGet, "/api/protocols/nfs/export-policies", http.StatusOK,
+		map[string]any{
+			"num_records": 1,
+			"records":     []any{map[string]any{"id": 1, "name": "policy1"}},
+		},
+	}
+
+	tests := []struct {
+		name      string
+		deleteRsp restRoute
+		wantErr   string
+	}{
+		{
+			name: "entry does not exist is idempotent",
+			deleteRsp: restRoute{
+				http.MethodDelete, "/api/protocols/nfs/export-policies/1/rules/3", http.StatusNotFound,
+				map[string]any{"error": map[string]any{"code": ENTRY_DOESNT_EXIST, "message": "entry doesn't exist"}},
+			},
+		},
+		{
+			name: "other REST error returns message",
+			deleteRsp: restRoute{
+				http.MethodDelete, "/api/protocols/nfs/export-policies/1/rules/3", http.StatusInternalServerError,
+				map[string]any{"error": map[string]any{"code": "999999", "message": "policy is locked"}},
+			},
+			wantErr: "policy is locked",
+		},
+		{
+			name: "malformed REST error without code is not swallowed",
+			deleteRsp: restRoute{
+				http.MethodDelete, "/api/protocols/nfs/export-policies/1/rules/3", http.StatusInternalServerError,
+				map[string]any{"error": map[string]any{}},
+			},
+			wantErr: "500",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rs := newRESTRouteServer(t, []restRoute{policyRoute, tt.deleteRsp})
+
+			ok, err := rs.ExportRuleDestroy(ctx, "policy1", 3)
+
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				assert.Nil(t, ok)
+			} else {
+				assert.ErrorContains(t, err, tt.wantErr)
+			}
+		})
+	}
+}
 
 // TestRestClient_LunAttributesAndComment pins that a LUN without a comment is an error and that an attribute
 // recorded without a value reads as empty.

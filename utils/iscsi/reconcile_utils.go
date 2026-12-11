@@ -6,7 +6,9 @@ package iscsi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -231,7 +233,7 @@ func (h *IscsiReconcileHelper) GetISCSIHostSessionMapForTarget(ctx context.Conte
 					"error":         err,
 					"rawDevicePath": devicePath,
 				}).Error("Could not read device path.")
-				return hostSessionMap
+				continue
 			} else {
 				for _, deviceDir := range deviceDirs {
 
@@ -295,8 +297,11 @@ func (h *IscsiReconcileHelper) GetDevicesForLUN(paths []string) ([]string, error
 			return nil, err
 		}
 		list, err := dirFd.Readdir(1)
-		dirFd.Close()
+		_ = dirFd.Close()
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				continue
+			}
 			return nil, err
 		}
 		if 0 == len(list) {

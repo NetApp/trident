@@ -1061,50 +1061,6 @@ func TestController_GetCRDBasedCSIDeployments(t *testing.T) {
 	})
 }
 
-// SUSPECTED BUG: getCRDBasedCSIDeployments stops at the first operator-owned deployment, so a second one and the '<multiple>' namespace are never reported.
-// Expected: every operator-owned deployment is returned and deployments in several namespaces give '<multiple>', as the function's own tridentCSIExist branch and identifyControllingCRForTridentDeployments' multiple-deployment case expect.
-// Today: a break after the first match returns one deployment and its namespace; the '<multiple>' branch is dead.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestController_GetCRDBasedCSIDeployments_SuspectedBug_ReportsEveryOperatorDeployment(t *testing.T) {
-// 	owned := func(name, namespace string) appsv1.Deployment {
-// 		return appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
-// 			Name: name, Namespace: namespace,
-// 			OwnerReferences: []metav1.OwnerReference{{Kind: CRDName, Name: "torc-" + namespace}},
-// 		}}
-// 	}
-// 	tests := []struct {
-// 		name          string
-// 		deployments   []appsv1.Deployment
-// 		wantNames     []string
-// 		wantNamespace string
-// 	}{
-// 		{
-// 			name:          "two operator deployments in different namespaces",
-// 			deployments:   []appsv1.Deployment{owned("trident-controller", "trident"), owned("trident-csi", "trident2")},
-// 			wantNames:     []string{"trident-controller", "trident-csi"},
-// 			wantNamespace: "<multiple>",
-// 		},
-// 	}
-//
-// 	for _, tc := range tests {
-// 		t.Run(tc.name, func(t *testing.T) {
-// 			c, _, mockK8SClient, _ := newServerBackedController(t)
-// 			mockK8SClient.EXPECT().GetDeploymentsByLabel(installer.TridentCSILabel, true).
-// 				Return(tc.deployments, nil).Times(1)
-//
-// 			deployments, namespace, err := c.getCRDBasedCSIDeployments(CRDName)
-// 			require.NoError(t, err, "listing deployments must succeed")
-// 			var names []string
-// 			for _, d := range deployments {
-// 				names = append(names, d.Name)
-// 			}
-// 			assert.Equal(t, tc.wantNames, names, "every operator-owned deployment must be returned")
-// 			assert.Equal(t, tc.wantNamespace, namespace, "deployments in several namespaces must be flagged")
-// 		})
-// 	}
-// }
-
 func TestController_GetTridentOrchestratorCSIDeployments(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

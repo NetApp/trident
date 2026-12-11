@@ -2824,17 +2824,24 @@ func TestExportRuleDestroy(t *testing.T) {
 	// case 1: Export rule delete positive test
 	rsi.EXPECT().ExportRuleDestroy(ctx, "fake-policy", 1).Return(&nas.ExportRuleDeleteOK{}, nil)
 	err := oapi.ExportRuleDestroy(ctx, "fake-policy", 1)
-	assert.NoError(t, err, "error returned while deleting a export rule")
+	assert.NoError(t, err, "error returned while deleting an export rule")
 
-	// case 2: Export rule delete returned response nil
+	// case 2: Export rule already absent (RestClient returns nil, nil on ENTRY_DOESNT_EXIST) is idempotent
 	rsi.EXPECT().ExportRuleDestroy(ctx, "fake-policy", 1).Return(nil, nil)
 	err = oapi.ExportRuleDestroy(ctx, "fake-policy", 1)
-	assert.Error(t, err, "no error returned while deleting a export rule")
+	assert.NoError(t, err, "destroying a missing export rule must be idempotent")
 
-	// case 3: Export rule delete negative test
-	rsi.EXPECT().ExportRuleDestroy(ctx, "fake-policy", 1).Return(nil, errors.New("failed to get export rule"))
+	// case 3: Export rule delete negative test with nil response returns wrapped error
+	rootErr := stderrors.New("failed to delete export rule")
+	rsi.EXPECT().ExportRuleDestroy(ctx, "fake-policy", 1).Return(nil, rootErr)
 	err = oapi.ExportRuleDestroy(ctx, "fake-policy", 1)
-	assert.Error(t, err, "no error returned while deleting a export rule")
+	assert.ErrorIs(t, err, rootErr, "delete error must be wrapped and returned")
+	assert.ErrorContains(t, err, "error deleting export rule on policy fake-policy at index 1")
+
+	// case 4: Export rule delete negative test with non-nil response still returns wrapped error
+	rsi.EXPECT().ExportRuleDestroy(ctx, "fake-policy", 1).Return(&nas.ExportRuleDeleteOK{}, rootErr)
+	err = oapi.ExportRuleDestroy(ctx, "fake-policy", 1)
+	assert.ErrorIs(t, err, rootErr, "delete error must not be swallowed when response is non-nil")
 }
 
 func TestVolumeModifyExportPolicy(t *testing.T) {
@@ -8419,35 +8426,32 @@ func TestOntapAPIREST_TerminateAndIsREST(t *testing.T) {
 	assert.True(t, oapi.IsREST(), "the REST abstraction must report REST")
 }
 
-// SUSPECTED BUG: VolumeListByAttrs dereferences a nil REST response after logging that no volume was found.
-// Expected: no volumes and no error; RestClient.VolumeListByAttrs returns (nil, nil) for an empty result.
-// Today: a nil pointer dereference panic on volumesResponse.Payload, which crashes the caller.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestOntapAPIREST_VolumeListByAttrs_SuspectedBug_NilResponseReturnsNoVolumes(t *testing.T) {
-// 	tests := []struct {
-// 		name  string
-// 		attrs *api.Volume
-// 	}{
-// 		{name: "named volume", attrs: &api.Volume{Name: "vol1"}},
-// 		{name: "any volume", attrs: &api.Volume{}},
-// 	}
-//
-// 	for _, tt := range tests {
-// 		t.Run(tt.name, func(t *testing.T) {
-// 			oapi, rsi := newMockOntapAPIREST(t)
-// 			rsi.EXPECT().VolumeListByAttrs(ctx, tt.attrs, restVolumeListByAttrsFields).Return(nil, nil).Times(1)
-//
-// 			var volumes api.Volumes
-// 			var err error
-// 			assert.NotPanics(t, func() {
-// 				volumes, err = oapi.VolumeListByAttrs(ctx, tt.attrs)
-// 			}, "a nil REST response must not panic")
-// 			assert.NoError(t, err, "a nil REST response means no matching volumes")
-// 			assert.Empty(t, volumes, "a nil REST response must list no volumes")
-// 		})
-// 	}
-// }
+// TestOntapAPIREST_VolumeListByAttrs_NilResponseReturnsNoVolumes pins that a nil REST
+// response returns an empty volume list without panicking.
+func TestOntapAPIREST_VolumeListByAttrs_NilResponseReturnsNoVolumes(t *testing.T) {
+	tests := []struct {
+		name  string
+		attrs *api.Volume
+	}{
+		{name: "named volume", attrs: &api.Volume{Name: "vol1"}},
+		{name: "any volume", attrs: &api.Volume{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oapi, rsi := newMockOntapAPIREST(t)
+			rsi.EXPECT().VolumeListByAttrs(ctx, tt.attrs, restVolumeListByAttrsFields).Return(nil, nil).Times(1)
+
+			var volumes api.Volumes
+			var err error
+			assert.NotPanics(t, func() {
+				volumes, err = oapi.VolumeListByAttrs(ctx, tt.attrs)
+			}, "a nil REST response must not panic")
+			assert.NoError(t, err, "a nil REST response means no matching volumes")
+			assert.Empty(t, volumes, "a nil REST response must list no volumes")
+		})
+	}
+}
 
 // TestOntapAPIREST_FlexgroupCreate_InvalidSize pins that both FlexGroup create paths reject a size that is not a
 // positive byte count before anything is created.

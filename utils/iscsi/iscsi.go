@@ -2091,7 +2091,7 @@ func (client *Client) SafeToLogOut(ctx context.Context, hostNumber, sessionNumbe
 			"path":  targetPath,
 			"error": err,
 		}).Warn("Failed to read dir")
-		return true
+		return false
 	}
 
 	// The existence of any directories here indicate devices that
@@ -3697,9 +3697,9 @@ func (client *Client) discoverHostSessionMapByTargetAndInPortals(
 	defer Logc(ctx).WithFields(fields).Debug("<<<< iscsi.discoverHostSessionMapByTargetAndInPortals")
 
 	// Build a portal set.
-	portalSet := make(map[string]struct{})
+	portalSet := make(map[string]struct{}, len(inPortals))
 	for _, portal := range inPortals {
-		portalSet[portal] = struct{}{}
+		portalSet[network.ParseHostportIP(portal)] = struct{}{}
 	}
 
 	// Initialize the device and host session maps.
@@ -3802,7 +3802,7 @@ func (client *Client) discoverHostSessionMapByTargetAndInPortals(
 
 				// If even a single iscsi_connection has a relevant portal IP, we
 				// need to initiate precise LUN scans on that corresponding host.
-				address := strings.TrimSpace(string(contents))
+				address := network.ParseHostportIP(strings.TrimSpace(string(contents)))
 				if _, ok := portalSet[address]; ok {
 					Logc(ctx).WithFields(LogFields{
 						"session": sessionName,

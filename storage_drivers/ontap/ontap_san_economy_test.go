@@ -21,6 +21,7 @@ import (
 	tridentconfig "github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
 	mockapi "github.com/netapp/trident/mocks/mock_storage_drivers/mock_ontap"
+	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/storage"
 	sa "github.com/netapp/trident/storage_attribute"
@@ -7344,4 +7345,62 @@ func TestSANEconomyStorageDriver_cloneLUNFromSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOntapSanEconomyVolumeDestroy_DockerRemovesSCSIDevice pins that SAN-economy Destroy in Docker
+// context sets SANType to iSCSI so RemoveSCSIDeviceByPublishInfo removes the host SCSI device before
+// LUN deletion.
+func TestOntapSanEconomyVolumeDestroy_DockerRemovesSCSIDevice(t *testing.T) {
+	const (
+		targetIQN = "iqn.1992-08.com.netapp:sn.9012:vs.1"
+		lunNumber = 123
+	)
+	mockCtrl := gomock.NewController(t)
+	mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
+	prevReconcile := iscsi.IscsiUtils
+	t.Cleanup(func() { iscsi.IscsiUtils = prevReconcile })
+	iscsi.IscsiUtils = mockReconcile
+
+	mockAPI, d := newMockOntapSanEcoDriver(t)
+	mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
+	d.iscsi = mockISCSI
+	d.Config.DriverContext = tridentconfig.ContextDocker
+	d.helper = NewTestLUNHelper("storagePrefix_", tridentconfig.ContextDocker)
+
+	volConfig := &storage.VolumeConfig{
+		InternalName: "storagePrefix_vol1",
+		Size:         "1g",
+		Encryption:   "false",
+		FileSystem:   "xfs",
+	}
+	luns := []api.Lun{
+		{Size: "1073741824", Name: "lun_storagePrefix_vol1", VolumeName: "volumeName"},
+	}
+	mainLun := luns[0]
+	flexVol := &api.Volume{Name: "flexvol", Size: "2147483648", Comment: "flexvol"}
+	hostSessions := map[int]int{3: 7}
+	device := &models.ScsiDeviceInfo{MultipathDevice: "dm-3"}
+	publishMatcher := gomock.Cond(func(info *models.VolumePublishInfo) bool {
+		return info.SANType == sa.ISCSI &&
+			info.IscsiTargetIQN == targetIQN &&
+			info.IscsiLunNumber == lunNumber
+	})
+
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Return(luns, nil).Times(1)
+	mockAPI.EXPECT().IscsiNodeGetNameRequest(ctx).Return(targetIQN, nil).Times(1)
+	mockAPI.EXPECT().IscsiInterfaceGet(ctx, "SVM1").Return([]string{"10.0.0.1"}, nil).Times(1)
+	mockAPI.EXPECT().LunMapInfo(ctx, "", gomock.Any()).Return(lunNumber, nil).Times(1)
+	gomock.InOrder(
+		mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, targetIQN).Return(hostSessions).Times(1),
+		mockISCSI.EXPECT().GetDeviceInfoForLUN(ctx, hostSessions, lunNumber, targetIQN, false).
+			Return(device, nil).Times(1),
+		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, publishMatcher, nil, true, false).
+			Return("", nil).Times(1),
+	)
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Return([]api.Lun{}, nil).Times(1)
+	expectDestroyEconomyMainLUNDelete(mockAPI, "volumeName", &mainLun, flexVol)
+
+	err := d.Destroy(ctx, volConfig)
+
+	assert.NoError(t, err, "SAN-economy Destroy in Docker context must remove the SCSI device and succeed")
 }

@@ -297,24 +297,21 @@ func TestIscsiReconcileHelper_GetISCSIHostSessionMapForTarget_SkipsUnusableEntri
 		"an unreadable iscsi_host directory must yield no sessions")
 }
 
-// SUSPECTED BUG: GetISCSIHostSessionMapForTarget returns early when one host's device dir is unreadable.
-// Expected: skip that host and keep scanning, as the scsi_host twins do with continue.
-// Today: the hosts after it are dropped, so detach sees no sessions and skips logout.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestGetISCSIHostSessionMapForTarget_SuspectedBug_UnreadableHostDoesNotHideOthers(t *testing.T) {
-// 	const target = "iqn.1992-08.com.netapp:sn.any:vs.01"
-// 	fs := afero.NewMemMapFs()
-// 	// host2 is being torn down: its directory exists but its device directory is gone.
-// 	require.NoError(t, fs.MkdirAll(filepath.Join("/sys/class/iscsi_host", "host2"), 0o755),
-// 		"creating the departing host must succeed")
-// 	writeSysfsFile(t, fs, iscsiHostSessionTargetPath("host3", "session4"), target)
-//
-// 	got := NewReconcileUtilsDetailed("", nil, afero.Afero{Fs: fs}).
-// 		GetISCSIHostSessionMapForTarget(context.Background(), target)
-//
-// 	assert.Equal(t, map[int]int{3: 4}, got, "a host listed after an unreadable one must still be returned")
-// }
+// TestGetISCSIHostSessionMapForTarget_UnreadableHostDoesNotHideOthers pins that an
+// unreadable host device directory is skipped so sessions on subsequent hosts are still returned.
+func TestGetISCSIHostSessionMapForTarget_UnreadableHostDoesNotHideOthers(t *testing.T) {
+	const target = "iqn.1992-08.com.netapp:sn.any:vs.01"
+	fs := afero.NewMemMapFs()
+	// host2 is being torn down: its directory exists but its device directory is gone.
+	require.NoError(t, fs.MkdirAll(filepath.Join("/sys/class/iscsi_host", "host2"), 0o755),
+		"creating the departing host must succeed")
+	writeSysfsFile(t, fs, iscsiHostSessionTargetPath("host3", "session4"), target)
+
+	got := NewReconcileUtilsDetailed("", nil, afero.Afero{Fs: fs}).
+		GetISCSIHostSessionMapForTarget(context.Background(), target)
+
+	assert.Equal(t, map[int]int{3: 4}, got, "a host listed after an unreadable one must still be returned")
+}
 
 // TestIscsiReconcileHelper_GetDevicesForLUN_UnlistableBlockEntryFails pins that a block entry that
 // cannot be listed fails the lookup instead of reporting the LUN as having no devices.
@@ -331,21 +328,18 @@ func TestIscsiReconcileHelper_GetDevicesForLUN_UnlistableBlockEntryFails(t *test
 	assert.Nil(t, got, "no devices may be reported on error")
 }
 
-// SUSPECTED BUG: GetDevicesForLUN fails with io.EOF when a LUN's block directory is empty.
-// Expected: skip the LUN path (the len(list) == 0 check intends this); Readdir(1) returns io.EOF when empty.
-// Today: the lookup fails, so waitUntilMultipathDevicePresent stops waiting with an EOF error.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestIscsiReconcileHelper_GetDevicesForLUN_SuspectedBug_EmptyBlockDirHasNoDevices(t *testing.T) {
-// 	const emptyLUN, foundLUN = "/sys/lun-empty", "/sys/lun-found"
-// 	fs := afero.NewMemMapFs()
-// 	require.NoError(t, fs.MkdirAll(emptyLUN+"/block", 0o755), "creating the empty block dir must succeed")
-// 	require.NoError(t, fs.MkdirAll(foundLUN+"/block/sdc", 0o755), "creating the found block dir must succeed")
-// 	osFs := afero.Afero{Fs: fs}
-// 	helper := NewReconcileUtilsDetailed("", osutils.NewDetailed(nil, osFs), osFs)
-//
-// 	got, err := helper.GetDevicesForLUN([]string{emptyLUN, foundLUN})
-//
-// 	assert.NoError(t, err, "an empty block directory must not fail the lookup")
-// 	assert.Equal(t, []string{"sdc"}, got, "only the LUN paths with a disk may contribute devices")
-// }
+// TestIscsiReconcileHelper_GetDevicesForLUN_EmptyBlockDirHasNoDevices pins that an
+// empty LUN block directory is skipped rather than failing the lookup with io.EOF.
+func TestIscsiReconcileHelper_GetDevicesForLUN_EmptyBlockDirHasNoDevices(t *testing.T) {
+	const emptyLUN, foundLUN = "/sys/lun-empty", "/sys/lun-found"
+	fs := afero.NewMemMapFs()
+	require.NoError(t, fs.MkdirAll(emptyLUN+"/block", 0o755), "creating the empty block dir must succeed")
+	require.NoError(t, fs.MkdirAll(foundLUN+"/block/sdc", 0o755), "creating the found block dir must succeed")
+	osFs := afero.Afero{Fs: fs}
+	helper := NewReconcileUtilsDetailed("", osutils.NewDetailed(nil, osFs), osFs)
+
+	got, err := helper.GetDevicesForLUN([]string{emptyLUN, foundLUN})
+
+	assert.NoError(t, err, "an empty block directory must not fail the lookup")
+	assert.Equal(t, []string{"sdc"}, got, "only the LUN paths with a disk may contribute devices")
+}

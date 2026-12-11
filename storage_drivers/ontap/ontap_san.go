@@ -1070,6 +1070,7 @@ func (d *SANStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volum
 				}
 				publishInfo := models.VolumePublishInfo{
 					DevicePath: "",
+					SANType:    sa.ISCSI,
 					VolumeAccessInfo: models.VolumeAccessInfo{
 						IscsiAccessInfo: models.IscsiAccessInfo{
 							IscsiTargetIQN: iSCSINodeName,

@@ -3591,46 +3591,44 @@ func TestSANStorageDriverDestroy_DockerContext(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: Destroy in Docker context builds its publish info without SANType.
-// Expected: SANType is iSCSI, so RemoveSCSIDeviceByPublishInfo removes the device before the logout.
-// Today: RemoveSCSIDeviceByPublishInfo matches neither iSCSI nor FCP and returns without removing anything.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestSANStorageDriverDestroy_SuspectedBug_DockerRemovesSCSIDevice(t *testing.T) {
-// 	const volumeIQN = "iqn.2010-01.com.solidfire:vol1"
-// 	ctx := context.Background()
-// 	responses := map[string][]string{
-// 		"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"))},
-// 		"DeleteVolume":          {sfResult(`{}`)},
-// 		"PurgeDeletedVolume":    {sfResult(`{}`)},
-// 	}
-// 	mockCtrl := gomock.NewController(t)
-// 	mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
-// 	previousUtils := iscsi.IscsiUtils
-// 	t.Cleanup(func() { iscsi.IscsiUtils = previousUtils })
-// 	iscsi.IscsiUtils = mockReconcile
-//
-// 	d, _ := newTestSolidfireSANDriverWithServer(t, responses)
-// 	mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
-// 	d.iscsi = mockISCSI
-// 	d.Config.DriverContext = tridentconfig.ContextDocker
-// 	hostSessions := map[int]int{3: 7}
-// 	device := &models.ScsiDeviceInfo{MultipathDevice: "dm-3"}
-// 	forVolumeIQN := gomock.Cond(func(info *models.VolumePublishInfo) bool {
-// 		return info.IscsiTargetIQN == volumeIQN
-// 	})
-// 	gomock.InOrder(
-// 		mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, volumeIQN).Return(hostSessions).Times(1),
-// 		mockISCSI.EXPECT().GetDeviceInfoForLUN(ctx, hostSessions, 0, volumeIQN, false).Return(device, nil).Times(1),
-// 		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, forVolumeIQN, nil, true, false).
-// 			Return("", nil).Times(1),
-// 		mockISCSI.EXPECT().Logout(ctx, volumeIQN, d.Client.SVIP).Return(nil).Times(1),
-// 	)
-//
-// 	err := d.Destroy(ctx, &storage.VolumeConfig{InternalName: "vol1"})
-//
-// 	assert.NoError(t, err, "Destroy must succeed")
-// }
+// TestSANStorageDriverDestroy_DockerRemovesSCSIDevice pins that Destroy in Docker
+// context sets SANType to iSCSI so RemoveSCSIDeviceByPublishInfo removes the host SCSI device
+// before logging out.
+func TestSANStorageDriverDestroy_DockerRemovesSCSIDevice(t *testing.T) {
+	const volumeIQN = "iqn.2010-01.com.solidfire:vol1"
+	ctx := context.Background()
+	responses := map[string][]string{
+		"ListVolumesForAccount": {sfVolumesResult(t, sfTestVolume(10, "vol1"))},
+		"DeleteVolume":          {sfResult(`{}`)},
+		"PurgeDeletedVolume":    {sfResult(`{}`)},
+	}
+	mockCtrl := gomock.NewController(t)
+	mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
+	previousUtils := iscsi.IscsiUtils
+	t.Cleanup(func() { iscsi.IscsiUtils = previousUtils })
+	iscsi.IscsiUtils = mockReconcile
+
+	d, _ := newTestSolidfireSANDriverWithServer(t, responses)
+	mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
+	d.iscsi = mockISCSI
+	d.Config.DriverContext = tridentconfig.ContextDocker
+	hostSessions := map[int]int{3: 7}
+	device := &models.ScsiDeviceInfo{MultipathDevice: "dm-3"}
+	forVolumeIQN := gomock.Cond(func(info *models.VolumePublishInfo) bool {
+		return info.SANType == sa.ISCSI && info.IscsiTargetIQN == volumeIQN
+	})
+	gomock.InOrder(
+		mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, volumeIQN).Return(hostSessions).Times(1),
+		mockISCSI.EXPECT().GetDeviceInfoForLUN(ctx, hostSessions, 0, volumeIQN, false).Return(device, nil).Times(1),
+		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, forVolumeIQN, nil, true, false).
+			Return("", nil).Times(1),
+		mockISCSI.EXPECT().Logout(ctx, volumeIQN, d.Client.SVIP).Return(nil).Times(1),
+	)
+
+	err := d.Destroy(ctx, &storage.VolumeConfig{InternalName: "vol1"})
+
+	assert.NoError(t, err, "Destroy must succeed")
+}
 
 // TestSANStorageDriverPublish pins the iSCSI publish info (portal, IQN, interface, CHAP, fstype and
 // nouuid for xfs) that Publish fills in, and the product error when the volume or account lookup fails.

@@ -1096,7 +1096,7 @@ func (c *RestClient) renameVolumeByNameAndStyle(ctx context.Context, volumeName,
 	if volume == nil {
 		return fmt.Errorf("could not find volume with name %v", volumeName)
 	}
-	if volume == nil {
+	if volume.UUID == nil {
 		return fmt.Errorf("could not find volume uuid with name %v", volumeName)
 	}
 
@@ -1462,7 +1462,7 @@ func (c *RestClient) setVolumeQosPolicyGroupNameByNameAndStyle(
 	if volume == nil {
 		return fmt.Errorf("could not find volume with name %v", volumeName)
 	}
-	if volume == nil {
+	if volume.UUID == nil {
 		return fmt.Errorf("could not find volume uuid with name %v", volumeName)
 	}
 
@@ -3481,10 +3481,14 @@ func (c *RestClient) LunGetByName(ctx context.Context, name string, fields []str
 		return nil, errors.NotFoundError("could not get LUN by name %v", name)
 	}
 
-	if *result.Payload.NumRecords == 1 && result.Payload.LunResponseInlineRecords != nil {
+	if *result.Payload.NumRecords == 1 {
+		if len(result.Payload.LunResponseInlineRecords) == 0 {
+			return nil, fmt.Errorf("could not get LUN by name '%v'; response reported 1 record but returned none", name)
+		}
 		return result.Payload.LunResponseInlineRecords[0], nil
 	}
-	return nil, err
+	return nil, fmt.Errorf("could not find unique LUN with name '%v'; found %d matching LUNs",
+		name, *result.Payload.NumRecords)
 }
 
 // LunList finds LUNs with the specified pattern
@@ -5446,14 +5450,16 @@ func (c *RestClient) ExportRuleDestroy(
 
 	ok, err := c.api.Nas.ExportRuleDelete(params, c.authInfo)
 	if err != nil {
-		if restErr, extractErr := ExtractErrorResponse(ctx, err); extractErr == nil {
-			if restErr.Error != nil && restErr.Error.Code != nil && *restErr.Error.Code != ENTRY_DOESNT_EXIST &&
-				restErr.Error.Message != nil {
+		if restErr, extractErr := ExtractErrorResponse(ctx, err); extractErr == nil &&
+			restErr != nil && restErr.Error != nil && restErr.Error.Code != nil {
+			if *restErr.Error.Code == ENTRY_DOESNT_EXIST {
+				return nil, nil
+			}
+			if restErr.Error.Message != nil {
 				return ok, errors.New(*restErr.Error.Message)
 			}
-		} else {
-			return ok, err
 		}
+		return ok, err
 	}
 	return ok, nil
 }

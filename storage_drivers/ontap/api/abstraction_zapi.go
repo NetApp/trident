@@ -645,6 +645,10 @@ func (d OntapAPIZAPI) LunCreate(ctx context.Context, lun Lun) error {
 					lun.Name, zerr.Reason()))
 			} else if isCreateTargetExistsZapiError(zerr) {
 				err = errors.WrapWithAlreadyExistsError(err, "LUN %s already exists", lun.Name)
+			} else if zerr.Code() == azgo.EVDISK_ERROR_TOO_MANY_LUNS {
+				Logc(ctx).WithError(err).Warn("ONTAP limit for LUNs/Flexvol reached; finding a new Flexvol")
+				err = TooManyLunsError(fmt.Sprintf("ONTAP limit for LUNs/Flexvol reached; finding a new Flexvol, %s",
+					lun.Name))
 			}
 		}
 	}
@@ -2089,16 +2093,19 @@ func (d OntapAPIZAPI) ExportRuleCreate(ctx context.Context, policyName, desiredP
 
 func (d OntapAPIZAPI) ExportRuleDestroy(ctx context.Context, policyName string, ruleIndex int) error {
 	ruleResponse, err := d.api.ExportRuleDestroy(policyName, ruleIndex)
+	if err == nil && ruleResponse == nil {
+		return fmt.Errorf("unexpected response")
+	}
 	if err = azgo.GetError(ctx, ruleResponse, err); err != nil {
-		err = fmt.Errorf("error deleting export rule on policy %s at index %d; %v", policyName, ruleIndex, err)
+		if zerr, ok := err.(azgo.ZapiError); ok && zerr.Code() == azgo.EOBJECTNOTFOUND {
+			return nil
+		}
+		err = fmt.Errorf("error deleting export rule on policy %s at index %d; %w", policyName, ruleIndex, err)
 		Logc(ctx).WithFields(LogFields{
 			"ExportPolicy": policyName,
 			"RuleIndex":    ruleIndex,
-		}).Error(err)
-	}
-
-	if ruleResponse == nil {
-		return fmt.Errorf("unexpected response")
+		}).Debug(err)
+		return err
 	}
 
 	return nil
@@ -2428,7 +2435,7 @@ func (d OntapAPIZAPI) VolumeCloneCreate(ctx context.Context, cloneName, sourceNa
 				Logc(ctx).WithFields(fields).Warn(
 					"Problem encountered during the clone create operation, " +
 						"attempting to verify the clone was actually created")
-				if volumeLookupError := d.probeForVolume(ctx, sourceName); volumeLookupError != nil {
+				if volumeLookupError := d.probeForVolume(ctx, cloneName); volumeLookupError != nil {
 					return volumeLookupError
 				}
 			} else {
@@ -3153,13 +3160,15 @@ func (d OntapAPIZAPI) VolumeWaitForStates(
 		}
 
 		if vol == nil {
+			volumeState = ""
 			return fmt.Errorf("volume %v not found", volumeName)
 		}
 		if vol.VolumeStateAttributesPtr == nil || vol.VolumeStateAttributesPtr.StatePtr == nil {
+			volumeState = ""
 			return fmt.Errorf("volume %v state not found", volumeName)
 		}
 
-		volumeState := *vol.VolumeStateAttributesPtr.StatePtr
+		volumeState = *vol.VolumeStateAttributesPtr.StatePtr
 		Logc(ctx).Debugf("Volume %v is in state:%v", volumeName, volumeState)
 
 		if collection.ContainsString(desiredStates, volumeState) {

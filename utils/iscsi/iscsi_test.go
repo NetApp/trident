@@ -8351,23 +8351,20 @@ func TestClient_discoverHostSessionMapByTargetAndInPortals_SkipsUnusableEntries(
 	assert.Equal(t, map[int]int{3: 1}, result, "only the usable session may be returned")
 }
 
-// SUSPECTED BUG: discoverHostSessionMapByTargetAndInPortals compares bracketed IPv6 portals with bare sysfs addresses.
-// Expected: normalize both with network.ParseHostportIP, as the ExPortals twin does, so the session is found.
-// Today: no IPv6 session matches, so GraftAttachment and PruneAttachment see no host sessions.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestClient_discoverHostSessionMapByTargetAndInPortals_SuspectedBug_MatchesIPv6Portal(t *testing.T) {
-// 	const targetIQN = "iqn.2010-01.com.netapp:target-1"
-// 	fs := afero.NewMemMapFs()
-// 	setupSysfsSession(fs, "host3", "session1", targetIQN, "fd20:8b1e:b258:2000::10")
-// 	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
-//
-// 	result, err := client.discoverHostSessionMapByTargetAndInPortals(
-// 		context.Background(), targetIQN, network.EnsureHostportFormatted("fd20:8b1e:b258:2000::10"))
-//
-// 	require.NoError(t, err, "the discovery must succeed")
-// 	assert.Equal(t, map[int]int{3: 1}, result, "the session on the IPv6 portal must be found")
-// }
+// TestClient_discoverHostSessionMapByTargetAndInPortals_MatchesIPv6Portal pins that
+// bracketed IPv6 portals match bare IPv6 sysfs connection addresses.
+func TestClient_discoverHostSessionMapByTargetAndInPortals_MatchesIPv6Portal(t *testing.T) {
+	const targetIQN = "iqn.2010-01.com.netapp:target-1"
+	fs := afero.NewMemMapFs()
+	setupSysfsSession(fs, "host3", "session1", targetIQN, "fd20:8b1e:b258:2000::10")
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+	result, err := client.discoverHostSessionMapByTargetAndInPortals(
+		context.Background(), targetIQN, network.EnsureHostportFormatted("fd20:8b1e:b258:2000::10"))
+
+	require.NoError(t, err, "the discovery must succeed")
+	assert.Equal(t, map[int]int{3: 1}, result, "the session on the IPv6 portal must be found")
+}
 
 // TestClient_discoverHostSessionMapBySerialTargetAndExPortals_SkipsUnusableEntries pins that the
 // prune's logout candidates skip sessions whose sysfs entries cannot be read or parsed, and sessions
@@ -8416,22 +8413,19 @@ func TestClient_buildPortalHostSessionMapFromHostSessionMap_SkipsUnreadableSessi
 		"only readable connections may map a portal to a session")
 }
 
-// SUSPECTED BUG: SafeToLogOut reports safe when the session's target directory exists but cannot be read.
-// Expected: unsafe (false): an unknown device list must not allow a logout; only a missing directory means none.
-// Today: it returns true, so detach can log out a session whose LUNs are still present.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestSafeToLogOut_SuspectedBug_UnreadableTargetDirIsUnsafe(t *testing.T) {
-// 	fs := afero.NewMemMapFs()
-// 	// A target entry that is not a directory cannot be listed.
-// 	require.NoError(t, afero.WriteFile(fs, "/sys/class/iscsi_host/host1/device/session2/target1:0:0", nil, 0o644),
-// 		"writing the unlistable target entry must succeed")
-// 	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
-//
-// 	isSafe := client.SafeToLogOut(context.Background(), 1, 2)
-//
-// 	assert.False(t, isSafe, "a session whose devices cannot be listed must not be logged out")
-// }
+// TestSafeToLogOut_UnreadableTargetDirIsUnsafe pins that a session whose target
+// directory exists but cannot be listed is treated as unsafe to log out.
+func TestSafeToLogOut_UnreadableTargetDirIsUnsafe(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	// A target entry that is not a directory cannot be listed.
+	require.NoError(t, afero.WriteFile(fs, "/sys/class/iscsi_host/host1/device/session2/target1:0:0", nil, 0o644),
+		"writing the unlistable target entry must succeed")
+	client := NewDetailed("", nil, nil, nil, nil, nil, nil, nil, afero.Afero{Fs: fs}, nil)
+
+	isSafe := client.SafeToLogOut(context.Background(), 1, 2)
+
+	assert.False(t, isSafe, "a session whose devices cannot be listed must not be logged out")
+}
 
 // TestRemovePortalsFromSession_NoSessionsIsNoOp pins that removing portals from nil or empty
 // self-healing sessions does nothing and does not panic.

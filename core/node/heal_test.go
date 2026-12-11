@@ -1078,28 +1078,26 @@ func TestStartPublicationReconciliation_ReconcilesOnTimer(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: stopPublicationReconciliation blocks on <-timer.C when the loop already took the value.
-// Expected: it returns promptly and closes the stop channel (a receive after a failed Stop blocks).
-// Today: Deactivate hangs until the reconcile re-arms the timer and it fires again, about a minute later.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestStopPublicationReconciliation_SuspectedBug_ReturnsWhenTimerAlreadyFired(t *testing.T) {
-// 	core, _ := newTestCore(t, WithEnableForceDetach(true))
-// 	core.nodePublicationTimer = time.NewTimer(time.Nanosecond)
-// 	core.stopNodePublicationLoop = make(chan bool)
-// 	// The reconciliation loop received the timer's value and is reconciling.
-// 	<-core.nodePublicationTimer.C
-//
-// 	stopped := make(chan struct{})
-// 	go func() {
-// 		core.stopPublicationReconciliation(context.Background())
-// 		close(stopped)
-// 	}()
-//
-// 	waitForSignal(t, stopped, "stopping reconciliation after the timer fired")
-// 	_, open := <-core.stopNodePublicationLoop
-// 	assert.False(t, open, "stopping must close the loop's stop channel")
-// }
+// TestStopPublicationReconciliation_ReturnsWhenTimerAlreadyFired pins that stopping
+// publication reconciliation returns promptly and closes the stop channel after the loop already
+// consumed the timer tick.
+func TestStopPublicationReconciliation_ReturnsWhenTimerAlreadyFired(t *testing.T) {
+	core, _ := newTestCore(t, WithEnableForceDetach(true))
+	core.nodePublicationTimer = time.NewTimer(time.Nanosecond)
+	core.stopNodePublicationLoop = make(chan bool)
+	// The reconciliation loop received the timer's value and is reconciling.
+	<-core.nodePublicationTimer.C
+
+	stopped := make(chan struct{})
+	go func() {
+		core.stopPublicationReconciliation(context.Background())
+		close(stopped)
+	}()
+
+	waitForSignal(t, stopped, "stopping reconciliation after the timer fired")
+	_, open := <-core.stopNodePublicationLoop
+	assert.False(t, open, "stopping must close the loop's stop channel")
+}
 
 // TestReconcileNodePublicationState_CleanupFailureDoesNotMarkNodeClean pins that a failed node
 // cleanup is returned and the node is not marked clean with the controller.

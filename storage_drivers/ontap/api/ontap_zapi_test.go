@@ -2834,8 +2834,7 @@ func TestZAPI_IterGetters_RecordCountHandling(t *testing.T) {
 }
 
 // TestZAPI_LunSize pins that LunSize returns the size of the LUN found by lun-get-iter and fails when the LUN is
-// missing. LunGetComment is left out on purpose: its desired-attributes omit comment (see ontap_zapi.go LunGet), so
-// a passing comment row would only pin the fake server ignoring desired-attributes.
+// missing.
 func TestZAPI_LunSize(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -4064,97 +4063,118 @@ func TestZAPI_LunGetComment_Failures(t *testing.T) {
 	}
 }
 
-// SUSPECTED BUG: LunGetComment reads the comment through LunGet, whose desired-attributes leave out comment, so ONTAP
-//   never returns it.
-// Expected: the lun-get-iter sent for LunGetComment asks for <comment>, so LunGetFSType can fall back to the fstype
-//   saved in the LUN comment.
-// Today: desired-attributes list path, volume, size, creation-timestamp, online, mapped and serial-number only; against
-//   ONTAP LunGetComment always fails with 'LUN did not have a comment'.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestZAPI_LunGetComment_SuspectedBug_RequestsComment(t *testing.T) {
-// 	const comment = `{"lunAttributes":{"fstype":"ext4"}}`
-// 	client, requests := newRecordingZAPITestClient(t, map[string]string{
-// 		"lun-get-iter": zapiIter(1, `<lun-info><path>/vol/vol1/lun0</path><comment>`+comment+`</comment></lun-info>`),
-// 	})
-//
-// 	got, err := client.LunGetComment(ctx, "/vol/vol1/lun0")
-//
-// 	require.NoError(t, err, "the comment of a LUN that has one must be returned")
-// 	assert.Equal(t, comment, got, "the LUN comment must be returned unchanged")
-// 	bodies := requests.get("lun-get-iter")
-// 	require.Len(t, bodies, 1, "exactly one lun-get-iter must be sent")
-// 	desired := bodies[0][strings.Index(bodies[0], "<desired-attributes>"):]
-// 	assert.Contains(t, desired, "<comment>", "the comment must be among the desired attributes")
-// }
+// TestZAPI_LunGetComment_RequestsComment pins that LunGet requests the comment
+// attribute so LunGetComment returns the LUN's comment.
+func TestZAPI_LunGetComment_RequestsComment(t *testing.T) {
+	const comment = `{"lunAttributes":{"fstype":"ext4"}}`
+	client, requests := newRecordingZAPITestClient(t, map[string]string{
+		"lun-get-iter": zapiIter(1, `<lun-info><path>/vol/vol1/lun0</path><comment>`+comment+`</comment></lun-info>`),
+	})
 
-// SUSPECTED BUG: FlexGroupCreate dereferences a nil response (GetError(ctx, *response, err)) when the request fails
-//   before ONTAP answers.
-// Expected: the request error (for example a 401 or a connection error) is returned, as VolumeCreate does.
-// Today: a nil pointer panic in the controller.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestZAPI_FlexGroupCreate_SuspectedBug_ReturnsTransportError(t *testing.T) {
-// 	client := newZAPITestClient(t, map[string]string{"volume-create-async": zapiUnauthorized})
-// 	client.zr.SetOntapApiVersion("1.150")
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		_, err = client.FlexGroupCreate(ctx, "fg1", 1073741824, nil, "none", "default", "", "", "default", "unix",
-// 			"none", "", QosPolicyGroup{}, nil, NumericalValueNotSet)
-// 	}, "a failed create request must not panic")
-// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
-// }
+	got, err := client.LunGetComment(ctx, "/vol/vol1/lun0")
 
-// SUSPECTED BUG: FlexGroupSetSize dereferences a nil response (GetError(ctx, *response, err)) when the request fails
-//   before ONTAP answers.
-// Expected: the request error is returned, as the FlexGroup modify calls do.
-// Today: a nil pointer panic during a FlexGroup resize.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestZAPI_FlexGroupSetSize_SuspectedBug_ReturnsTransportError(t *testing.T) {
-// 	client := newZAPITestClient(t, map[string]string{"volume-size-async": zapiUnauthorized})
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		_, err = client.FlexGroupSetSize(ctx, "fg1", "2147483648")
-// 	}, "a failed resize request must not panic")
-// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
-// }
+	require.NoError(t, err, "the comment of a LUN that has one must be returned")
+	assert.Equal(t, comment, got, "the LUN comment must be returned unchanged")
+	bodies := requests.get("lun-get-iter")
+	require.Len(t, bodies, 1, "exactly one lun-get-iter must be sent")
+	desired := bodies[0][strings.Index(bodies[0], "<desired-attributes>"):]
+	assert.Contains(t, desired, "<comment>", "the comment must be among the desired attributes")
+}
 
-// SUSPECTED BUG: checkForJobCompletion formats jobResponse.Result after JobGetIterStatus failed, and jobResponse is nil
-//   then.
-// Expected: a failed job status lookup is retried and then ends the wait with an error.
-// Today: a nil pointer panic while waiting on any asynchronous FlexGroup job; an empty job list also panics on
-//   JobInfoPtr[0].
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestZAPI_CheckForJobCompletion_SuspectedBug_ReturnsJobLookupError(t *testing.T) {
-// 	client := newZAPITestClient(t, map[string]string{"job-get-iter": zapiUnauthorized})
-//
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		err = client.checkForJobCompletion(ctx, 42, time.Millisecond)
-// 	}, "a failed job lookup must not panic")
-// 	assert.ErrorContains(t, err, "job Id 42 failed to complete successfully", "the wait must end with an error")
-// }
+// TestZAPI_FlexGroupCreate_ReturnsTransportError pins that FlexGroupCreate returns a
+// transport error without dereferencing a nil response or panicking on error formatting.
+func TestZAPI_FlexGroupCreate_ReturnsTransportError(t *testing.T) {
+	t.Run("unauthorized transport error", func(t *testing.T) {
+		client := newZAPITestClient(t, map[string]string{"volume-create-async": zapiUnauthorized})
+		client.zr.SetOntapApiVersion("1.150")
 
-// SUSPECTED BUG: GetPeeredVservers reads response.Result before checking the request error, and response is nil then.
-// Expected: the request error is returned with no peers.
-// Today: a nil pointer panic in GetSVMPeers when the peer listing request fails.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestZAPI_GetPeeredVservers_SuspectedBug_ReturnsTransportError(t *testing.T) {
-// 	client := newZAPITestClient(t, map[string]string{"vserver-peer-get-iter": zapiUnauthorized})
-//
-// 	var peers []string
-// 	var err error
-// 	assert.NotPanics(t, func() {
-// 		peers, err = client.GetPeeredVservers(ctx)
-// 	}, "a failed peer listing must not panic")
-// 	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
-// 	assert.Empty(t, peers, "no peers must be returned for a failed listing")
-// }
+		var err error
+		assert.NotPanics(t, func() {
+			_, err = client.FlexGroupCreate(ctx, "fg1", 1073741824, nil, "none", "default", "", "", "default", "unix",
+				"none", "", QosPolicyGroup{}, nil, NumericalValueNotSet)
+		}, "a failed create request must not panic")
+		assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+	})
+
+	t.Run("invalid input reason with commas maps to InvalidInputError", func(t *testing.T) {
+		client := newZAPITestClient(t, map[string]string{
+			"volume-create-async": `<results status="failed" errno="` + azgo.EINVALIDINPUTERROR +
+				`" reason="size 1GB, min 400GB, max 100TB"></results>`,
+		})
+		client.zr.SetOntapApiVersion("1.150")
+
+		var err error
+		assert.NotPanics(t, func() {
+			_, err = client.FlexGroupCreate(ctx, "fg1", 1073741824, nil, "none", "default", "", "", "default", "unix",
+				"none", "", QosPolicyGroup{}, nil, NumericalValueNotSet)
+		}, "an invalid input ZAPI error with commas in reason must not panic")
+		assert.True(t, errors.IsInvalidInputError(err), "EINVALIDINPUTERROR must map to InvalidInputError")
+		assert.ErrorContains(t, err, "size 1GB, min 400GB, max 100TB")
+	})
+}
+
+// TestZAPI_FlexGroupSetSize_ReturnsTransportError pins that FlexGroupSetSize returns a
+// transport error without dereferencing a nil response.
+func TestZAPI_FlexGroupSetSize_ReturnsTransportError(t *testing.T) {
+	client := newZAPITestClient(t, map[string]string{"volume-size-async": zapiUnauthorized})
+
+	var err error
+	assert.NotPanics(t, func() {
+		_, err = client.FlexGroupSetSize(ctx, "fg1", "2147483648")
+	}, "a failed resize request must not panic")
+	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+}
+
+// TestZAPI_CheckForJobCompletion_ReturnsJobLookupError pins that checkForJobCompletion
+// handles a failed job lookup or an empty job list without panicking.
+func TestZAPI_CheckForJobCompletion_ReturnsJobLookupError(t *testing.T) {
+	client := newZAPITestClient(t, map[string]string{"job-get-iter": zapiUnauthorized})
+
+	var err error
+	assert.NotPanics(t, func() {
+		err = client.checkForJobCompletion(ctx, 42, time.Millisecond)
+	}, "a failed job lookup must not panic")
+	assert.ErrorContains(t, err, "job Id 42 failed to complete successfully", "the wait must end with an error")
+}
+
+// TestZAPI_CheckForJobCompletion_EmptyJobListIsAnError pins that checkForJobCompletion fails
+// cleanly without panicking when ONTAP returns an empty job attributes list.
+func TestZAPI_CheckForJobCompletion_EmptyJobListIsAnError(t *testing.T) {
+	client := newZAPITestClient(t, map[string]string{"job-get-iter": zapiIter(0, "")})
+
+	var err error
+	assert.NotPanics(t, func() {
+		err = client.checkForJobCompletion(ctx, 42, time.Millisecond)
+	}, "an empty job list must not panic")
+	assert.ErrorContains(t, err, "job Id 42 failed to complete successfully", "the wait must end with an error")
+}
+
+// TestZAPI_GetPeeredVservers_ReturnsTransportError pins that GetPeeredVservers checks
+// the request error before reading the ZAPI response.
+func TestZAPI_GetPeeredVservers_ReturnsTransportError(t *testing.T) {
+	client := newZAPITestClient(t, map[string]string{"vserver-peer-get-iter": zapiUnauthorized})
+
+	var peers []string
+	var err error
+	assert.NotPanics(t, func() {
+		peers, err = client.GetPeeredVservers(ctx)
+	}, "a failed peer listing must not panic")
+	assert.ErrorContains(t, err, "response code 401", "the request failure must be returned")
+	assert.Empty(t, peers, "no peers must be returned for a failed listing")
+}
+
+// TestZAPI_GetPeeredVservers_ReturnsZAPIError pins that GetPeeredVservers returns an error
+// when ONTAP answers HTTP 200 with a failed ZAPI status.
+func TestZAPI_GetPeeredVservers_ReturnsZAPIError(t *testing.T) {
+	client := newZAPITestClient(t, map[string]string{
+		"vserver-peer-get-iter": zapiFailed(azgo.EAPIPRIVILEGE),
+	})
+
+	peers, err := client.GetPeeredVservers(ctx)
+
+	assert.ErrorContains(t, err, azgo.EAPIPRIVILEGE, "the ZAPI failure must be returned")
+	assert.Empty(t, peers, "no peers must be returned for a failed ZAPI response")
+}
 
 // TestZAPI_GetPeeredVservers_ListsPeers pins that GetPeeredVservers returns the peer SVM of every peer
 // relationship of the client's SVM.

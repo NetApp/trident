@@ -429,9 +429,7 @@ func (c *Core) stopPublicationReconciliation(ctx context.Context) {
 	Logc(ctx).Info("Stopping the node publication reconciliation service.")
 
 	if c.nodePublicationTimer != nil {
-		if !c.nodePublicationTimer.Stop() {
-			<-c.nodePublicationTimer.C
-		}
+		c.nodePublicationTimer.Stop()
 	}
 
 	if c.stopNodePublicationLoop != nil {

@@ -18,6 +18,7 @@ import (
 
 	tridentconfig "github.com/netapp/trident/config"
 	mockapi "github.com/netapp/trident/mocks/mock_storage_drivers/mock_ontap"
+	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/storage"
 	sa "github.com/netapp/trident/storage_attribute"
@@ -3838,4 +3839,54 @@ func TestOntapASAStorageDriver_CreateASALUNInternalID(t *testing.T) {
 	actualID := driver.CreateASALUNInternalID(svm, name)
 
 	assert.Equal(t, expectedID, actualID, "The LUN internal ID does not match")
+}
+
+// TestOntapASAVolumeDestroy_DockerRemovesSCSIDevice pins that ASA Destroy in Docker context sets
+// SANType to iSCSI so RemoveSCSIDeviceByPublishInfo removes the host SCSI device before LUN deletion.
+func TestOntapASAVolumeDestroy_DockerRemovesSCSIDevice(t *testing.T) {
+	const (
+		targetIQN = "iqn.1992-08.com.netapp:sn.5678:vs.1"
+		lunNumber = 2
+	)
+	ctx := context.Background()
+
+	mockCtrl := gomock.NewController(t)
+	mockReconcile := mock_iscsi.NewMockIscsiReconcileUtils(mockCtrl)
+	prevReconcile := iscsi.IscsiUtils
+	t.Cleanup(func() { iscsi.IscsiUtils = prevReconcile })
+	iscsi.IscsiUtils = mockReconcile
+
+	mockAPI, driver := newMockOntapASADriver(t)
+	mockISCSI := mock_iscsi.NewMockISCSI(mockCtrl)
+	driver.iscsi = mockISCSI
+	driver.Config.DriverContext = tridentconfig.ContextDocker
+	driver.Config.SVM = "SVM1"
+	driver.Config.IgroupName = "trident"
+
+	volConfig := getASAVolumeConfig()
+	hostSessions := map[int]int{3: 7}
+	device := &models.ScsiDeviceInfo{MultipathDevice: "dm-3"}
+	publishMatcher := gomock.Cond(func(info *models.VolumePublishInfo) bool {
+		return info.SANType == sa.ISCSI &&
+			info.IscsiTargetIQN == targetIQN &&
+			info.IscsiLunNumber == lunNumber
+	})
+
+	gomock.InOrder(
+		mockAPI.EXPECT().LunExists(ctx, volConfig.InternalName).Return(true, nil).Times(1),
+		mockAPI.EXPECT().IscsiNodeGetNameRequest(ctx).Return(targetIQN, nil).Times(1),
+		mockAPI.EXPECT().IscsiInterfaceGet(ctx, driver.Config.SVM).Return([]string{"10.0.0.1"}, nil).Times(1),
+		mockAPI.EXPECT().LunMapInfo(ctx, driver.Config.IgroupName, volConfig.InternalName).
+			Return(lunNumber, nil).Times(1),
+		mockReconcile.EXPECT().GetISCSIHostSessionMapForTarget(ctx, targetIQN).Return(hostSessions).Times(1),
+		mockISCSI.EXPECT().GetDeviceInfoForLUN(ctx, hostSessions, lunNumber, targetIQN, false).
+			Return(device, nil).Times(1),
+		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, publishMatcher, nil, true, false).
+			Return("", nil).Times(1),
+		mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName).Return(nil).Times(1),
+	)
+
+	err := driver.Destroy(ctx, &volConfig)
+
+	assert.NoError(t, err, "ASA Destroy in Docker context must remove the SCSI device and succeed")
 }

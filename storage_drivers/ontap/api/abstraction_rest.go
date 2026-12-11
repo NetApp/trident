@@ -1409,6 +1409,7 @@ func (d OntapAPIREST) VolumeListByAttrs(ctx context.Context, volumeAttrs *Volume
 		} else {
 			Logc(ctx).Errorf("Could not find volume")
 		}
+		return Volumes{}, nil
 	}
 
 	volumes := Volumes{}
@@ -1494,18 +1495,16 @@ func (d OntapAPIREST) ExportRuleCreate(ctx context.Context, policyName, desiredP
 }
 
 func (d OntapAPIREST) ExportRuleDestroy(ctx context.Context, policyName string, ruleIndex int) error {
-	ruleDestroyResponse, err := d.api.ExportRuleDestroy(ctx, policyName, ruleIndex)
+	_, err := d.api.ExportRuleDestroy(ctx, policyName, ruleIndex)
 	if err != nil {
-		err = fmt.Errorf("error deleting export rule on policy %s at index %d; %v", policyName, ruleIndex, err)
+		err = fmt.Errorf("error deleting export rule on policy %s at index %d; %w", policyName, ruleIndex, err)
 		Logc(ctx).WithFields(LogFields{
 			"ExportPolicy": policyName,
 			"RuleIndex":    ruleIndex,
-		}).Error(err)
+		}).Debug(err)
+		return err
 	}
 
-	if ruleDestroyResponse == nil {
-		return fmt.Errorf("unexpected response")
-	}
 	return nil
 }
 

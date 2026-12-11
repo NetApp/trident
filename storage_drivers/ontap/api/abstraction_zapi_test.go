@@ -4604,6 +4604,7 @@ func TestOntapAPIZAPI_ExportRuleDestroy(t *testing.T) {
 		mockResponse *azgo.ExportRuleDestroyResponse
 		mockError    error
 		expectError  bool
+		expectedErr  string
 	}{
 		{
 			name:       "successful_rule_destroy",
@@ -4637,7 +4638,30 @@ func TestOntapAPIZAPI_ExportRuleDestroy(t *testing.T) {
 				},
 			},
 			mockError:   nil,
-			expectError: false, // Current implementation returns nil even on zapi errors
+			expectError: true,
+		},
+		{
+			name:       "rule_destroy_not_found_is_idempotent",
+			policyName: "test_policy",
+			ruleIndex:  99,
+			mockResponse: &azgo.ExportRuleDestroyResponse{
+				Result: azgo.ExportRuleDestroyResponseResult{
+					ResultStatusAttr: "failed",
+					ResultErrnoAttr:  azgo.EOBJECTNOTFOUND,
+					ResultReasonAttr: "entry doesn't exist",
+				},
+			},
+			mockError:   nil,
+			expectError: false,
+		},
+		{
+			name:         "rule_destroy_nil_response",
+			policyName:   "test_policy",
+			ruleIndex:    1,
+			mockResponse: nil,
+			mockError:    nil,
+			expectError:  true,
+			expectedErr:  "unexpected response",
 		},
 	}
 
@@ -4653,6 +4677,9 @@ func TestOntapAPIZAPI_ExportRuleDestroy(t *testing.T) {
 
 			if tt.expectError {
 				assert.Error(t, err, "expected error when export rule destruction should fail")
+				if tt.expectedErr != "" {
+					assert.ErrorContains(t, err, tt.expectedErr)
+				}
 			} else {
 				assert.NoError(t, err)
 			}
@@ -7852,8 +7879,7 @@ func TestOntapAPIZAPI_VolumeRecoveryQueueGetName(t *testing.T) {
 
 // TestOntapAPIZAPI_VolumeCloneCreate_Failures pins that VolumeCloneCreate behaves as each row expects for: async
 // clone completes, async clone request fails, async clone job fails, sync clone request fails, snapshot missing,
-// other zapi failure. The failed-to-load-job answer is left out: it probes the source volume instead of the clone
-// (suspected bug, see TestOntapAPIZAPI_VolumeCloneCreate_SuspectedBug_ProbesTheClone).
+// other zapi failure.
 func TestOntapAPIZAPI_VolumeCloneCreate_Failures(t *testing.T) {
 	failed := func(errno, reason string) *azgo.VolumeCloneCreateResponse {
 		return &azgo.VolumeCloneCreateResponse{Result: azgo.VolumeCloneCreateResponseResult{
@@ -9954,103 +9980,87 @@ func TestOntapAPIZAPI_VolumeWaitForStates_RetriesUntilDesired(t *testing.T) {
 	assert.NoError(t, err, "a volume that comes online within the wait must be accepted")
 }
 
-// SUSPECTED BUG: LunCreate never returns TooManyLunsError: its second branch repeats the 'Job exists' check, so it is
-//   dead.
-// Expected: errno 9158 (EVDISK_ERROR_TOO_MANY_LUNS) maps to TooManyLunsError, as the pre-abstraction SAN economy code
-//   did, so ensureFlexvolForLUN retries on another FlexVol.
-// Today: the plain ZapiError is returned, IsTooManyLunsError is false, and the SAN economy create fails instead of
-//   moving to a new FlexVol.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestOntapAPIZAPI_LunCreate_SuspectedBug_ReportsTooManyLuns(t *testing.T) {
-// 	ctrl, mock, oapi := setupTestZAPIClient(t)
-// 	defer ctrl.Finish()
-// 	lun := api.Lun{
-// 		Name: "/vol/bucket1/lun0", Size: "1g", OsType: "linux", SpaceReserved: new(false), SpaceAllocated: new(true),
-// 	}
-// 	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
-// 	mock.EXPECT().LunCreate(lun.Name, 1073741824, "linux", api.QosPolicyGroup{}, false, true).Return(
-// 		&azgo.LunCreateBySizeResponse{Result: azgo.LunCreateBySizeResponseResult{
-// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EVDISK_ERROR_TOO_MANY_LUNS,
-// 			ResultReasonAttr: "Maximum number of LUNs per volume reached",
-// 		}}, nil).Times(1)
-//
-// 	err := oapi.LunCreate(ctx, lun)
-//
-// 	assert.True(t, api.IsTooManyLunsError(err), "a full FlexVol must be reported as TooManyLunsError")
-// }
+// TestOntapAPIZAPI_LunCreate_ReportsTooManyLuns pins that EVDISK_ERROR_TOO_MANY_LUNS
+// maps to TooManyLunsError so SAN economy retries on another FlexVol.
+func TestOntapAPIZAPI_LunCreate_ReportsTooManyLuns(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	lun := api.Lun{
+		Name: "/vol/bucket1/lun0", Size: "1g", OsType: "linux", SpaceReserved: new(false), SpaceAllocated: new(true),
+	}
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+	mock.EXPECT().LunCreate(lun.Name, 1073741824, "linux", api.QosPolicyGroup{}, false, true).Return(
+		&azgo.LunCreateBySizeResponse{Result: azgo.LunCreateBySizeResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EVDISK_ERROR_TOO_MANY_LUNS,
+			ResultReasonAttr: "Maximum number of LUNs per volume reached",
+		}}, nil).Times(1)
 
-// SUSPECTED BUG: VolumeCloneCreate probes for the source volume, not the clone, after a failed-to-load-job answer.
-// Expected: VolumeExists is called with the clone name, as the pre-abstraction createFlexvolClone code did and as
-//   LunCloneCreate does.
-// Today: VolumeExists(sourceName) is called; the source always exists, so a clone that was never created is reported as
-//   created.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestOntapAPIZAPI_VolumeCloneCreate_SuspectedBug_ProbesTheClone(t *testing.T) {
-// 	ctrl, mock, oapi := setupTestZAPIClient(t)
-// 	defer ctrl.Finish()
-// 	mock.EXPECT().VolumeCloneCreate("vol1-clone", "vol1", "snap1").Return(&azgo.VolumeCloneCreateResponse{
-// 		Result: azgo.VolumeCloneCreateResponseResult{
-// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "Failed to load job",
-// 		},
-// 	}, nil).Times(1)
-// 	mock.EXPECT().VolumeExists(ctx, "vol1-clone").Return(true, nil).Times(1)
-//
-// 	err := oapi.VolumeCloneCreate(ctx, "vol1-clone", "vol1", "snap1", false)
-//
-// 	assert.NoError(t, err, "the clone that ONTAP reports must be accepted")
-// }
+	err := oapi.LunCreate(ctx, lun)
 
-// SUSPECTED BUG: ExportRuleDestroy logs a rejected destroy and returns nil whenever ONTAP sent a response.
-// Expected: a failed (non not-found) destroy is returned as an error, as the REST twin does, so export policy reconcile
-//   does not count a rule that still grants access as removed.
-// Today: nil; the client already maps a missing rule to success, so every other rejection is silently lost.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestOntapAPIZAPI_ExportRuleDestroy_SuspectedBug_ReportsRejectedDestroy(t *testing.T) {
-// 	ctrl, mock, oapi := setupTestZAPIClient(t)
-// 	defer ctrl.Finish()
-// 	mock.EXPECT().ExportRuleDestroy("policy1", 3).Return(&azgo.ExportRuleDestroyResponse{
-// 		Result: azgo.ExportRuleDestroyResponseResult{
-// 			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "policy is locked",
-// 		},
-// 	}, nil).Times(1)
-//
-// 	err := oapi.ExportRuleDestroy(ctx, "policy1", 3)
-//
-// 	assert.ErrorContains(t, err, "policy is locked", "a rejected rule destroy must be reported with its reason")
-// }
+	assert.True(t, api.IsTooManyLunsError(err), "a full FlexVol must be reported as TooManyLunsError")
+}
 
-// SUSPECTED BUG: VolumeWaitForStates always returns an empty state: the state read inside the check shadows the result
-//   variable.
-// Expected: the last state read is returned, as the REST twin does, so createFlexvolClone's error names the state.
-// Today: "" is returned for both the desired and the abort state.
-// Uncomment this test when the fix merges; it fails on the current code and must pass with the fix.
-//
-// func TestOntapAPIZAPI_VolumeWaitForStates_SuspectedBug_ReturnsLastState(t *testing.T) {
-// 	tests := []struct {
-// 		name      string
-// 		state     string
-// 		assertErr assert.ErrorAssertionFunc
-// 	}{
-// 		{name: "desired state reached", state: "online", assertErr: assert.NoError},
-// 		{name: "abort state reached", state: "error", assertErr: assert.Error},
-// 	}
-//
-// 	for _, tt := range tests {
-// 		t.Run(tt.name, func(t *testing.T) {
-// 			ctrl, mock, oapi := setupTestZAPIClient(t)
-// 			defer ctrl.Finish()
-// 			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
-// 			mock.EXPECT().VolumeGet("vol1").Return(&azgo.VolumeAttributesType{
-// 				VolumeStateAttributesPtr: &azgo.VolumeStateAttributesType{StatePtr: new(tt.state)},
-// 			}, nil).Times(1)
-//
-// 			state, err := oapi.VolumeWaitForStates(ctx, "vol1", []string{"online"}, []string{"error"}, time.Second)
-//
-// 			tt.assertErr(t, err, "VolumeWaitForStates must fail only in an abort state")
-// 			assert.Equal(t, tt.state, state, "VolumeWaitForStates must return the state the volume is in")
-// 		})
-// 	}
-// }
+// TestOntapAPIZAPI_VolumeCloneCreate_ProbesTheClone pins that VolumeCloneCreate probes
+// the clone volume name after a failed-to-load-job ZAPI response.
+func TestOntapAPIZAPI_VolumeCloneCreate_ProbesTheClone(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().VolumeCloneCreate("vol1-clone", "vol1", "snap1").Return(&azgo.VolumeCloneCreateResponse{
+		Result: azgo.VolumeCloneCreateResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "Failed to load job",
+		},
+	}, nil).Times(1)
+	mock.EXPECT().VolumeExists(ctx, "vol1-clone").Return(true, nil).Times(1)
+
+	err := oapi.VolumeCloneCreate(ctx, "vol1-clone", "vol1", "snap1", false)
+
+	assert.NoError(t, err, "the clone that ONTAP reports must be accepted")
+}
+
+// TestOntapAPIZAPI_ExportRuleDestroy_ReportsRejectedDestroy pins that a rejected
+// export-rule-destroy ZAPI response is returned as an error.
+func TestOntapAPIZAPI_ExportRuleDestroy_ReportsRejectedDestroy(t *testing.T) {
+	ctrl, mock, oapi := setupTestZAPIClient(t)
+	defer ctrl.Finish()
+	mock.EXPECT().ExportRuleDestroy("policy1", 3).Return(&azgo.ExportRuleDestroyResponse{
+		Result: azgo.ExportRuleDestroyResponseResult{
+			ResultStatusAttr: "failed", ResultErrnoAttr: azgo.EINTERNALERROR, ResultReasonAttr: "policy is locked",
+		},
+	}, nil).Times(1)
+
+	err := oapi.ExportRuleDestroy(ctx, "policy1", 3)
+
+	assert.ErrorContains(t, err, "policy is locked", "a rejected rule destroy must be reported with its reason")
+	var zerr azgo.ZapiError
+	assert.True(t, errors.As(err, &zerr), "the underlying ZapiError must be wrapped with %w")
+	assert.Equal(t, azgo.EINTERNALERROR, zerr.Code())
+}
+
+// TestOntapAPIZAPI_VolumeWaitForStates_ReturnsLastState pins that VolumeWaitForStates
+// returns the last observed volume state for both desired and abort states.
+func TestOntapAPIZAPI_VolumeWaitForStates_ReturnsLastState(t *testing.T) {
+	tests := []struct {
+		name      string
+		state     string
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{name: "desired state reached", state: "online", assertErr: assert.NoError},
+		{name: "abort state reached", state: "error", assertErr: assert.Error},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl, mock, oapi := setupTestZAPIClient(t)
+			defer ctrl.Finish()
+			mock.EXPECT().ClientConfig().Return(api.ClientConfig{}).Times(2) // trace on entry and exit
+			mock.EXPECT().VolumeGet("vol1").Return(&azgo.VolumeAttributesType{
+				VolumeStateAttributesPtr: &azgo.VolumeStateAttributesType{StatePtr: new(tt.state)},
+			}, nil).Times(1)
+
+			state, err := oapi.VolumeWaitForStates(ctx, "vol1", []string{"online"}, []string{"error"}, time.Second)
+
+			tt.assertErr(t, err, "VolumeWaitForStates must fail only in an abort state")
+			assert.Equal(t, tt.state, state, "VolumeWaitForStates must return the state the volume is in")
+		})
+	}
+}

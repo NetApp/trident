@@ -1215,6 +1215,7 @@ func (d *SANStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volum
 	if d.Config.DriverContext == tridentconfig.ContextDocker {
 		publishInfo := models.VolumePublishInfo{
 			DevicePath: "",
+			SANType:    sa.ISCSI,
 			VolumeAccessInfo: models.VolumeAccessInfo{
 				IscsiAccessInfo: models.IscsiAccessInfo{
 					IscsiTargetIQN: v.Iqn,

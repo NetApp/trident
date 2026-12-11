@@ -611,7 +611,8 @@ func (c Client) LunGet(path string) (*azgo.LunInfoType, error) {
 		SetCreationTimestamp(0).
 		SetOnline(false).
 		SetMapped(false).
-		SetSerialNumber("")
+		SetSerialNumber("").
+		SetComment("")
 	desiredAttributes.SetLunInfo(*lunInfo)
 
 	response, err := azgo.NewLunGetIterRequest().
@@ -853,10 +854,13 @@ func (c Client) FlexGroupCreate(
 	}
 
 	response, err := request.ExecuteUsing(c.zr)
-	if zerr := azgo.GetError(ctx, *response, err); zerr != nil {
-		apiError, message, code := ExtractError(zerr)
-		if apiError == "failed" && code == azgo.EINVALIDINPUTERROR {
-			return response, errors.InvalidInputError(message)
+	if err == nil && response == nil {
+		return nil, fmt.Errorf("unexpected nil response from FlexGroup create")
+	}
+	if zerr := azgo.GetError(ctx, response, err); zerr != nil {
+		if zapiErr, ok := zerr.(azgo.ZapiError); ok && zapiErr.Status() == "failed" &&
+			zapiErr.Code() == azgo.EINVALIDINPUTERROR {
+			return response, errors.InvalidInputError(zapiErr.Reason())
 		}
 
 		return response, zerr
@@ -961,7 +965,10 @@ func (c Client) FlexGroupSetSize(ctx context.Context, name, newSize string) (*az
 		SetNewSize(newSize).
 		ExecuteUsing(c.zr)
 
-	if zerr := azgo.GetError(ctx, *response, err); zerr != nil {
+	if err == nil && response == nil {
+		return nil, fmt.Errorf("unexpected nil response from FlexGroup resize")
+	}
+	if zerr := azgo.GetError(ctx, response, err); zerr != nil {
 		return response, zerr
 	}
 
@@ -1113,13 +1120,16 @@ func (c *Client) checkForJobCompletion(ctx context.Context, jobId int, maxWaitTi
 	checkJobFinished := func() error {
 		jobResponse, err := c.JobGetIterStatus(jobId)
 		if err != nil {
-			return fmt.Errorf("error occurred getting job status for job ID %d: %v", jobId, jobResponse.Result)
+			return fmt.Errorf("error occurred getting job status for job ID %d: %v", jobId, err)
+		}
+		if jobResponse == nil {
+			return fmt.Errorf("failed to get job status for job ID %d: nil response", jobId)
 		}
 		if jobResponse.Result.ResultStatusAttr != "passed" {
 			return fmt.Errorf("failed to get job status for job ID %d: %v ", jobId, jobResponse.Result)
 		}
 
-		if jobResponse.Result.AttributesListPtr == nil {
+		if jobResponse.Result.AttributesListPtr == nil || len(jobResponse.Result.AttributesListPtr.JobInfoPtr) == 0 {
 			return fmt.Errorf("failed to get job status for job ID %d: %v ", jobId, jobResponse.Result)
 		}
 
@@ -2691,14 +2701,17 @@ func (c Client) GetPeeredVservers(ctx context.Context) ([]string, error) {
 	response, err := azgo.NewVserverPeerGetIterRequest().
 		SetQuery(*query).
 		ExecuteUsing(c.zr)
+	if err = azgo.GetError(ctx, response, err); err != nil {
+		return peers, err
+	}
 
-	if response.Result.AttributesListPtr != nil {
+	if response != nil && response.Result.AttributesListPtr != nil {
 		for _, peerInfo := range response.Result.AttributesListPtr.VserverPeerInfo() {
 			peeredVserver := peerInfo.PeerVserver()
 			peers = append(peers, peeredVserver)
 		}
 	}
-	return peers, err
+	return peers, nil
 }
 
 // IsVserverDRDestination identifies if the Vserver is a destination vserver of Snapmirror relationship (SVM-DR) or not
