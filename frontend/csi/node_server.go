@@ -168,6 +168,27 @@ func (p *Plugin) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	Logc(ctx).WithFields(fields).Debug(">>>> NodeStageVolume")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< NodeStageVolume")
 
+	publishInfo, err := p.stagePublishInfo(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	attachReq := nodecore.AttachRequest{PublishInfo: publishInfo, Secrets: req.GetSecrets()}
+	if err = p.nodeOrchestrator.Attach(ctx, volumeID, attachReq); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.Error(codes.DeadlineExceeded, "NodeStageVolume timed out")
+		}
+		return nil, p.wrapNodeOpError(err, "failed to stage volume")
+	}
+
+	return &csi.NodeStageVolumeResponse{}, nil
+}
+
+// stagePublishInfo also runs on every NodePublishVolume, so it must stay free of side effects and
+// controller calls.
+func (p *Plugin) stagePublishInfo(
+	ctx context.Context, req *csi.NodeStageVolumeRequest,
+) (*models.VolumePublishInfo, error) {
 	secrets := req.GetSecrets()
 	volumeContext := req.GetVolumeContext()
 	publishContext := req.GetPublishContext()
@@ -188,7 +209,7 @@ func (p *Plugin) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	publishInfo := &models.VolumePublishInfo{}
 	publishInfo.InternalID = volumeContext["internalName"]
 	publishInfo.Localhost = true
-	publishInfo.GlobalMount = targetPath
+	publishInfo.GlobalMount = req.GetStagingTargetPath()
 	publishInfo.VolumeMode = publishContext["volumeMode"]
 	publishInfo.MountOptions = publishContext["mountOptions"]
 	publishInfo.FilesystemType = publishContext["filesystemType"]
@@ -299,15 +320,7 @@ func (p *Plugin) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 		return nil, status.Error(codes.InvalidArgument, "unknown protocol")
 	}
 
-	attachReq := nodecore.AttachRequest{PublishInfo: publishInfo, Secrets: secrets}
-	if err := p.nodeOrchestrator.Attach(ctx, volumeID, attachReq); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return nil, status.Error(codes.DeadlineExceeded, "NodeStageVolume timed out")
-		}
-		return nil, p.wrapNodeOpError(err, "failed to stage volume")
-	}
-
-	return &csi.NodeStageVolumeResponse{}, nil
+	return publishInfo, nil
 }
 
 // NodeUnstageVolume detaches a volume from a node. All protocol-specific detachment logic and
@@ -338,10 +351,10 @@ func (p *Plugin) NodeUnstageVolume(
 	return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
-// NodePublishVolume publishes an already-staged volume to its pod-visible target path. All
-// protocol-specific mount logic and admission control (per-protocol concurrency limiting) live
-// in the node core; the frontend only validates the request and translates errors to gRPC
-// status codes.
+// NodePublishVolume publishes a staged volume to its pod-visible target path. It also hands the
+// node core a stage request built from its staging path and publish context, which the core uses
+// to stage a volume whose staging this node has removed. All protocol-specific mount logic and
+// admission control (per-protocol concurrency limiting) live in the node core.
 func (p *Plugin) NodePublishVolume(
 	ctx context.Context, req *csi.NodePublishVolumeRequest,
 ) (res *csi.NodePublishVolumeResponse, err error) {
@@ -370,6 +383,7 @@ func (p *Plugin) NodePublishVolume(
 		ReadOnly:               req.GetReadonly(),
 		Secrets:                req.GetSecrets(),
 		SingleNodeSingleWriter: hasSingleNodeSingleWriterAccessMode(req),
+		Restage:                p.restageRequest(ctx, req),
 	}); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, status.Error(codes.DeadlineExceeded, "NodePublishVolume timed out")
@@ -378,6 +392,27 @@ func (p *Plugin) NodePublishVolume(
 	}
 
 	return &csi.NodePublishVolumeResponse{}, nil
+}
+
+// restageRequest returns the request NodeStageVolume would have made for this volume, which the node core uses
+// only if the volume turns out not to be staged. It returns nil if the request cannot be staged from.
+func (p *Plugin) restageRequest(ctx context.Context, req *csi.NodePublishVolumeRequest) *nodecore.AttachRequest {
+	if req.GetStagingTargetPath() == "" {
+		return nil
+	}
+	publishInfo, err := p.stagePublishInfo(ctx, &csi.NodeStageVolumeRequest{
+		VolumeId:          req.GetVolumeId(),
+		PublishContext:    req.GetPublishContext(),
+		StagingTargetPath: req.GetStagingTargetPath(),
+		VolumeCapability:  req.GetVolumeCapability(),
+		Secrets:           req.GetSecrets(),
+		VolumeContext:     req.GetVolumeContext(),
+	})
+	if err != nil {
+		Logc(ctx).WithField("volumeID", req.GetVolumeId()).WithError(err).Debug("Publish request cannot stage the volume.")
+		return nil
+	}
+	return &nodecore.AttachRequest{PublishInfo: publishInfo, Secrets: req.GetSecrets()}
 }
 
 // NodeUnpublishVolume removes a volume's pod-visible mount. All protocol-specific unmount
