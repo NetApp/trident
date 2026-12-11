@@ -1532,8 +1532,9 @@ func (client *Client) sessionExists(ctx context.Context, portal string) (bool, e
 		return false, err
 	}
 
+	portalIP := network.ParseHostportIP(portal)
 	for _, e := range sessionInfo {
-		if strings.Contains(e.PortalIP, portal) {
+		if e.PortalIP == portalIP {
 			return true, nil
 		}
 	}
@@ -1557,7 +1558,7 @@ func (client *Client) sessionExistsForTarget(ctx context.Context, portal, target
 
 	portalIP := network.ParseHostportIP(portal)
 	for _, session := range sessionInfo {
-		if strings.Contains(session.PortalIP, portalIP) && session.TargetName == targetIQN {
+		if session.PortalIP == portalIP && session.TargetName == targetIQN {
 			Logc(ctx).WithFields(LogFields{
 				"portal":    portal,
 				"targetIQN": targetIQN,
@@ -2744,8 +2745,9 @@ func (client *Client) EnsureSessionWithPortalDiscovery(ctx context.Context, host
 
 		// Determine which target matches the portal we requested
 		targetIndex := -1
+		hostDataPortalIP := network.ParseHostportIP(hostDataIP)
 		for i, target := range targets {
-			if strings.Contains(target.PortalIP, hostDataIP) {
+			if target.PortalIP == hostDataPortalIP {
 				targetIndex = i
 				break
 			}

@@ -1572,6 +1572,13 @@ func TestClient_sessionExistsForTarget(t *testing.T) {
 tcp: [4] 127.0.0.2:3260,1029 ` + targetIQN + ` (non-flash)
 tcp: [5] 127.0.0.3:3260,1030 iqn.2016-04.com.open-iscsi:different:target (non-flash)`
 
+	const prefixSessionOutput = `tcp: [3] 192.0.2.6:3260,1027 ` + targetIQN + ` (non-flash)
+tcp: [4] 192.0.2.70:3260,1028 ` + targetIQN + ` (non-flash)
+tcp: [5] 192.0.2.71:3260,1030 ` + targetIQN + ` (non-flash)`
+
+	const ipv6SessionOutput = `tcp: [6] [fd20::1]:3260,1027 ` + targetIQN + ` (non-flash)
+tcp: [7] [fd20::21]:3260,1028 ` + targetIQN + ` (non-flash)`
+
 	tests := map[string]struct {
 		sessionOutput  string
 		sessionError   error
@@ -1612,6 +1619,30 @@ tcp: [5] 127.0.0.3:3260,1030 iqn.2016-04.com.open-iscsi:different:target (non-fl
 			expectedExists: false,
 			expectedError:  true,
 		},
+		"portal IP is a prefix of an existing session's IP": {
+			sessionOutput:  prefixSessionOutput,
+			portal:         "192.0.2.7:3260",
+			targetIQN:      targetIQN,
+			expectedExists: false,
+		},
+		"portal whose IP has a prefix in the session list": {
+			sessionOutput:  prefixSessionOutput,
+			portal:         "192.0.2.70:3260",
+			targetIQN:      targetIQN,
+			expectedExists: true,
+		},
+		"IPv6 portal without brackets matches bracketed session": {
+			sessionOutput:  ipv6SessionOutput,
+			portal:         "fd20::1",
+			targetIQN:      targetIQN,
+			expectedExists: true,
+		},
+		"IPv6 portal with port matches its own session": {
+			sessionOutput:  ipv6SessionOutput,
+			portal:         "[fd20::1]:3260",
+			targetIQN:      targetIQN,
+			expectedExists: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -1632,6 +1663,46 @@ tcp: [5] 127.0.0.3:3260,1030 iqn.2016-04.com.open-iscsi:different:target (non-fl
 			} else {
 				assert.NoError(t, err)
 			}
+		})
+	}
+}
+
+func TestClient_sessionExists(t *testing.T) {
+	const iscsiadmSessionOutput = `tcp: [3] 192.0.2.6:3260,1027 iqn.1992-08.com.netapp:sn.a:vs.3 (non-flash)
+tcp: [4] 192.0.2.70:3260,1028 iqn.1992-08.com.netapp:sn.a:vs.3 (non-flash)
+tcp: [5] 192.0.2.71:3260,1030 iqn.1992-08.com.netapp:sn.a:vs.3 (non-flash)
+tcp: [6] [fd20::1]:3260,1031 iqn.1992-08.com.netapp:sn.a:vs.3 (non-flash)`
+
+	tests := map[string]struct {
+		portal         string
+		expectedExists bool
+	}{
+		"session to the portal":                         {"192.0.2.70", true},
+		"session to the portal, portal with port":       {"192.0.2.70:3260", true},
+		"portal IP is a prefix of an existing session":  {"192.0.2.7", false},
+		"portal IP is a suffix of an existing session":  {"92.0.2.70", false},
+		"no session to the portal":                      {"192.0.2.8", false},
+		"IPv6 portal in brackets":                       {"[fd20::1]", true},
+		"IPv6 portal without brackets":                  {"fd20::1", true},
+		"IPv6 portal with port":                         {"[fd20::1]:3260", true},
+		"IPv6 portal IP is a prefix of an existing one": {"fd20::", false},
+		"empty portal":                                  {"", false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			mockCommand.EXPECT().Execute(context.TODO(), "iscsiadm", "-m", "session").
+				Return([]byte(iscsiadmSessionOutput), nil)
+
+			client := NewDetailed("", mockCommand, DefaultSelfHealingExclusion,
+				nil, nil, nil, nil, nil, afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+			exists, err := client.sessionExists(context.TODO(), tt.portal)
+
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expectedExists, exists)
 		})
 	}
 }
@@ -6676,4 +6747,29 @@ func TestClient_determinePortalsSafeForLogout(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Nil(t, result)
 	})
+}
+
+func TestClient_EnsureSessionWithPortalDiscovery_PortalIPPrefix(t *testing.T) {
+	const (
+		targetIQN  = "iqn.2010-01.com.netapp:target-1"
+		hostDataIP = "10.0.0.1"
+	)
+
+	ctrl := gomock.NewController(t)
+	mockCommand := mockexec.NewMockCommand(ctrl)
+	mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-V").Return(nil, nil).Times(1)
+	mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+		Return([]byte("tcp: [1] 10.0.0.10:3260,1028 "+targetIQN+" (non-flash)\n"), nil).Times(1)
+	mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "discovery", "-t", "sendtargets", "-p", hostDataIP).
+		Return([]byte("10.0.0.10:3260,1 "+targetIQN+"\n"), nil).Times(1)
+	mockDevices := mock_devices.NewMockDevices(ctrl)
+	mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(0)
+
+	client := NewDetailed("", mockCommand, nil, nil, mockDevices, nil, nil, nil,
+		afero.Afero{Fs: afero.NewMemMapFs()}, nil)
+
+	err := client.EnsureSessionWithPortalDiscovery(context.Background(), hostDataIP)
+
+	assert.ErrorContains(t, err, "found no targets with portal",
+		"a session and discovery portal whose IP has the host data IP as a prefix must not match")
 }
