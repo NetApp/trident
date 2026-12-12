@@ -456,7 +456,7 @@ func TestDiscoverDesiredPublicationState_ControllerError(t *testing.T) {
 		Return(nil, errors.New("controller boom"))
 
 	_, err := core.discoverDesiredPublicationState(context.Background())
-	require.Error(t, err)
+	assert.ErrorContains(t, err, "controller boom")
 }
 
 func TestDiscoverDesiredPublicationState_Success(t *testing.T) {
@@ -479,7 +479,7 @@ func TestDiscoverActualPublicationState_NonNotFoundErrorPropagates(t *testing.T)
 	mocks.NodeHelper.EXPECT().ListVolumeTrackingInfo(gomock.Any()).Return(nil, errors.New("disk boom"))
 
 	_, err := core.discoverActualPublicationState(context.Background())
-	require.Error(t, err)
+	assert.ErrorContains(t, err, "disk boom")
 }
 
 func TestDiscoverActualPublicationState_NotFoundTolerated(t *testing.T) {
@@ -731,6 +731,49 @@ func TestCleanStalePublications_RecheckErrorLeavesVolumeAttached(t *testing.T) {
 
 	err := core.cleanStalePublications(context.Background(), stale)
 	require.Error(t, err)
+}
+
+// Kubelet still considers a force-detached volume staged, so once the volume is published to the node again it
+// repeats only NodePublishVolume. That Mount must stage the volume and mount what the new stage attached.
+func TestCleanStalePublications_RepublishedVolumeIsRestagedByMount(t *testing.T) {
+	ctx := context.Background()
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+
+	const stagingPath = "/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/pv1"
+	staged := sampleTrackingInfo(NVMe)
+	staged.GlobalMount = stagingPath
+	staged.Devices = models.BlockDeviceStack{{ID: staged.NVMeNamespaceUUID, Type: models.BlockDeviceDisk, Name: "nvme0n1"}}
+	store["vol1"] = staged
+
+	gomock.InOrder(
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").Return(nil, nil),
+		mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+			Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil),
+	)
+	mocks.NVMeDriver.EXPECT().Detach(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(nil)
+
+	require.NoError(t, core.cleanStalePublications(ctx, map[string]*models.VolumeTrackingInfo{"vol1": staged}))
+	require.NotContains(t, store, "vol1", "force detach must remove the tracking info")
+
+	restaged := models.BlockDeviceStack{{ID: staged.NVMeNamespaceUUID, Type: models.BlockDeviceDisk, Name: "nvme1n1"}}
+	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "vol1", gomock.Any()).Return(&models.VolumeAttachState{
+		BlockAttachInfo: models.BlockAttachInfo{Devices: restaged},
+		DevicePath:      "/dev/nvme1n1",
+	}, nil)
+	mocks.NVMeDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, state *models.VolumeAttachState, _ *models.VolumeMountSpec) error {
+			assert.Equal(t, restaged, state.Devices, "publish must mount the device stack the restage attached")
+			return nil
+		})
+	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+	publishInfo := samplePublishInfo(NVMe)
+	publishInfo.GlobalMount = stagingPath
+	err := core.Mount(ctx, "vol1", MountRequest{TargetPath: "/target", Restage: &AttachRequest{PublishInfo: publishInfo}})
+	require.NoError(t, err)
+	require.Contains(t, store, "vol1", "the restage must write tracking info")
+	assert.Equal(t, stagingPath, store["vol1"].GlobalMount)
 }
 
 func TestUpdateNodePublicationState_NotCleanable_NoOp(t *testing.T) {

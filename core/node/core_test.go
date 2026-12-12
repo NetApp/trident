@@ -254,6 +254,33 @@ func sampleTrackingInfo(protocol models.StorageProtocol) *models.VolumeTrackingI
 	}
 }
 
+// useTrackingStore backs the NodeHelper mock's tracking-info reads, writes and deletes with an in-memory map, so a
+// test can follow a volume's tracking info across detach, attach and mount.
+func useTrackingStore(mocks *testMocks) map[string]*models.VolumeTrackingInfo {
+	store := map[string]*models.VolumeTrackingInfo{}
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, volumeID string) (*models.VolumeTrackingInfo, error) {
+			trackingInfo, ok := store[volumeID]
+			if !ok {
+				return nil, errors.NotFoundError("no tracking info for volume %s", volumeID)
+			}
+			stored := *trackingInfo
+			return &stored, nil
+		}).AnyTimes()
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, volumeID string, trackingInfo *models.VolumeTrackingInfo) error {
+			stored := *trackingInfo
+			store[volumeID] = &stored
+			return nil
+		}).AnyTimes()
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, volumeID string) error {
+			delete(store, volumeID)
+			return nil
+		}).AnyTimes()
+	return store
+}
+
 func TestNewCore_Defaults(t *testing.T) {
 	core := NewCore()
 

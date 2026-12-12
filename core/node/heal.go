@@ -528,7 +528,7 @@ func (c *Core) discoverDesiredPublicationState(ctx context.Context) (
 
 	desiredPublicationState, err := c.controller.GetDesiredPublications(ctx, c.hostName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get desired publication state")
+		return nil, fmt.Errorf("failed to get desired publication state; %w", err)
 	}
 
 	return desiredPublicationState, nil
@@ -541,7 +541,7 @@ func (c *Core) discoverActualPublicationState(ctx context.Context) (map[string]*
 
 	actualPublicationState, err := c.nodeHelper.ListVolumeTrackingInfo(ctx)
 	if err != nil && !errors.IsNotFoundError(err) {
-		return nil, fmt.Errorf("failed to get actual publication state")
+		return nil, fmt.Errorf("failed to get actual publication state; %w", err)
 	}
 
 	return actualPublicationState, nil

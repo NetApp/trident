@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	tridentconfig "github.com/netapp/trident/config"
+	nodecore "github.com/netapp/trident/core/node"
 	nodehelpers "github.com/netapp/trident/frontend/csi/node_helpers"
 	mock_controller_helpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_controller_helpers"
 	mock_node_helpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
@@ -432,6 +433,93 @@ func TestPlugin_NodePublishVolume(t *testing.T) {
 		assert.Equal(t, codes.Unavailable, status.Code(err))
 		assert.Contains(t, err.Error(), "failed to publish volume")
 		assert.Contains(t, err.Error(), "Trident is initializing")
+	})
+}
+
+type requestRecorder struct {
+	nodecore.Orchestrator
+	attach *nodecore.AttachRequest
+	mount  *nodecore.MountRequest
+}
+
+func (r *requestRecorder) Attach(_ context.Context, _ string, req nodecore.AttachRequest) error {
+	r.attach = &req
+	return nil
+}
+
+func (r *requestRecorder) Mount(_ context.Context, _ string, req nodecore.MountRequest) error {
+	r.mount = &req
+	return nil
+}
+
+func TestPlugin_NodePublishVolume_RestageRequest(t *testing.T) {
+	volumeCapability := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+	}
+	nvmePublishContext := func() map[string]string {
+		return map[string]string{
+			"protocol":          string(tridentconfig.Block),
+			"SANType":           sa.NVMe,
+			"filesystemType":    "raw",
+			"sharedTarget":      "false",
+			"nvmeSubsystemNqn":  "nqn.1992-08.com.netapp:sn.test:subsystem.node",
+			"nvmeNamespaceUUID": "11111111-1111-1111-1111-111111111111",
+			"nvmeTargetIPs":     "192.0.2.1,192.0.2.2",
+		}
+	}
+	newPublishReq := func(stagingTargetPath string, publishContext map[string]string) *csi.NodePublishVolumeRequest {
+		return &csi.NodePublishVolumeRequest{
+			VolumeId:          "vol-1",
+			TargetPath:        "/tmp/target",
+			StagingTargetPath: stagingTargetPath,
+			PublishContext:    publishContext,
+			VolumeContext:     map[string]string{"internalName": "trident_pvc_1"},
+			Secrets:           map[string]string{"key": "value"},
+			VolumeCapability:  volumeCapability,
+		}
+	}
+
+	t.Run("carries the stage request NodeStageVolume builds", func(t *testing.T) {
+		recorder := &requestRecorder{}
+		plugin := &Plugin{nodeOrchestrator: recorder}
+
+		_, err := plugin.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+			VolumeId:          "vol-1",
+			StagingTargetPath: "/tmp/staging",
+			PublishContext:    nvmePublishContext(),
+			VolumeContext:     map[string]string{"internalName": "trident_pvc_1"},
+			Secrets:           map[string]string{"key": "value"},
+			VolumeCapability:  volumeCapability,
+		})
+		require.NoError(t, err)
+		_, err = plugin.NodePublishVolume(context.Background(), newPublishReq("/tmp/staging", nvmePublishContext()))
+		require.NoError(t, err)
+
+		require.NotNil(t, recorder.mount.Restage)
+		assert.Equal(t, recorder.attach, recorder.mount.Restage)
+		assert.Equal(t, "/tmp/staging", recorder.mount.Restage.PublishInfo.GlobalMount)
+		assert.Equal(t, models.NVMe, recorder.mount.Restage.PublishInfo.StorageProtocol)
+	})
+
+	t.Run("no stage request without a staging target path", func(t *testing.T) {
+		recorder := &requestRecorder{}
+		plugin := &Plugin{nodeOrchestrator: recorder}
+
+		_, err := plugin.NodePublishVolume(context.Background(), newPublishReq("", nvmePublishContext()))
+		require.NoError(t, err)
+		assert.Nil(t, recorder.mount.Restage)
+	})
+
+	t.Run("an unusable publish context does not fail the publish", func(t *testing.T) {
+		recorder := &requestRecorder{}
+		plugin := &Plugin{nodeOrchestrator: recorder}
+		publishContext := nvmePublishContext()
+		delete(publishContext, "sharedTarget")
+
+		_, err := plugin.NodePublishVolume(context.Background(), newPublishReq("/tmp/staging", publishContext))
+		require.NoError(t, err)
+		assert.Nil(t, recorder.mount.Restage)
 	})
 }
 

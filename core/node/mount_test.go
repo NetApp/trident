@@ -100,6 +100,119 @@ func TestMount_TrackingNotFound_ReturnsPreconditionError(t *testing.T) {
 	assert.True(t, errors.IsPreconditionError(err))
 }
 
+func testRestageReq() MountRequest {
+	return MountRequest{TargetPath: "/target", Restage: &AttachRequest{PublishInfo: samplePublishInfo(NVMe)}}
+}
+
+func TestMount_Restage_VolumeNotPublishedToNode_ReturnsPreconditionErrorWithoutStaging(t *testing.T) {
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(map[string]*models.VolumePublicationExternal{"other": {VolumeName: "other"}}, nil)
+
+	err := core.Mount(context.Background(), "vol1", testRestageReq())
+	require.Error(t, err)
+	assert.True(t, errors.IsPreconditionError(err))
+	assert.Empty(t, store, "a volume the controller does not publish here must not be staged")
+}
+
+func TestMount_Restage_PublicationLookupError_Propagates(t *testing.T) {
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(nil, errors.New("controller unreachable"))
+
+	err := core.Mount(context.Background(), "vol1", testRestageReq())
+	require.Error(t, err)
+	assert.False(t, errors.IsPreconditionError(err), "a failed lookup must not read as a missing publication")
+	assert.Contains(t, err.Error(), "controller unreachable")
+	assert.Contains(t, err.Error(), "vol1")
+	assert.Empty(t, store)
+}
+
+// Attach writes tracking info even when it fails. The failed restage must be rolled back, or the next
+// NodePublishVolume would find tracking info and mount an unstaged volume instead of staging it again.
+func TestMount_Restage_AttachFailure_RollsBackSoRetryRestages(t *testing.T) {
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil).Times(2)
+	gomock.InOrder(
+		mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "vol1", gomock.Any()).
+			Return(nil, errors.New("no device found for the given namespace")),
+		mocks.NVMeDriver.EXPECT().Detach(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(nil),
+		mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "vol1", gomock.Any()).Return(&models.VolumeAttachState{}, nil),
+		mocks.NVMeDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(nil),
+	)
+	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+	err := core.Mount(context.Background(), "vol1", testRestageReq())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no device found for the given namespace")
+	assert.Empty(t, store, "a failed restage must leave no tracking info behind")
+
+	require.NoError(t, core.Mount(context.Background(), "vol1", testRestageReq()))
+	assert.Contains(t, store, "vol1")
+}
+
+// A stage that fails because the request's deadline passed must still be rolled back.
+func TestMount_Restage_RollbackOutlivesRequestContext(t *testing.T) {
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil)
+	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "vol1", gomock.Any()).DoAndReturn(
+		func(context.Context, string, *models.VolumeAttachSpec) (*models.VolumeAttachState, error) {
+			cancel()
+			return nil, context.Canceled
+		})
+	mocks.NVMeDriver.EXPECT().Detach(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ string, _ *models.VolumeAttachState, _ *models.VolumeDetachSpec) error {
+			return ctx.Err()
+		})
+
+	require.Error(t, core.Mount(ctx, "vol1", testRestageReq()))
+	assert.Empty(t, store, "the rollback must not run on the cancelled request context")
+}
+
+func TestMount_Restage_RollbackFailure_ReturnsAttachError(t *testing.T) {
+	core, mocks := newTestCore(t)
+	useTrackingStore(mocks)
+	mocks.Controller.MockClient.EXPECT().GetDesiredPublications(gomock.Any(), "test-node").
+		Return(map[string]*models.VolumePublicationExternal{"vol1": {VolumeName: "vol1"}}, nil)
+	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "vol1", gomock.Any()).
+		Return(nil, errors.New("no device found for the given namespace"))
+	mocks.NVMeDriver.EXPECT().Detach(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).
+		Return(errors.New("flush failed"))
+
+	err := core.Mount(context.Background(), "vol1", testRestageReq())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no device found for the given namespace")
+}
+
+func TestMount_Restage_UnreadableTrackingInfo_NotRestaged(t *testing.T) {
+	core, mocks := newTestCore(t)
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").
+		Return(nil, errors.InvalidJSONError("unexpected end of JSON input"))
+	// No publication lookup or attach: only a missing tracking file means the volume is not staged.
+
+	err := core.Mount(context.Background(), "vol1", testRestageReq())
+	assert.True(t, errors.IsInvalidJSONError(err))
+}
+
+func TestMount_Restage_IgnoredForStagedVolume(t *testing.T) {
+	core, mocks := newTestCore(t)
+	store := useTrackingStore(mocks)
+	store["vol1"] = sampleTrackingInfo(NVMe)
+	// No publication lookup or attach: the volume is staged.
+	mocks.NVMeDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+	assert.NoError(t, core.Mount(context.Background(), "vol1", testRestageReq()))
+}
+
 func TestMount_SingleNodeSingleWriterAlreadyPublishedElsewhere_ReturnsPreconditionError(t *testing.T) {
 	core, mocks := newTestCore(t)
 	trackingInfo := sampleTrackingInfo(ISCSI)
