@@ -176,18 +176,33 @@ func (mr *MockNodeHelperMockRecorder) ListVolumeTrackingInfo(arg0 any) *gomock.C
 }
 
 // LockFor mocks base method.
-func (m *MockNodeHelper) LockFor(ctx context.Context, resourceID, hostID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error) {
+func (m *MockNodeHelper) LockFor(ctx context.Context, resourceID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LockFor", ctx, resourceID, hostID, publishInfo)
+	ret := m.ctrl.Call(m, "LockFor", ctx, resourceID, publishInfo)
 	ret0, _ := ret[0].(distlock.Locker)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // LockFor indicates an expected call of LockFor.
-func (mr *MockNodeHelperMockRecorder) LockFor(ctx, resourceID, hostID, publishInfo any) *gomock.Call {
+func (mr *MockNodeHelperMockRecorder) LockFor(ctx, resourceID, publishInfo any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockFor", reflect.TypeOf((*MockNodeHelper)(nil).LockFor), ctx, resourceID, hostID, publishInfo)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockFor", reflect.TypeOf((*MockNodeHelper)(nil).LockFor), ctx, resourceID, publishInfo)
+}
+
+// Locker mocks base method.
+func (m *MockNodeHelper) Locker(ctx context.Context, resourceID string) (distlock.Locker, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Locker", ctx, resourceID)
+	ret0, _ := ret[0].(distlock.Locker)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Locker indicates an expected call of Locker.
+func (mr *MockNodeHelperMockRecorder) Locker(ctx, resourceID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Locker", reflect.TypeOf((*MockNodeHelper)(nil).Locker), ctx, resourceID)
 }
 
 // NewControllerClient mocks base method.
@@ -567,16 +582,31 @@ func (m *MockLockProvider) EXPECT() *MockLockProviderMockRecorder {
 }
 
 // LockFor mocks base method.
-func (m *MockLockProvider) LockFor(ctx context.Context, resourceID, hostID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error) {
+func (m *MockLockProvider) LockFor(ctx context.Context, resourceID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LockFor", ctx, resourceID, hostID, publishInfo)
+	ret := m.ctrl.Call(m, "LockFor", ctx, resourceID, publishInfo)
 	ret0, _ := ret[0].(distlock.Locker)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // LockFor indicates an expected call of LockFor.
-func (mr *MockLockProviderMockRecorder) LockFor(ctx, resourceID, hostID, publishInfo any) *gomock.Call {
+func (mr *MockLockProviderMockRecorder) LockFor(ctx, resourceID, publishInfo any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockFor", reflect.TypeOf((*MockLockProvider)(nil).LockFor), ctx, resourceID, hostID, publishInfo)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockFor", reflect.TypeOf((*MockLockProvider)(nil).LockFor), ctx, resourceID, publishInfo)
+}
+
+// Locker mocks base method.
+func (m *MockLockProvider) Locker(ctx context.Context, resourceID string) (distlock.Locker, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Locker", ctx, resourceID)
+	ret0, _ := ret[0].(distlock.Locker)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Locker indicates an expected call of Locker.
+func (mr *MockLockProviderMockRecorder) Locker(ctx, resourceID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Locker", reflect.TypeOf((*MockLockProvider)(nil).Locker), ctx, resourceID)
 }

@@ -40,6 +40,7 @@ const (
 type helper struct {
 	orchestrator       core.Orchestrator
 	k8sClients         *clik8sclient.Clients
+	hostName           string
 	podsPath           string
 	kubeConfigPath     string
 	publishedPaths     map[string]map[string]struct{}
@@ -65,13 +66,41 @@ func (h *helper) requiresDistributedLock(publishInfo *models.VolumePublishInfo) 
 		publishInfo.ProvisionerAccessMode == config.ReadWriteMany
 }
 
+func (h *helper) getLeaseLock(ctx context.Context, resourceID string) (*distlock.LeaseLock, error) {
+	Logc(ctx).Trace(">>>> kubernetes_helper.getLock")
+	defer Logc(ctx).Trace("<<<< kubernetes_helper.getLock")
+
+	if h.k8sClients == nil || h.k8sClients.KubeClient == nil {
+		return nil, fmt.Errorf("k8s clients are nil; cannot acquire distributed lock for %s", resourceID)
+	}
+	if h.k8sClients.Namespace == "" {
+		return nil, fmt.Errorf("k8s namespace is empty; cannot acquire distributed lock for %s", resourceID)
+	}
+	if resourceID == "" {
+		return nil, fmt.Errorf("resourceID is empty")
+	}
+	if h.hostName == "" {
+		return nil, fmt.Errorf("hostName is empty")
+	}
+
+	namespace := h.k8sClients.Namespace
+	leaseClient := h.k8sClients.KubeClient.CoordinationV1().Leases(namespace)
+	h.ensureEventRecorder()
+	return distlock.NewLeaseLock(
+		leaseClient,
+		namespace,
+		h.hostName,
+		resourceID,
+		distlock.WithEventRecorder(&leaseObjectEventRecorder{recorder: h.eventRecorder}),
+	), nil
+}
+
 // LockFor returns a fresh distlock.Locker that exists for the duration of a request.
-// If the request parent context times out, this the lock will be garbage collected.
 func (h *helper) LockFor(
-	ctx context.Context, resourceID, hostID string, publishInfo *models.VolumePublishInfo,
+	ctx context.Context, resourceID string, publishInfo *models.VolumePublishInfo,
 ) (distlock.Locker, error) {
-	Logc(ctx).Debug(">>>> kubernetes_helper.LockFor")
-	defer Logc(ctx).Debug("<<<< kubernetes_helper.LockFor")
+	Logc(ctx).Trace(">>>> kubernetes_helper.LockFor")
+	defer Logc(ctx).Trace("<<<< kubernetes_helper.LockFor")
 
 	if publishInfo == nil {
 		return nil, fmt.Errorf("publishInfo is nil; distributed locks will be unavailable")
@@ -83,34 +112,17 @@ func (h *helper) LockFor(
 	if !h.requiresDistributedLock(publishInfo) {
 		return distlock.NewNoopLock(), nil
 	}
+	return h.getLeaseLock(ctx, resourceID)
+}
 
-	if h.k8sClients == nil || h.k8sClients.KubeClient == nil {
-		return nil, fmt.Errorf("k8s clients are nil; cannot acquire distributed lock for %s", resourceID)
-	}
-	if h.k8sClients.Namespace == "" {
-		return nil, fmt.Errorf("k8s namespace is empty; cannot acquire distributed lock for %s", resourceID)
-	}
-	if resourceID == "" {
-		return nil, fmt.Errorf("resourceID is empty")
-	}
-	if hostID == "" {
-		return nil, fmt.Errorf("hostID is empty")
-	}
-
-	namespace := h.k8sClients.Namespace
-	leaseClient := h.k8sClients.KubeClient.CoordinationV1().Leases(namespace)
-	h.ensureEventRecorder()
-	return distlock.NewLeaseLock(
-		leaseClient,
-		namespace,
-		hostID,
-		resourceID,
-		distlock.WithEventRecorder(&leaseObjectEventRecorder{recorder: h.eventRecorder}),
-	), nil
+func (h *helper) Locker(ctx context.Context, resourceID string) (distlock.Locker, error) {
+	Logc(ctx).Trace(">>>> kubernetes_helper.Locker")
+	defer Logc(ctx).Trace("<<<< kubernetes_helper.Locker")
+	return h.getLeaseLock(ctx, resourceID)
 }
 
 // NewHelper instantiates the Kubernetes CSI node helper.
-func NewHelper(orchestrator core.Orchestrator, kubeConfigPath string, enableForceDetach bool) (frontend.Plugin, error) {
+func NewHelper(orchestrator core.Orchestrator, hostName string, kubeConfigPath string, enableForceDetach bool) (frontend.Plugin, error) {
 	ctx := GenerateRequestContext(nil, "", ContextSourceInternal, WorkflowPluginCreate, LogLayerCSIFrontend)
 
 	Logc(ctx).Info("Initializing K8S helper frontend.")
@@ -137,6 +149,7 @@ func NewHelper(orchestrator core.Orchestrator, kubeConfigPath string, enableForc
 
 	h := &helper{
 		orchestrator:         orchestrator,
+		hostName:             hostName,
 		podsPath:             kubeConfigPath + "/pods",
 		kubeConfigPath:       kubeConfigPath,
 		publishedPaths:       make(map[string]map[string]struct{}),

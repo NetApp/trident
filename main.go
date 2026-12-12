@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/afero"
+
 	"github.com/netapp/trident/acp"
 	k8sclient "github.com/netapp/trident/cli/k8s_client"
 	"github.com/netapp/trident/config"
@@ -42,6 +44,15 @@ import (
 	"github.com/netapp/trident/internal/fiji"
 	. "github.com/netapp/trident/logging"
 	persistentstore "github.com/netapp/trident/persistent_store"
+	adaptblock "github.com/netapp/trident/pkg/host/adapter/block"
+	adaptcrypt "github.com/netapp/trident/pkg/host/adapter/cryptsetup"
+	adaptfile "github.com/netapp/trident/pkg/host/adapter/filesystem"
+	adaptnvme "github.com/netapp/trident/pkg/host/adapter/nvme"
+	svcblock "github.com/netapp/trident/pkg/host/service/block"
+	svcfile "github.com/netapp/trident/pkg/host/service/filesystem"
+	svcluks "github.com/netapp/trident/pkg/host/service/luks"
+	svcnvme "github.com/netapp/trident/pkg/host/service/nvme"
+	protnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/errors"
 	execCmd "github.com/netapp/trident/utils/exec"
@@ -345,6 +356,59 @@ func newStorageProtocolClients() (csi.StorageProtocolClients, error) {
 	}, nil
 }
 
+// HostAdapters is a carrier for initialized host adapters.
+type HostAdapters struct {
+	nvme  adaptnvme.Adapter
+	block adaptblock.Adapter
+	files adaptfile.Adapter
+	crypt adaptcrypt.Adapter
+}
+
+func NewHostAdapters(chrt string, fs afero.Fs, cmd execCmd.Command) HostAdapters {
+	return HostAdapters{
+		nvme:  adaptnvme.New(fs, cmd, adaptnvme.WithChrootPrefix(chrt)),
+		block: adaptblock.New(fs, cmd, adaptblock.WithChrootPrefix(chrt)),
+		files: adaptfile.New(fs, cmd),
+		crypt: adaptcrypt.New(cmd),
+	}
+}
+
+// HostServices is a carrier for initialized host services.
+type HostServices struct {
+	nvme  svcnvme.Service
+	block svcblock.Service
+	files svcfile.Service
+	luks  svcluks.Service
+}
+
+func NewHostServices(
+	adapters HostAdapters, controllerAPI tridentcontroller.Client, nodeHelper nodehelpers.NodeHelper,
+) HostServices {
+	luksHelper := svcluks.NewHelper(controllerAPI, nodeHelper)
+	return HostServices{
+		nvme:  svcnvme.New(adapters.nvme, adapters.block),
+		block: svcblock.New(adapters.block),
+		files: svcfile.New(adapters.files),
+		luks:  svcluks.New(adapters.crypt, adapters.block, luksHelper),
+	}
+}
+
+type HostProtocols struct {
+	nvme *protnvme.Driver
+}
+
+func NewHostProtocols(services HostServices) HostProtocols {
+	return HostProtocols{
+		nvme: protnvme.New(
+			services.nvme,
+			services.block,
+			services.luks,
+			services.files,
+			protnvme.WithDriverContext(config.CurrentDriverContext),
+		),
+	}
+}
+
 // controllerRestURL builds the HTTPS URL the node core's REST/CHAP client uses to reach the
 // Trident controller, honoring the same service host/port env vars the controller's Kubernetes
 // Service injects into the node pod.
@@ -546,7 +610,7 @@ func main() {
 			if err != nil {
 				Log().WithError(err).Fatal("Unable to start the K8S hybrid controller frontend.")
 			}
-			hybridNodeFrontend, err = k8snodehelper.NewHelper(orchestrator, *k8sConfigPath, *enableForceDetach)
+			hybridNodeFrontend, err = k8snodehelper.NewHelper(orchestrator, *csiNodeName, *k8sConfigPath, *enableForceDetach)
 			if err != nil {
 				Log().WithError(err).Fatal("Unable to start the K8S hybrid node frontend.")
 			}
@@ -610,7 +674,11 @@ func main() {
 				Log().Fatalf("Unable to wire Trident controller client. %v", wireErr)
 			}
 
+			adapters := NewHostAdapters(osutils.ChrootPathPrefix, afero.NewOsFs(), execCmd.NewCommand())
+			services := NewHostServices(adapters, controllerClient, nodeHelper)
+			protocols := NewHostProtocols(services)
 			nodeCore = nodecore.NewCore(
+				protocols.nvme,
 				nodecore.WithController(nodecore.NewController(controllerClient, restClient)),
 				nodecore.WithNodeHelper(nodeHelper),
 				nodecore.WithHostName(*csiNodeName),

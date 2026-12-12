@@ -28,7 +28,7 @@ func (e *fakeExitError) Error() string { return e.msg }
 func (e *fakeExitError) ExitCode() int { return e.code }
 
 func newTestAdapter(cmd *mockexec.MockCommand) Adapter {
-	return New(WithCommand(cmd), WithFs(afero.NewMemMapFs()))
+	return New(afero.NewMemMapFs(), cmd)
 }
 
 func TestMount_EmptySource(t *testing.T) {
@@ -142,7 +142,7 @@ func TestBindMount_CreatesMissingTarget(t *testing.T) {
 
 	cmd.EXPECT().Execute(gomock.Any(), "mount", "-o", "bind", "/dev/dm-3", target).Return([]byte(""), nil)
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	assert.NoError(t, a.BindMount(context.Background(), "/dev/dm-3", target, ""))
 
 	exists, err := afero.Exists(fs, target)
@@ -159,7 +159,7 @@ func TestBindMount_ExistingTargetIsNotOpened(t *testing.T) {
 
 	cmd.EXPECT().Execute(gomock.Any(), "mount", "-o", "bind", "/dev/dm-3", target).Return([]byte(""), nil)
 
-	a := New(WithCommand(cmd), WithFs(noOpenFs{Fs: base}))
+	a := New(noOpenFs{Fs: base}, cmd)
 	assert.NoError(t, a.BindMount(context.Background(), "/dev/dm-3", target, ""))
 }
 
@@ -174,7 +174,7 @@ func TestUmount_Success(t *testing.T) {
 		gomock.Any(), "umount", umountTimeout, true, "/mnt/vol",
 	).Return([]byte(""), nil)
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.NoError(t, err)
 
@@ -193,7 +193,7 @@ func TestUmount_RemoveFailure_IsNotReturned(t *testing.T) {
 		gomock.Any(), "umount", umountTimeout, true, "/mnt/vol",
 	).Return([]byte(""), nil)
 
-	a := New(WithCommand(cmd), WithFs(afero.NewReadOnlyFs(mem)))
+	a := New(afero.NewReadOnlyFs(mem), cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.NoError(t, err)
 
@@ -208,20 +208,20 @@ func TestRemoveMountPoint(t *testing.T) {
 		fs := afero.NewMemMapFs()
 		require.NoError(t, fs.MkdirAll("/staging/tmp_mnt", 0o750))
 
-		require.NoError(t, New(WithFs(fs)).RemoveMountPoint(ctx, "/staging/tmp_mnt"))
+		require.NoError(t, New(fs, tridentexec.NewCommand()).RemoveMountPoint(ctx, "/staging/tmp_mnt"))
 		exists, _ := afero.Exists(fs, "/staging/tmp_mnt")
 		assert.False(t, exists)
 	})
 
 	t.Run("missing directory", func(t *testing.T) {
-		assert.NoError(t, New(WithFs(afero.NewMemMapFs())).RemoveMountPoint(ctx, "/staging/tmp_mnt"))
+		assert.NoError(t, New(afero.NewMemMapFs(), tridentexec.NewCommand()).RemoveMountPoint(ctx, "/staging/tmp_mnt"))
 	})
 
 	t.Run("remove failure is returned", func(t *testing.T) {
 		mem := afero.NewMemMapFs()
 		require.NoError(t, mem.MkdirAll("/staging/tmp_mnt", 0o750))
 
-		err := New(WithFs(afero.NewReadOnlyFs(mem))).RemoveMountPoint(ctx, "/staging/tmp_mnt")
+		err := New(afero.NewReadOnlyFs(mem), tridentexec.NewCommand()).RemoveMountPoint(ctx, "/staging/tmp_mnt")
 		assert.ErrorContains(t, err, "removing mount point /staging/tmp_mnt")
 	})
 }
@@ -237,7 +237,7 @@ func TestUmount_NotMounted_Idempotent(t *testing.T) {
 		gomock.Any(), "umount", umountTimeout, true, "/mnt/vol",
 	).Return([]byte("umount: /mnt/vol: not mounted"), &fakeExitError{code: 1, msg: "exit status 1"})
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.NoError(t, err)
 
@@ -254,7 +254,7 @@ func TestUmount_Error_Structured(t *testing.T) {
 		gomock.Any(), "umount", umountTimeout, true, "/mnt/vol",
 	).Return([]byte("umount: /mnt/vol: target is busy"), &fakeExitError{code: 1, msg: "exit status 1"})
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.Error(t, err)
 	assert.True(t, IsTargetBusyError(err))
@@ -277,7 +277,7 @@ func TestUmount_Timeout_ForceRetry(t *testing.T) {
 		).Return([]byte(""), nil),
 	)
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.NoError(t, err)
 
@@ -300,7 +300,7 @@ func TestUmount_Timeout_ForceAlsoFails(t *testing.T) {
 		).Return([]byte("umount: /mnt/vol: target is busy"), &fakeExitError{code: 1, msg: "exit status 1"}),
 	)
 
-	a := New(WithCommand(cmd), WithFs(fs))
+	a := New(fs, cmd)
 	err := a.Umount(context.Background(), "/mnt/vol")
 	assert.Error(t, err)
 	assert.True(t, IsTargetBusyError(err))

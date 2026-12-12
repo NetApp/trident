@@ -6,11 +6,14 @@ package filesystem
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/spf13/afero"
 
 	tridentexec "github.com/netapp/trident/utils/exec"
 )
+
+const msgFailedConstructor = "failed to construct filesystem adapter"
 
 // Adapter wraps the mount binary and /proc/self/mountinfo for mounting
 // block devices and querying mount state.
@@ -49,22 +52,21 @@ type Adapter interface {
 }
 
 type adapter struct {
-	cmd tridentexec.Command
 	fs  afero.Fs
+	cmd tridentexec.Command
 }
 
-type Option func(*adapter)
+// NewDefault initializes an Adapter with the stock filesystem and command runner.
+func NewDefault() Adapter { return New(afero.NewOsFs(), tridentexec.NewCommand()) }
 
-func WithCommand(cmd tridentexec.Command) Option { return func(a *adapter) { a.cmd = cmd } }
-func WithFs(fs afero.Fs) Option                  { return func(a *adapter) { a.fs = fs } }
-
-func New(opts ...Option) Adapter {
-	a := &adapter{
-		cmd: tridentexec.NewCommand(),
-		fs:  afero.NewOsFs(),
+// New requires all structural dependencies for the Adapter.
+// If any required dependency is nil, the constructor panics.
+func New(fs afero.Fs, cmd tridentexec.Command) Adapter {
+	switch {
+	case fs == nil:
+		panic(fmt.Sprintf("%s: nil filesystem", msgFailedConstructor))
+	case cmd == nil:
+		panic(fmt.Sprintf("%s: nil command", msgFailedConstructor))
 	}
-	for _, opt := range opts {
-		opt(a)
-	}
-	return a
+	return &adapter{fs: fs, cmd: cmd}
 }

@@ -241,14 +241,13 @@ func (c *Core) readAllTrackingFiles(ctx context.Context) []models.VolumePublishI
 	return publishInfos
 }
 
-// orchestratorErrorForLockError converts lock errors from WithLock
-// calls into business logic errors. It should wrap lockErr's instead
-// of replacing them.
+// orchestratorError converts lock errors from WithLock calls, for any storage protocol, into business logic errors.
+// It should wrap lockErr's instead of replacing them.
 //
 // Example:
 //
 //	fmt.Errorf("%w: %w", orchestratorErr, lockErr)
-func orchestratorErrorForLockError(lockErr error) error {
+func orchestratorError(lockErr error) error {
 	switch {
 	case errors.Is(lockErr, distlock.ErrLockAcquireConflict):
 		return fmt.Errorf("%w: %w", errors.VolumeStateError("lock is unavailable"), lockErr)

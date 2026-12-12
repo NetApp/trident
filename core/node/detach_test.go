@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1180,6 +1181,28 @@ func TestDetachNVMeVolume_DriverDetachError(t *testing.T) {
 	assert.Contains(t, err.Error(), "failed to get NVMe device")
 }
 
+func TestDetachNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			mocks.NVMeDriver.EXPECT().Detach(gomock.Any(), "test-volume", gomock.Any(), gomock.Any()).Return(tc.err)
+
+			err := detachNVMe(core, mocks, samplePublishInfo(NVMe), false)
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
 func TestDetachNVMeVolume_TrackingInfoWithoutDeviceStack(t *testing.T) {
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
@@ -1313,7 +1336,7 @@ func TestDetachInternal_LockForErrorStopsBeforeProtocolDetach(t *testing.T) {
 	ti := sampleTrackingInfo(ISCSI)
 
 	nodeHelper.EXPECT().ReadTrackingInfo(ctx, "test-volume").Return(ti, nil).Times(1)
-	nodeHelper.EXPECT().LockFor(ctx, "test-volume", "test-node", &ti.VolumePublishInfo).
+	nodeHelper.EXPECT().LockFor(ctx, "test-volume", &ti.VolumePublishInfo).
 		Return(nil, errors.New("lease API unavailable")).Times(1)
 
 	err := core.detach(ctx, "test-volume", false)

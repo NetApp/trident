@@ -10,10 +10,11 @@ import (
 	"go.uber.org/mock/gomock"
 
 	mockexec "github.com/netapp/trident/mocks/mock_utils/mock_exec"
+	tridentexec "github.com/netapp/trident/utils/exec"
 )
 
 func TestNew_Defaults(t *testing.T) {
-	a, ok := New().(*adapter)
+	a, ok := NewDefault().(*adapter)
 
 	assert.True(t, ok)
 	assert.NotNil(t, a.cmd)
@@ -25,7 +26,7 @@ func TestNew_Options(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	cmd := mockexec.NewMockCommand(gomock.NewController(t))
 
-	a := New(WithFs(fs), WithCommand(cmd), WithChrootPrefix("/host")).(*adapter)
+	a := New(fs, cmd, WithChrootPrefix("/host")).(*adapter)
 
 	assert.Same(t, fs, a.fs)
 	assert.Equal(t, cmd, a.cmd)
@@ -33,7 +34,12 @@ func TestNew_Options(t *testing.T) {
 }
 
 func TestNew_LaterOptionWins(t *testing.T) {
-	a := New(WithChrootPrefix("/one"), WithChrootPrefix("/two")).(*adapter)
+	a := NewDefault(WithChrootPrefix("/one"), WithChrootPrefix("/two")).(*adapter)
 
 	assert.Equal(t, "/two", a.chrt)
+}
+
+func TestNew_PanicsOnNilDependency(t *testing.T) {
+	assert.PanicsWithValue(t, msgFailedConstructor+": nil filesystem", func() { New(nil, tridentexec.NewCommand()) })
+	assert.PanicsWithValue(t, msgFailedConstructor+": nil command", func() { New(afero.NewMemMapFs(), nil) })
 }

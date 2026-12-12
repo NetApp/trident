@@ -1205,8 +1205,8 @@ func IsIncorrectLUKSPassphraseError(err error) bool {
 	if err == nil {
 		return false
 	}
-	_, ok := err.(*incorrectLUKSPassphrase)
-	return ok
+	var errPtr *incorrectLUKSPassphrase
+	return errors.As(err, &errPtr)
 }
 
 // ///////////////////////////////////////////////////////////////////////////

@@ -2,7 +2,11 @@
 
 package nvme
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/netapp/trident/pkg/locks/distlock"
+)
 
 // LUKSPassphraseError reports that Attach could not verify or rotate the LUKS passphrase. It is the last attach
 // step, so the device stack is already set up and formatted (and mounted, if a mount point was given), and the
@@ -22,4 +26,10 @@ func (e *LUKSPassphraseError) Unwrap() error { return e.err }
 func IsLUKSPassphraseError(err error) bool {
 	var target *LUKSPassphraseError
 	return errors.As(err, &target)
+}
+
+// isLeaseError reports whether err is a failure to acquire or release the volume's LUKS lease, as opposed to a
+// failure of the LUKS operation run under it.
+func isLeaseError(err error) bool {
+	return errors.Is(err, distlock.ErrLockAcquireConflict) || errors.Is(err, distlock.ErrLockDeleteFailed)
 }

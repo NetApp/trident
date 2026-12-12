@@ -128,7 +128,7 @@ func NewTridentOrchestrator(client persistentstore.Client) (*TridentOrchestrator
 		fcp:                fcpClent,
 		mount:              mountClient,
 		fs:                 filesystem.New(mountClient),
-		nvme:               hostnvme.New(hostnvme.WithDriverContext(config.CurrentDriverContext)),
+		nvme:               hostnvme.NewStandalone(config.CurrentDriverContext),
 	}, nil
 }
 

@@ -417,7 +417,7 @@ func TestAttach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed attach unpublishes and disconnects the subsystem", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := newDriver(WithNVMe(n))
+		d := newDriver(withNVMe(n))
 
 		_, err := d.Attach(ctx, "vol1", spec())
 
@@ -428,7 +428,7 @@ func TestAttach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed attach keeps the subsystem of another published namespace", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := newDriver(WithNVMe(n))
+		d := newDriver(withNVMe(n))
 		d.Store(ctx, "vol2", trackingInfo("nqn.sub", "ns-2", "1.1.1.1"))
 
 		_, err := d.Attach(ctx, "vol1", spec())
@@ -440,7 +440,7 @@ func TestAttach_PublishedSessions(t *testing.T) {
 
 	t.Run("a failed attach keeps a namespace it did not publish", func(t *testing.T) {
 		n := &attachNVMe{connectErr: connectErr}
-		d := newDriver(WithNVMe(n))
+		d := newDriver(withNVMe(n))
 		d.Store(ctx, "vol1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
 
 		_, err := d.Attach(ctx, "vol1", spec())

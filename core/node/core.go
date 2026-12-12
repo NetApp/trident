@@ -122,7 +122,7 @@ type Core struct {
 	mount   mount.Mount
 	osutils osutils.Utils
 
-	// nvmeDriver is the NVMe host storage stack. NewCore builds the default one if no option sets it.
+	// nvmeDriver is the NVMe host storage protocol. It is required.
 	nvmeDriver storage.Protocol
 }
 
@@ -131,12 +131,6 @@ type Option func(*Core)
 func WithFCP(f fcp.FCP) Option {
 	return func(core *Core) {
 		core.fcp = f
-	}
-}
-
-func WithNVMeDriver(d storage.Protocol) Option {
-	return func(core *Core) {
-		core.nvmeDriver = d
 	}
 }
 
@@ -253,8 +247,13 @@ func (c *Core) SetController(controller Controller) {
 	c.controller = controller
 }
 
-func NewCore(opts ...Option) *Core {
+// NewCore panics if the NVMe protocol is nil.
+func NewCore(nvmeDriver storage.Protocol, opts ...Option) *Core {
+	if nvmeDriver == nil {
+		panic("failed to construct node core: nil NVMe protocol")
+	}
 	core := &Core{
+		nvmeDriver:  nvmeDriver,
 		volumeLocks: locks.NewGCNamedMutex(),
 		readyChan:   make(chan struct{}),
 		readyOnce:   sync.Once{},
@@ -262,14 +261,10 @@ func NewCore(opts ...Option) *Core {
 	for _, opt := range opts {
 		opt(core)
 	}
-	if core.nvmeDriver == nil {
-		core.nvmeDriver = newNVMeDriver(core)
-	}
 
 	// Initialize self-healing maps.
 	publishedISCSISessions = models.NewISCSISessions()
 	currentISCSISessions = models.NewISCSISessions()
-
 	return core
 }
 

@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -380,6 +381,28 @@ func TestExpandNVMeVolume_DriverErrorReturnedUnwrapped(t *testing.T) {
 	assert.Same(t, driverErr, err)
 }
 
+func TestExpandNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			mocks.NVMeDriver.EXPECT().Expand(gomock.Any(), "test-vol", gomock.Any(), gomock.Any()).Return(tc.err)
+
+			err := expandNVMe(core, mocks, sampleNVMeTrackingInfo(), 1024, nil)
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
 // NVMe does not support RWX LUKS volumes, so a LUKS expand takes no distributed lease.
 func TestExpandNVMeVolume_LUKSTakesNoLease(t *testing.T) {
 	nodeHelper := mockNodeHelpers.NewMockNodeHelper(gomock.NewController(t))
@@ -586,7 +609,7 @@ func TestExpandFilesystemAndLUKS_LUKSLockForErrorPropagates(t *testing.T) {
 	pi.LUKSEncryption = "true"
 	pi.DevicePath = "/dev/mapper/luks-abc"
 	secrets := map[string]string{"luks-passphrase": "secret"}
-	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", "test-node", pi).Return(nil, errors.New("no k8s client"))
+	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", pi).Return(nil, errors.New("no k8s client"))
 	// No Command.ExecuteWithTimeoutAndInput expectation: cryptsetup must not run without the lock.
 
 	err := core.expandFilesystemAndLUKS(context.Background(), "test-vol", pi, 1024, secrets, 0, 0)
@@ -605,7 +628,7 @@ func TestExpandFilesystemAndLUKS_LUKSLockConflictSkipsResize(t *testing.T) {
 	locker := lockerFunc(func(ctx context.Context, fn func(context.Context) error) error {
 		return distlock.ErrLockAcquireConflict
 	})
-	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", "test-node", pi).Return(locker, nil)
+	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", pi).Return(locker, nil)
 	// No Command.ExecuteWithTimeoutAndInput expectation: cryptsetup must not run without the lock.
 
 	err := core.expandFilesystemAndLUKS(context.Background(), "test-vol", pi, 1024, secrets, 0, 0)
@@ -629,7 +652,7 @@ func TestExpandFilesystemAndLUKS_LUKSResizeRunsInsideLock(t *testing.T) {
 		defer func() { lockHeld = false }()
 		return fn(ctx)
 	})
-	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", "test-node", pi).Return(locker, nil)
+	nodeHelper.EXPECT().LockFor(gomock.Any(), "test-vol", pi).Return(locker, nil)
 
 	// Only exercised on linux; harmless if never called (darwin/windows).
 	resizeCalled := false

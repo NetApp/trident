@@ -17,8 +17,12 @@ import (
 	"github.com/netapp/trident/utils/models"
 )
 
-// temporaryMountDir is the directory under the staging path where EnsureExpand mounts the device.
-const temporaryMountDir = "tmp_mnt"
+const (
+	msgFailedConstructor = "failed to construct filesystem service"
+
+	// temporaryMountDir is the directory under the staging path where EnsureExpand mounts the device.
+	temporaryMountDir = "tmp_mnt"
+)
 
 type Type = models.FilesystemType
 
@@ -84,18 +88,13 @@ type service struct {
 	filesystem filesystem.Adapter
 }
 
-type Option func(*service)
-
-func WithMountAdapter(m filesystem.Adapter) Option { return func(s *service) { s.filesystem = m } }
-
-func New(opts ...Option) Service {
-	s := &service{
-		filesystem: filesystem.New(),
+// New requires all structural dependencies for the Service.
+// If any required dependency is nil, the constructor panics.
+func New(f filesystem.Adapter) Service {
+	if f == nil {
+		panic(fmt.Sprintf("%s: nil filesystem adapter", msgFailedConstructor))
 	}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
+	return &service{filesystem: f}
 }
 
 // EnsureMount mounts source at a supplied target mountpoint.

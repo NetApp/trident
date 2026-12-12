@@ -19,7 +19,7 @@ func TestEnsureExpand_OverFakeHost(t *testing.T) {
 	ctx := context.Background()
 	fa := filesystem.NewFake(test.NewFakeHost())
 	fa.StageFilesystemSize(testTmpMount, 100)
-	s := New(WithMountAdapter(fa))
+	s := New(fa)
 
 	before, after, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "discard", Xfs)
 
@@ -34,7 +34,7 @@ func TestEnsureExpand_OverFakeHost(t *testing.T) {
 func TestEnsureExpand_OverFakeHostMountsAtTemporaryPath(t *testing.T) {
 	ctx := context.Background()
 	fa := filesystem.NewFake(test.NewFakeHost())
-	s := New(WithMountAdapter(fa))
+	s := New(fa)
 
 	// No staged size: the first Size read fails with the mount still in place, which must then be removed.
 	_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Ext4)

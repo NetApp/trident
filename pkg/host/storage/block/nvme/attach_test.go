@@ -15,6 +15,7 @@ import (
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
+	"github.com/netapp/trident/pkg/locks/distlock"
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
@@ -24,6 +25,7 @@ type staleLUKS struct {
 	mapper   *luks.Device
 	err      error
 	closed   string
+	closeVol luks.VolumeInfo
 	closeErr error
 }
 
@@ -31,8 +33,8 @@ func (l *staleLUKS) DeviceByInternalID(context.Context, string) (*luks.Device, e
 	return l.mapper, l.err
 }
 
-func (l *staleLUKS) EnsureClose(_ context.Context, dmUUID string, _ bool) error {
-	l.closed = dmUUID
+func (l *staleLUKS) EnsureClose(_ context.Context, volInfo luks.VolumeInfo, dmUUID string, _ bool) error {
+	l.closed, l.closeVol = dmUUID, volInfo
 	return l.closeErr
 }
 
@@ -51,6 +53,7 @@ func (b *staleBlock) IsMapperStale(_ context.Context, dmUUID, baseDeviceName str
 func TestCloseStaleMapper(t *testing.T) {
 	ctx := context.Background()
 	mapper := luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")
+	volInfo := luks.VolumeInfo{Name: "pvc-1", UUID: "trident_pvc_1", Access: config.ReadWriteMany}
 
 	tests := map[string]struct {
 		luks      *staleLUKS
@@ -75,9 +78,9 @@ func TestCloseStaleMapper(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			d := newDriver(WithLUKS(tc.luks), WithBlock(tc.block))
+			d := newDriver(withLUKS(tc.luks), withBlock(tc.block))
 
-			err := d.closeStaleMapper(ctx, "trident_pvc_1", "nvme0n1")
+			err := d.closeStaleMapper(ctx, volInfo, "nvme0n1")
 
 			if tc.wantErr != "" {
 				assert.EqualError(t, err, tc.wantErr)
@@ -90,6 +93,7 @@ func TestCloseStaleMapper(t *testing.T) {
 			}
 			if tc.wantClose {
 				assert.Equal(t, "CRYPT-LUKS2-x", tc.luks.closed)
+				assert.Equal(t, volInfo, tc.luks.closeVol, "the close is locked like the open that follows")
 			} else {
 				assert.Empty(t, tc.luks.closed)
 			}
@@ -152,7 +156,7 @@ func TestAttach_FailedAttachByDriverContext(t *testing.T) {
 
 	t.Run("CSI removes the session it published and disconnects", func(t *testing.T) {
 		n := &failingConnectNVMe{}
-		d := newDriver(WithDriverContext(config.ContextCSI), WithNVMe(n))
+		d := newDriver(WithDriverContext(config.ContextCSI), withNVMe(n))
 
 		_, err := d.Attach(context.Background(), "pvc-1", spec)
 
@@ -163,7 +167,7 @@ func TestAttach_FailedAttachByDriverContext(t *testing.T) {
 
 	t.Run("Docker publishes nothing and leaves the subsystem connected", func(t *testing.T) {
 		n := &failingConnectNVMe{}
-		d := newDriver(WithDriverContext(config.ContextDocker), WithNVMe(n))
+		d := newDriver(WithDriverContext(config.ContextDocker), withNVMe(n))
 
 		_, err := d.Attach(context.Background(), "pvc-1", spec)
 
@@ -175,52 +179,59 @@ func TestAttach_FailedAttachByDriverContext(t *testing.T) {
 
 type passphraseLUKS struct {
 	luks.Service
-	internalID, devicePath string
-	opts                   *luks.EnsurePassphraseOptions
-	err                    error
-}
-
-func (l *passphraseLUKS) ExtractSecrets(map[string]string) (luks.Secret, luks.Secret) {
-	return luks.Secret{}, luks.Secret{}
+	called     bool
+	devicePath string
+	volInfo    luks.VolumeInfo
+	err        error
 }
 
 func (l *passphraseLUKS) EnsurePassphrase(
-	_ context.Context, internalID, devicePath string, _, _ luks.Secret, opts *luks.EnsurePassphraseOptions,
+	_ context.Context, rawPath string, volInfo luks.VolumeInfo, _ luks.SecretInfo,
 ) error {
-	l.internalID, l.devicePath, l.opts = internalID, devicePath, opts
+	l.called, l.devicePath, l.volInfo = true, rawPath, volInfo
 	return l.err
 }
 
 func TestEnsureAttachedPassphrase(t *testing.T) {
 	spec := &models.VolumeAttachSpec{InternalID: "trident_pvc_1"}
 	spec.Encryption = models.EncryptionLUKS
+	spec.ProvisionerAccessMode = config.ReadWriteMany
 
 	t.Run("records against the volume", func(t *testing.T) {
 		l := &passphraseLUKS{}
-		d := newDriver(WithLUKS(l))
+		d := newDriver(withLUKS(l))
 
-		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "pvc-1", spec, "/dev/nvme0n1"))
-		assert.Equal(t, "trident_pvc_1", l.internalID)
+		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "/dev/nvme0n1", "pvc-1", spec))
+		assert.Equal(t, luks.VolumeInfo{Name: "pvc-1", UUID: "trident_pvc_1", Access: config.ReadWriteMany}, l.volInfo)
 		assert.Equal(t, "/dev/nvme0n1", l.devicePath)
-		assert.Equal(t, "pvc-1", l.opts.VolumeID)
 	})
 
 	t.Run("failure is a passphrase error", func(t *testing.T) {
 		rotateErr := errors.New("no working passphrase provided")
-		d := newDriver(WithLUKS(&passphraseLUKS{err: rotateErr}))
+		d := newDriver(withLUKS(&passphraseLUKS{err: rotateErr}))
 
-		err := d.ensureAttachedPassphrase(context.Background(), "pvc-1", spec, "/dev/nvme0n1")
+		err := d.ensureAttachedPassphrase(context.Background(), "/dev/nvme0n1", "pvc-1", spec)
 
 		assert.True(t, IsLUKSPassphraseError(err))
 		assert.ErrorIs(t, err, rotateErr)
 		assert.EqualError(t, err, "could not set LUKS volume passphrase; no working passphrase provided")
 	})
 
+	t.Run("a lease held by another host is a retriable passphrase error", func(t *testing.T) {
+		d := newDriver(withLUKS(&passphraseLUKS{err: errLeaseConflict}))
+
+		err := d.ensureAttachedPassphrase(context.Background(), "/dev/nvme0n1", "pvc-1", spec)
+
+		assert.True(t, IsLUKSPassphraseError(err))
+		assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
+		assert.EqualError(t, err, "could not set LUKS volume passphrase; lock held by another host: held by node-b")
+	})
+
 	t.Run("not encrypted", func(t *testing.T) {
 		l := &passphraseLUKS{}
-		d := newDriver(WithLUKS(l))
+		d := newDriver(withLUKS(l))
 
-		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "pvc-1", &models.VolumeAttachSpec{}, ""))
-		assert.Nil(t, l.opts)
+		require.NoError(t, d.ensureAttachedPassphrase(context.Background(), "", "pvc-1", &models.VolumeAttachSpec{}))
+		assert.False(t, l.called)
 	})
 }

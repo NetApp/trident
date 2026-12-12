@@ -30,8 +30,12 @@ var (
 	ErrUnknownFilesystem = errors.New("unknown filesystem type")
 )
 
-// maxStackDepth bounds the slaves and holders walks, as a defense against cycles.
-const maxStackDepth = 8
+const (
+	msgFailedConstructor = "failed to construct block device service"
+
+	// maxStackDepth bounds the slaves and holders walks, as a defense against cycles.
+	maxStackDepth = 8
+)
 
 type (
 	Device         = block.Device
@@ -116,18 +120,13 @@ type service struct {
 	block block.Adapter
 }
 
-type Option func(*service)
-
-func WithBlockAdapter(b block.Adapter) Option { return func(s *service) { s.block = b } }
-
-func New(opts ...Option) Service {
-	s := &service{
-		block: block.New(),
+// New requires all structural dependencies for the Service.
+// If any required dependency is nil, the constructor panics.
+func New(b block.Adapter) Service {
+	if b == nil {
+		panic(fmt.Sprintf("%s: nil block adapter", msgFailedConstructor))
 	}
-	for _, opt := range opts {
-		opt(s)
-	}
-	return s
+	return &service{block: b}
 }
 
 // IsReadable attempts a single 4 KiB read from devicePath and returns nil on

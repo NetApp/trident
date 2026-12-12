@@ -1,4 +1,4 @@
-// Copyright 2022 NetApp, Inc. All Rights Reserved.
+// Copyright 2026 NetApp, Inc. All Rights Reserved.
 
 package kubernetes
 
@@ -43,7 +43,7 @@ func TestNewHelper(t *testing.T) {
 	aPath := "/var/lib/kubelet"
 	mockCtrl := gomock.NewController(t)
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
-	help, err := NewHelper(orchestrator, aPath, false)
+	help, err := NewHelper(orchestrator, "", aPath, false)
 	assert.NoError(t, err, "expected no error during helper initialization")
 	h, ok := help.(*helper)
 	if !ok {
@@ -57,7 +57,7 @@ func TestNewHelper_VolumeStatsManagerInitialization(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
 
-	help, err := NewHelper(orchestrator, aPath, false)
+	help, err := NewHelper(orchestrator, "", aPath, false)
 	assert.NoError(t, err, "expected no error during helper initialization")
 	assert.NotNil(t, help, "expected helper to not be nil")
 
@@ -79,7 +79,7 @@ func TestNewHelper_WithForceDetachEnabled(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
 
-	help, err := NewHelper(orchestrator, aPath, true)
+	help, err := NewHelper(orchestrator, "", aPath, true)
 	assert.NoError(t, err, "expected no error during helper initialization")
 
 	h, ok := help.(*helper)
@@ -105,7 +105,7 @@ func TestNewHelper_VolumeStatsManagerInitializationFailure(t *testing.T) {
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
 
 	// Test with standard initialization - should succeed
-	help, err := NewHelper(orchestrator, aPath, false)
+	help, err := NewHelper(orchestrator, "", aPath, false)
 
 	// In normal conditions, initialization succeeds
 	assert.NoError(t, err, "expected no error in normal conditions")
@@ -156,7 +156,7 @@ func TestGetName(t *testing.T) {
 func TestVersion(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
-	h, _ := NewHelper(orchestrator, "", false)
+	h, _ := NewHelper(orchestrator, "", "", false)
 	assert.Equal(t, "unknown", h.Version())
 }
 
@@ -422,7 +422,7 @@ func TestDiscoverPVCsToPublishedPaths(t *testing.T) {
 	defer func() { osFs = afero.NewOsFs() }()
 	osFs = afero.NewMemMapFs()
 
-	help, _ := NewHelper(orchestrator, "/var/lib/kubelet", false)
+	help, _ := NewHelper(orchestrator, "", "/var/lib/kubelet", false)
 	h, ok := help.(*helper)
 	if !ok {
 		t.Fatal("Could not cast helper to a NodeHelper!")
@@ -446,7 +446,7 @@ func TestDiscoverPVCsToPublishedPaths_ReadDirFails(t *testing.T) {
 	defer func() { osFs = afero.NewOsFs() }()
 	osFs = afero.NewMemMapFs()
 
-	help, _ := NewHelper(orchestrator, "/var/lib/kubelet", false)
+	help, _ := NewHelper(orchestrator, "", "/var/lib/kubelet", false)
 	h, ok := help.(*helper)
 	if !ok {
 		t.Fatal("Could not case helper to a NodeHelper!")
@@ -478,7 +478,7 @@ func TestDiscoverPVCsToPublishedPathsRawDevices(t *testing.T) {
 	defer func() { osFs = afero.NewOsFs() }()
 	osFs = afero.NewMemMapFs()
 
-	help, _ := NewHelper(orchestrator, "/var/lib/kubelet", false)
+	help, _ := NewHelper(orchestrator, "", "/var/lib/kubelet", false)
 	h, ok := help.(*helper)
 	if !ok {
 		t.Fatal("Could not cast helper to a NodeHelper!")
@@ -517,7 +517,7 @@ func TestDiscoverPVCsToPublishedPathsRawDevices_EmptyMap(t *testing.T) {
 	defer func() { osFs = afero.NewOsFs() }()
 	osFs = afero.NewMemMapFs()
 
-	help, _ := NewHelper(orchestrator, "/var/lib/kubelet", false)
+	help, _ := NewHelper(orchestrator, "", "/var/lib/kubelet", false)
 	h, ok := help.(*helper)
 	if !ok {
 		t.Fatal("Could not cast helper to a NodeHelper!")
@@ -571,7 +571,7 @@ func rwxLUKSPublishInfo() *models.VolumePublishInfo {
 // rather than panicking.
 func TestLockFor_NilPublishInfo(t *testing.T) {
 	h := newLockForHelper(t)
-	_, err := h.LockFor(context.Background(), "vol-1", "host-1", nil)
+	_, err := h.LockFor(context.Background(), "vol-1", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "publishInfo is nil")
 }
@@ -583,7 +583,7 @@ func TestLockFor_NonLUKSVolume_NilClient_ReturnsNoop(t *testing.T) {
 	h := newLockForHelper(t)                   // k8sClients is nil
 	publishInfo := &models.VolumePublishInfo{} // no LUKS, no RWX
 
-	locker, err := h.LockFor(context.Background(), "vol-1", "host-1", publishInfo)
+	locker, err := h.LockFor(context.Background(), "vol-1", publishInfo)
 	require.NoError(t, err)
 	assert.IsType(t, &distlock.NoopLock{}, locker, "non-LUKS volume must get a NoopLock regardless of client state")
 }
@@ -592,7 +592,7 @@ func TestLockFor_NonLUKSVolume_NilClient_ReturnsNoop(t *testing.T) {
 // correctly fails when k8sClients is nil, because it genuinely needs the distributed lock.
 func TestLockFor_RWXLUKSVolume_NilClient_ReturnsError(t *testing.T) {
 	h := newLockForHelper(t) // k8sClients is nil
-	_, err := h.LockFor(context.Background(), "vol-1", "host-1", rwxLUKSPublishInfo())
+	_, err := h.LockFor(context.Background(), "vol-1", rwxLUKSPublishInfo())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "k8s clients are nil")
 }
@@ -602,12 +602,12 @@ func TestLockFor_RWXLUKSVolume_NilClient_ReturnsError(t *testing.T) {
 func TestLockFor_RWXLUKSVolume_KubeClientWithoutNamespace_ReturnsError(t *testing.T) {
 	h := newLockForHelper(t)
 	// k8sClients nil → no clients
-	_, err := h.LockFor(context.Background(), "vol-1", "host-1", rwxLUKSPublishInfo())
+	_, err := h.LockFor(context.Background(), "vol-1", rwxLUKSPublishInfo())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "k8s clients are nil")
 
 	h.k8sClients = &clik8sclient.Clients{KubeClient: &kubernetes.Clientset{}} // Namespace empty
-	_, err = h.LockFor(context.Background(), "vol-1", "host-1", rwxLUKSPublishInfo())
+	_, err = h.LockFor(context.Background(), "vol-1", rwxLUKSPublishInfo())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "k8s namespace is empty")
 }
@@ -620,12 +620,12 @@ func TestLockFor_RWXLUKSVolume_EmptyResourceID_ReturnsError(t *testing.T) {
 		Namespace:  "trident",
 		KubeClient: &kubernetes.Clientset{},
 	}
-	_, err := h.LockFor(context.Background(), "", "host-1", rwxLUKSPublishInfo())
+	_, err := h.LockFor(context.Background(), "", rwxLUKSPublishInfo())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resourceID is empty")
 }
 
-// TestLockFor_RWXLUKSVolume_EmptyHostID_ReturnsError ensures hostID is validated
+// TestLockFor_RWXLUKSVolume_EmptyHostID_ReturnsError ensures the helper host name is validated
 // only for volumes that actually need a lease.
 func TestLockFor_RWXLUKSVolume_EmptyHostID_ReturnsError(t *testing.T) {
 	h := newLockForHelper(t)
@@ -633,9 +633,52 @@ func TestLockFor_RWXLUKSVolume_EmptyHostID_ReturnsError(t *testing.T) {
 		Namespace:  "trident",
 		KubeClient: &kubernetes.Clientset{},
 	}
-	_, err := h.LockFor(context.Background(), "vol-1", "", rwxLUKSPublishInfo())
+	_, err := h.LockFor(context.Background(), "vol-1", rwxLUKSPublishInfo())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "hostID is empty")
+	assert.Contains(t, err.Error(), "hostName is empty")
+}
+
+// Locker has no publish info to decide with; the caller already decided a lease is needed.
+func TestLocker(t *testing.T) {
+	ctx := context.Background()
+	clients := &clik8sclient.Clients{Namespace: "trident", KubeClient: &kubernetes.Clientset{}}
+
+	t.Run("returns a lease lock", func(t *testing.T) {
+		h := newLockForHelper(t)
+		h.hostName, h.k8sClients = "node-a", clients
+
+		locker, err := h.Locker(ctx, "vol-1")
+
+		require.NoError(t, err)
+		assert.IsType(t, &distlock.LeaseLock{}, locker)
+	})
+
+	t.Run("empty resource ID", func(t *testing.T) {
+		h := newLockForHelper(t)
+		h.hostName, h.k8sClients = "node-a", clients
+
+		_, err := h.Locker(ctx, "")
+
+		assert.ErrorContains(t, err, "resourceID is empty")
+	})
+
+	t.Run("nil clients is an error, not a no-op", func(t *testing.T) {
+		h := newLockForHelper(t)
+		h.hostName = "node-a"
+
+		_, err := h.Locker(ctx, "vol-1")
+
+		assert.ErrorContains(t, err, "k8s clients are nil")
+	})
+
+	t.Run("empty host name", func(t *testing.T) {
+		h := newLockForHelper(t)
+		h.k8sClients = clients
+
+		_, err := h.Locker(ctx, "vol-1")
+
+		assert.ErrorContains(t, err, "hostName is empty")
+	})
 }
 
 func newValidHelper(

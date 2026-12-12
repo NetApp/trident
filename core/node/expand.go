@@ -95,7 +95,8 @@ func (c *Core) Expand(ctx context.Context, volume string, req ExpandRequest) err
 		state.Filesystem = fsType
 		// A negative request is clamped to zero, which skips the driver's wait for the new size, rather than refused.
 		sizeBytes, _ := convert.Int64ToUint64(max(requiredBytes, 0))
-		return c.nvmeDriver.Expand(ctx, volume, state, &models.VolumeExpandSpec{SizeBytes: sizeBytes, Secrets: secrets})
+		err = c.nvmeDriver.Expand(ctx, volume, state, &models.VolumeExpandSpec{SizeBytes: sizeBytes, Secrets: secrets})
+		return orchestratorError(err)
 	default:
 		return errors.PreconditionError("unknown storage protocol")
 	}
@@ -277,7 +278,7 @@ func (c *Core) expandFilesystemAndLUKS(
 			return errors.InvalidInputError("cannot expand LUKS encrypted volume; empty passphrase provided")
 		}
 
-		locker, lockErr := c.nodeHelper.LockFor(ctx, volume, c.hostName, publishInfo)
+		locker, lockErr := c.nodeHelper.LockFor(ctx, volume, publishInfo)
 		if lockErr != nil {
 			return fmt.Errorf("failed to create distributed lock for volume %s: %v", volume, lockErr)
 		}
@@ -293,7 +294,7 @@ func (c *Core) expandFilesystemAndLUKS(
 			}
 			return nil
 		}); err != nil {
-			return fmt.Errorf("could not resize LUKS mapping for volume %s; %w", volume, orchestratorErrorForLockError(err))
+			return fmt.Errorf("could not resize LUKS mapping for volume %s; %w", volume, orchestratorError(err))
 		}
 	}
 

@@ -129,7 +129,7 @@ func NewConcurrentTridentOrchestrator(client persistentstore.Client) (Orchestrat
 		mount:                     mountClient,
 		fs:                        filesystem.New(mountClient),
 		osFs:                      afero.NewOsFs(),
-		nvme:                      hostnvme.New(hostnvme.WithDriverContext(config.ContextDocker)),
+		nvme:                      hostnvme.NewStandalone(config.ContextDocker),
 		bootstrapped:              false,
 		bootstrapError:            errors.NotReadyError(),
 		bootstrapCond:             sync.NewCond(&sync.Mutex{}),

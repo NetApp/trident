@@ -16,6 +16,7 @@ import (
 
 	mockexec "github.com/netapp/trident/mocks/mock_utils/mock_exec"
 	tridentErrors "github.com/netapp/trident/utils/errors"
+	tridentexec "github.com/netapp/trident/utils/exec"
 )
 
 type fakeExitError struct {
@@ -266,7 +267,7 @@ func TestSubsystem(t *testing.T) {
 		files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.193.156.158,trsvcid=4420"+src)...)
 		files = append(files, ctrlFiles(dir, "nvme1", "connecting", "traddr=10.193.156.159,trsvcid=4420"+src)...)
 
-		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+		sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Equal(t, testNQN, sub.NQN())
@@ -289,7 +290,7 @@ func TestSubsystem(t *testing.T) {
 		files := []fsFile{{dir + "/subsysnqn", testNQN}}
 		files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.193.108.74 trsvcid=4420")...)
 
-		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+		sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Equal(t, "10.193.108.74", sub.Paths()[0].Address())
@@ -300,7 +301,7 @@ func TestSubsystem(t *testing.T) {
 		files := []fsFile{{dir + "/subsysnqn", testNQN}, {dir + "/nvme0n1/size", "1\n"}}
 		files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 
-		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+		sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Len(t, sub.Namespaces(), 1)
@@ -311,7 +312,7 @@ func TestSubsystem(t *testing.T) {
 		files := []fsFile{{dir + "/subsysnqn", testNQN}, {dir + "/nvme0/transport", "tcp"}}
 		files = append(files, ctrlFiles(dir, "nvme1", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 
-		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+		sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		if assert.Len(t, sub.Paths(), 1) {
@@ -323,7 +324,7 @@ func TestSubsystem(t *testing.T) {
 		files := []fsFile{{dir + "/subsysnqn", testNQN}, {dir + "/nvme0/transport", "tcp"}, {dir + "/nvme0/state", "live"}}
 		fs := pathErrFs{Fs: newFs(t, files...), path: dir + "/nvme0/state", err: os.ErrPermission}
 
-		sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
+		sub, err := New(fs, tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Len(t, sub.Paths(), 1)
@@ -345,7 +346,7 @@ func TestSubsystem(t *testing.T) {
 		files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 		files = append(files, ctrlFiles(dir2, "nvme1", "live", "traddr=10.0.0.2,trsvcid=4420")...)
 
-		sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+		sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
 		assert.Equal(t, dir2, sub.Dir())
@@ -358,7 +359,7 @@ func TestSubsystem(t *testing.T) {
 		files := []fsFile{{"/host" + dir + "/subsysnqn", testNQN}}
 		files = append(files, ctrlFiles("/host"+dir, "nvme0", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 
-		ad := New(WithFs(newFs(t, files...)), WithChrootPrefix("/host"))
+		ad := New(newFs(t, files...), tridentexec.NewCommand(), WithChrootPrefix("/host"))
 		sub, err := ad.Subsystem(context.Background(), testNQN)
 
 		assert.NoError(t, err)
@@ -373,7 +374,7 @@ func TestSubsystem(t *testing.T) {
 	}
 	for name, files := range notFound {
 		t.Run("not_found_"+name, func(t *testing.T) {
-			sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+			sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 			assert.Nil(t, sub)
 			assert.True(t, IsSubsystemNotFoundError(err))
@@ -381,7 +382,7 @@ func TestSubsystem(t *testing.T) {
 	}
 
 	t.Run("list_error", func(t *testing.T) {
-		ad := New(WithFs(readDirErrFs{Fs: newFs(t), err: os.ErrPermission}))
+		ad := New(readDirErrFs{Fs: newFs(t), err: os.ErrPermission}, tridentexec.NewCommand())
 		sub, err := ad.Subsystem(context.Background(), testNQN)
 
 		assert.Nil(t, sub)
@@ -390,7 +391,7 @@ func TestSubsystem(t *testing.T) {
 	})
 
 	t.Run("empty_nqn", func(t *testing.T) {
-		_, err := New(WithFs(newFs(t))).Subsystem(context.Background(), "")
+		_, err := New(newFs(t), tridentexec.NewCommand()).Subsystem(context.Background(), "")
 		assert.Error(t, err)
 	})
 }
@@ -433,7 +434,7 @@ func TestConnect(t *testing.T) {
 			}
 			mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, args...).Return(nil, nil)
 
-			assert.NoError(t, New(WithCommand(mc)).Connect(ctx, tc.nqn, tc.addr, tc.opts...))
+			assert.NoError(t, New(afero.NewMemMapFs(), mc).Connect(ctx, tc.nqn, tc.addr, tc.opts...))
 		})
 	}
 
@@ -442,7 +443,7 @@ func TestConnect(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, gomock.Any()).
 			Return([]byte("already connected"), &fakeExitError{code: 114, msg: "exit status 114"})
 
-		err := New(WithCommand(mc)).Connect(ctx, testNQN, "10.0.0.1")
+		err := New(afero.NewMemMapFs(), mc).Connect(ctx, testNQN, "10.0.0.1")
 
 		var target *Error
 		assert.ErrorAs(t, err, &target)
@@ -452,7 +453,7 @@ func TestConnect(t *testing.T) {
 	})
 
 	t.Run("invalid_requests_do_not_run_nvme", func(t *testing.T) {
-		ad := New(WithCommand(mockexec.NewMockCommand(gomock.NewController(t))))
+		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
 		assert.Error(t, ad.Connect(ctx, "", "10.0.0.1"))
 		assert.Error(t, ad.Connect(ctx, testNQN, ""))
 		assert.Error(t, ad.Connect(ctx, testNQN, "-x"))
@@ -472,7 +473,7 @@ func TestDisconnect(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, "disconnect", "-n", testNQN).
 			Return(nil, nil)
 
-		assert.NoError(t, New(WithCommand(mc)).Disconnect(ctx, testNQN))
+		assert.NoError(t, New(afero.NewMemMapFs(), mc).Disconnect(ctx, testNQN))
 	})
 
 	t.Run("exit_error", func(t *testing.T) {
@@ -481,12 +482,12 @@ func TestDisconnect(t *testing.T) {
 			Return([]byte("boom"), &fakeExitError{code: 1, msg: "exit status 1"})
 
 		var target *Error
-		assert.ErrorAs(t, New(WithCommand(mc)).Disconnect(ctx, testNQN), &target)
+		assert.ErrorAs(t, New(afero.NewMemMapFs(), mc).Disconnect(ctx, testNQN), &target)
 		assert.Equal(t, "disconnect", target.Cmd())
 	})
 
 	t.Run("empty_nqn", func(t *testing.T) {
-		ad := New(WithCommand(mockexec.NewMockCommand(gomock.NewController(t))))
+		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
 		assert.Error(t, ad.Disconnect(ctx, ""))
 	})
 }
@@ -499,7 +500,7 @@ func TestDisconnectPath(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", disconnectPathTimeout, true, "disconnect", "-d", "nvme0").
 			Return(nil, nil)
 
-		assert.NoError(t, New(WithCommand(mc)).DisconnectPath(ctx, "nvme0"))
+		assert.NoError(t, New(afero.NewMemMapFs(), mc).DisconnectPath(ctx, "nvme0"))
 	})
 
 	t.Run("exit_error", func(t *testing.T) {
@@ -508,7 +509,7 @@ func TestDisconnectPath(t *testing.T) {
 			Return([]byte("boom"), &fakeExitError{code: 1, msg: "exit status 1"})
 
 		var target *Error
-		assert.ErrorAs(t, New(WithCommand(mc)).DisconnectPath(ctx, "nvme0"), &target)
+		assert.ErrorAs(t, New(afero.NewMemMapFs(), mc).DisconnectPath(ctx, "nvme0"), &target)
 		assert.Equal(t, "disconnect", target.Cmd())
 	})
 
@@ -517,7 +518,7 @@ func TestDisconnectPath(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, "disconnect", "-d", "nvme0").
 			Return(nil, tridentErrors.TimeoutError("process killed after timeout"))
 
-		err := New(WithCommand(mc)).DisconnectPath(ctx, "nvme0")
+		err := New(afero.NewMemMapFs(), mc).DisconnectPath(ctx, "nvme0")
 
 		assert.True(t, tridentErrors.IsTimeoutError(err))
 	})
@@ -530,7 +531,7 @@ func TestDisconnectPath(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", within, true, "disconnect", "-d", "nvme0").
 			Return(nil, nil)
 
-		assert.NoError(t, New(WithCommand(mc)).DisconnectPath(short, "nvme0"))
+		assert.NoError(t, New(afero.NewMemMapFs(), mc).DisconnectPath(short, "nvme0"))
 	})
 
 	t.Run("bounded_when_the_caller_deadline_is_longer", func(t *testing.T) {
@@ -540,7 +541,7 @@ func TestDisconnectPath(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", disconnectPathTimeout, true, "disconnect", "-d", "nvme0").
 			Return(nil, nil)
 
-		assert.NoError(t, New(WithCommand(mc)).DisconnectPath(long, "nvme0"))
+		assert.NoError(t, New(afero.NewMemMapFs(), mc).DisconnectPath(long, "nvme0"))
 	})
 
 	t.Run("not_executable", func(t *testing.T) {
@@ -549,7 +550,7 @@ func TestDisconnectPath(t *testing.T) {
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, "disconnect", "-d", "nvme0").
 			Return(nil, notFound)
 
-		err := New(WithCommand(mc)).DisconnectPath(ctx, "nvme0")
+		err := New(afero.NewMemMapFs(), mc).DisconnectPath(ctx, "nvme0")
 
 		assert.ErrorIs(t, err, notFound)
 		var target *Error
@@ -557,7 +558,7 @@ func TestDisconnectPath(t *testing.T) {
 	})
 
 	t.Run("invalid_controller_does_not_run_nvme", func(t *testing.T) {
-		ad := New(WithCommand(mockexec.NewMockCommand(gomock.NewController(t))))
+		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
 		assert.Error(t, ad.DisconnectPath(ctx, ""))
 		assert.Error(t, ad.DisconnectPath(ctx, "-n"))
 		assert.Error(t, ad.DisconnectPath(ctx, "/sys/class/nvme/nvme0"))
@@ -572,7 +573,7 @@ func TestFlush(t *testing.T) {
 		mc := mockexec.NewMockCommand(gomock.NewController(t))
 		mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, "flush", "/dev/nvme0n1").Return(nil, nil)
 
-		assert.NoError(t, New(WithCommand(mc)).Flush(ctx, "/dev/nvme0n1"))
+		assert.NoError(t, New(afero.NewMemMapFs(), mc).Flush(ctx, "/dev/nvme0n1"))
 	})
 
 	t.Run("exit_error", func(t *testing.T) {
@@ -581,12 +582,12 @@ func TestFlush(t *testing.T) {
 			Return([]byte("boom"), &fakeExitError{code: 1, msg: "exit status 1"})
 
 		var target *Error
-		assert.ErrorAs(t, New(WithCommand(mc)).Flush(ctx, "/dev/nvme0n1"), &target)
+		assert.ErrorAs(t, New(afero.NewMemMapFs(), mc).Flush(ctx, "/dev/nvme0n1"), &target)
 		assert.Equal(t, "flush", target.Cmd())
 	})
 
 	t.Run("invalid_path", func(t *testing.T) {
-		ad := New(WithCommand(mockexec.NewMockCommand(gomock.NewController(t))))
+		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
 		assert.Error(t, ad.Flush(ctx, ""))
 		assert.Error(t, ad.Flush(ctx, "-h"))
 	})
@@ -668,7 +669,7 @@ func TestCommands_PassCallerDeadline(t *testing.T) {
 		"connect", "-t", "tcp", "-n", testNQN, "-a", "10.0.0.1", "-s", "4420", "-l", "-1").Return(nil, nil)
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", within, true, "disconnect", "-n", testNQN).Return(nil, nil)
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", within, true, "flush", "/dev/nvme0n1").Return(nil, nil)
-	ad := New(WithCommand(mc))
+	ad := New(afero.NewMemMapFs(), mc)
 
 	assert.NoError(t, ad.Connect(ctx, testNQN, "10.0.0.1"))
 	assert.NoError(t, ad.Disconnect(ctx, testNQN))
@@ -680,7 +681,7 @@ func TestCommands_TimeoutIsClassifiable(t *testing.T) {
 	mc := mockexec.NewMockCommand(gomock.NewController(t))
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, gomock.Any()).Return(nil, timeout)
 
-	err := New(WithCommand(mc)).Connect(context.Background(), testNQN, "10.0.0.1")
+	err := New(afero.NewMemMapFs(), mc).Connect(context.Background(), testNQN, "10.0.0.1")
 
 	assert.True(t, tridentErrors.IsTimeoutError(err))
 	var target *Error
@@ -706,7 +707,7 @@ func TestSubsystem_SubsystemDirectoryUnreadable(t *testing.T) {
 	const dir = "/sys/class/nvme-subsystem/nvme-subsys0"
 	fs := pathErrFs{Fs: newFs(t, fsFile{dir + "/subsysnqn", testNQN}), path: dir, err: os.ErrPermission}
 
-	sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
+	sub, err := New(fs, tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.Nil(t, sub)
 	assert.ErrorIs(t, err, os.ErrPermission)
@@ -717,7 +718,7 @@ func TestSubsystem_SubsystemDirectoryRemovedAfterListing(t *testing.T) {
 	const dir = "/sys/class/nvme-subsystem/nvme-subsys0"
 	fs := pathErrFs{Fs: newFs(t, fsFile{dir + "/subsysnqn", testNQN}), path: dir, err: os.ErrNotExist}
 
-	sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
+	sub, err := New(fs, tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.Nil(t, sub)
 	assert.True(t, IsSubsystemNotFoundError(err))
@@ -814,7 +815,7 @@ func TestSubsystem_Layouts(t *testing.T) {
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			sub, err := New(WithFs(newFs(t, tc.files...))).Subsystem(context.Background(), testNQN)
+			sub, err := New(newFs(t, tc.files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 			assert.NoError(t, err)
 			var paths, nsNames, nsUUIDs []string
@@ -838,7 +839,7 @@ func TestSubsystem_PathFields(t *testing.T) {
 	files := []fsFile{{dir + "/subsysnqn", testNQN}}
 	files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=fd20::1,trsvcid=4420,src_addr=fd20::2")...)
 
-	sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+	sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.NoError(t, err)
 	assert.Len(t, sub.Paths(), 1)
@@ -855,7 +856,7 @@ func TestSubsystem_ReturnsSnapshot(t *testing.T) {
 	files := []fsFile{{dir + "/subsysnqn", testNQN}}
 	files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 	fs := newFs(t, files...)
-	ad := New(WithFs(fs))
+	ad := New(fs, tridentexec.NewCommand())
 
 	first, err := ad.Subsystem(context.Background(), testNQN)
 	assert.NoError(t, err)
@@ -872,7 +873,7 @@ func TestSubsystem_MatchesWholeNQN(t *testing.T) {
 	files := []fsFile{{dir + "/subsysnqn", testNQN + ":suffix"}}
 	files = append(files, ctrlFiles(dir, "nvme0", "live", "traddr=10.0.0.1,trsvcid=4420")...)
 
-	sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+	sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.Nil(t, sub)
 	assert.True(t, IsSubsystemNotFoundError(err))
@@ -882,7 +883,7 @@ func TestSubsystem_EmptyDirectory(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	assert.NoError(t, fs.MkdirAll("/sys/class/nvme-subsystem", 0o755))
 
-	sub, err := New(WithFs(fs)).Subsystem(context.Background(), testNQN)
+	sub, err := New(fs, tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.Nil(t, sub)
 	assert.True(t, IsSubsystemNotFoundError(err))
@@ -956,7 +957,7 @@ func TestVersion_OutputIsTrimmed(t *testing.T) {
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", execTimeout, false, "version").
 		Return([]byte("\n  nvme version 2.8 (git 2.8)  \n\n"), nil)
 
-	got, err := New(WithCommand(mc)).Version(context.Background())
+	got, err := New(afero.NewMemMapFs(), mc).Version(context.Background())
 
 	assert.NoError(t, err)
 	assert.Equal(t, "nvme version 2.8 (git 2.8)", got)
@@ -967,7 +968,7 @@ func TestVersion_TimeoutIsClassifiable(t *testing.T) {
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", execTimeout, false, "version").
 		Return(nil, tridentErrors.TimeoutError("process killed after timeout"))
 
-	_, err := New(WithCommand(mc)).Version(context.Background())
+	_, err := New(afero.NewMemMapFs(), mc).Version(context.Background())
 
 	assert.True(t, tridentErrors.IsTimeoutError(err))
 }
@@ -984,7 +985,7 @@ func TestHostNQN_CommandFailures(t *testing.T) {
 			mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "cat", execTimeout, false, "/etc/nvme/hostnqn").
 				Return(nil, catErr)
 
-			got, err := New(WithCommand(mc)).HostNQN(context.Background())
+			got, err := New(afero.NewMemMapFs(), mc).HostNQN(context.Background())
 
 			assert.Equal(t, "", got)
 			assert.ErrorIs(t, err, catErr)
@@ -1018,7 +1019,7 @@ func TestCommands_NotExecutable(t *testing.T) {
 			mc := mockexec.NewMockCommand(gomock.NewController(t))
 			mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", gomock.Any(), true, tc.args...).Return(nil, notFound)
 
-			err := tc.call(New(WithCommand(mc)))
+			err := tc.call(New(afero.NewMemMapFs(), mc))
 
 			assert.ErrorIs(t, err, notFound)
 			var target *Error
@@ -1035,7 +1036,7 @@ func TestCommands_ExpiredDeadlineIsPassedThrough(t *testing.T) {
 	mc.EXPECT().ExecuteWithTimeout(gomock.Any(), "nvme", expired, true, "flush", "/dev/nvme0n1").
 		Return(nil, tridentErrors.TimeoutError("process killed after timeout"))
 
-	err := New(WithCommand(mc)).Flush(ctx, "/dev/nvme0n1")
+	err := New(afero.NewMemMapFs(), mc).Flush(ctx, "/dev/nvme0n1")
 
 	assert.True(t, tridentErrors.IsTimeoutError(err))
 }
@@ -1073,7 +1074,7 @@ func TestSubsystem_SkipsSubsystemWithUnreadableNQNBeforeMatch(t *testing.T) {
 	files := []fsFile{{bad + "/model", "no subsysnqn here"}, {good + "/subsysnqn", testNQN}}
 	files = append(files, ctrlFiles(good, "nvme1", "live", "traddr=10.0.0.2,trsvcid=4420")...)
 
-	sub, err := New(WithFs(newFs(t, files...))).Subsystem(context.Background(), testNQN)
+	sub, err := New(newFs(t, files...), tridentexec.NewCommand()).Subsystem(context.Background(), testNQN)
 
 	assert.NoError(t, err)
 	assert.Equal(t, good, sub.Dir())

@@ -29,6 +29,8 @@ import (
 )
 
 const (
+	msgFailedConstructor = "failed to construct NVMe service"
+
 	// ensureConnectionsTimeout bounds how long an attach waits for the subsystem to connect.
 	ensureConnectionsInterval = 1 * time.Second
 	ensureConnectionsTimeout  = 20 * time.Second
@@ -82,7 +84,7 @@ type Service interface {
 	// 20 seconds.
 	//
 	// On timeout it returns the last attempt's error, which is a NotFoundError when the namespace never
-	// appeared. A concurrent EnsureDisconnect can remove the subsystem while this waits; the caller then
+	// appeared. A concurrent Disconnect can remove the subsystem while this waits; the caller then
 	// repeats EnsureConnections and EnsureDevice.
 	EnsureDevice(ctx context.Context, nqn, nsUUID string) (*Device, error)
 
@@ -94,8 +96,8 @@ type Service interface {
 	// EnsureFlush flushes the device's write cache, but only while the subsystem has a live path.
 	// A nil device or one that is already gone is not an error.
 	//
-	// With opts.Force nothing is flushed and it returns nil: a forced detach does not wait for the host.
-	// Otherwise a flush that cannot run or fails returns a *FlushError, so the caller's retry window still
+	// With opts.Force nothing is flushed, and EnsureFlush returns nil - a force detach does not wait for the host.
+	// Otherwise, a flush that cannot run or fails returns a *FlushError, so the caller's retry window still
 	// applies, unless opts.IgnoreErrors is set: then it is logged and nil is returned. A flush that cannot
 	// run is one on a subsystem with no live path, which would wait for a path to come back.
 	// The flush is killed when the context ends. A context without a deadline is bounded to 30 seconds.
@@ -106,22 +108,8 @@ type Service interface {
 	// A context without a deadline is bounded to 60 seconds.
 	EnsureSize(ctx context.Context, dev *Device, targetBytes uint64) error
 
-	// EnsureDisconnect disconnects the subsystem when the namespace is the last one it serves on
-	// this host. A subsystem with other namespaces is left alone, and so is one the host cannot enumerate.
-	// A subsystem that is already gone is not an error.
-	//
-	// When no path is live the namespaces cannot be enumerated. By default the subsystem is then left
-	// alone, because disconnecting could tear down other volumes. With force, it is disconnected anyway,
-	// for a caller that knows from its own state that no other volume uses the subsystem.
-	// Force does not override namespaces that are visible: those always keep the subsystem.
-	//
-	// A namespace that becomes visible after the check is not protected. The attach that owns it fails
-	// or retries, and the caller repeats it.
-	EnsureDisconnect(ctx context.Context, nqn, nsUUID string, force bool) error
-
 	// Disconnect removes every path of the subsystem from the host. It does not check what the subsystem
-	// serves: the caller decides that. A fired fault point (beforeNVMeDisconnect) is returned before anything
-	// else.
+	// serves: the caller decides that.
 	Disconnect(ctx context.Context, nqn string) error
 
 	// HasLivePath reports whether the subsystem has at least one path that can carry I/O.
@@ -164,23 +152,32 @@ type service struct {
 	block block.Adapter
 
 	// Poll intervals of the context loops. They exist so tests can run the loops quickly.
-	connectInterval      time.Duration
-	ensureDeviceInterval time.Duration
-	ensureSizeInterval   time.Duration
+	connectInterval time.Duration
+	deviceInterval  time.Duration
+	resizeInterval  time.Duration
 }
 
 type Option func(*service)
 
-func WithNVMeAdapter(a nvme.Adapter) Option   { return func(s *service) { s.nvme = a } }
-func WithBlockAdapter(b block.Adapter) Option { return func(s *service) { s.block = b } }
+func WithConnectInterval(d time.Duration) Option { return func(s *service) { s.connectInterval = d } }
+func WithDeviceInterval(d time.Duration) Option  { return func(s *service) { s.deviceInterval = d } }
+func WithResizeInterval(d time.Duration) Option  { return func(s *service) { s.resizeInterval = d } }
 
-func New(opts ...Option) Service {
+// New requires all structural dependencies for the Service.
+// If any required dependency is nil, the constructor panics.
+func New(n nvme.Adapter, b block.Adapter, opts ...Option) Service {
+	switch {
+	case n == nil:
+		panic(fmt.Sprintf("%s: nil NVMe adapter", msgFailedConstructor))
+	case b == nil:
+		panic(fmt.Sprintf("%s: nil block adapter", msgFailedConstructor))
+	}
 	s := &service{
-		nvme:                 nvme.New(),
-		block:                block.New(),
-		connectInterval:      ensureConnectionsInterval,
-		ensureDeviceInterval: ensureDeviceInterval,
-		ensureSizeInterval:   ensureSizeInterval,
+		nvme:            n,
+		block:           b,
+		connectInterval: ensureConnectionsInterval,
+		deviceInterval:  ensureDeviceInterval,
+		resizeInterval:  ensureSizeInterval,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -345,7 +342,7 @@ func (s *service) waitForDevice(ctx context.Context, nqn, nsUUID string) (*Devic
 	}
 	Logc(ctx).WithFields(fields).WithError(err).Debug("NVMe namespace is not yet visible; retrying.")
 
-	ticker := time.NewTicker(s.ensureDeviceInterval)
+	ticker := time.NewTicker(s.deviceInterval)
 	defer ticker.Stop()
 
 	for {
@@ -583,7 +580,7 @@ func (s *service) waitForSize(ctx context.Context, dev *Device, targetBytes uint
 				dev.Name(), lastSize, targetBytes, ctx.Err())
 
 		case <-timer.C:
-			timer.Reset(s.ensureSizeInterval)
+			timer.Reset(s.resizeInterval)
 
 			current, err := s.block.DeviceByName(ctx, dev.Name())
 			if err != nil {
@@ -622,66 +619,6 @@ func (s *service) waitForSize(ctx context.Context, dev *Device, targetBytes uint
 			return nil
 		}
 	}
-}
-
-// EnsureDisconnect disconnects the subsystem when this namespace is its last one on the host.
-// A subsystem with other namespaces is left alone, because it belongs to other volumes.
-func (s *service) EnsureDisconnect(ctx context.Context, nqn, nsUUID string, force bool) error {
-	fields := LogFields{"subsystem": nqn, "namespace": nsUUID, "force": force}
-	Logc(ctx).WithFields(fields).Debug(">>>> nvme.EnsureDisconnect")
-	defer Logc(ctx).WithFields(fields).Debug("<<<< nvme.EnsureDisconnect")
-
-	if nqn == "" {
-		return fmt.Errorf("empty subsystem NQN")
-	}
-	if nsUUID == "" {
-		return fmt.Errorf("empty namespace UUID")
-	}
-
-	Logc(ctx).WithFields(fields).Info("Checking if subsystem should be disconnected.")
-
-	sub, err := s.readSubsystem(ctx, nqn)
-	if err != nil {
-		return fmt.Errorf("failed to read NVMe subsystem %s: %w", nqn, err)
-	}
-	if sub == nil {
-		Logc(ctx).WithFields(fields).Debug("NVMe subsystem already gone; nothing to disconnect.")
-		return nil
-	}
-
-	// Without a live path the namespaces cannot be enumerated reliably. Disconnecting anyway could tear
-	// down other volumes' controllers, so the subsystem is left alone unless the caller forces it.
-	// Its paths reconnect on their own.
-	if !sub.HasLivePath() {
-		if !force {
-			Logc(ctx).WithFields(fields).Warn(
-				"NVMe paths are down, couldn't enumerate namespaces; skipping disconnect.")
-			return nil
-		}
-		Logc(ctx).WithFields(fields).Warn(
-			"NVMe paths are down, couldn't enumerate namespaces; disconnecting because force was requested.")
-	} else {
-		// A namespace whose UUID cannot be read counts as another namespace, since disconnecting the
-		// subsystem would remove a device this host may still be using.
-		for _, ns := range sub.Namespaces() {
-			if ns.UUID() == "" || !strings.EqualFold(ns.UUID(), nsUUID) {
-				Logc(ctx).WithFields(fields).Info(
-					"Subsystem still has other namespace devices attached on host; skipping disconnect.")
-				return nil
-			}
-		}
-	}
-
-	if err := beforeNVMeDisconnect.Inject(); err != nil {
-		return err
-	}
-
-	if err := s.nvme.Disconnect(ctx, nqn); err != nil {
-		Logc(ctx).WithFields(fields).WithError(err).Errorf("Failed to disconnect subsystem %s.", nqn)
-		return fmt.Errorf("disconnect subsystem %s: %w", nqn, err)
-	}
-
-	return nil
 }
 
 // Disconnect removes the subsystem from the host.

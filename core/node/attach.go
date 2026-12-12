@@ -73,11 +73,6 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 	}
 	defer release()
 
-	locker, err := c.nodeHelper.LockFor(ctx, volumeID, c.hostName, publishInfo)
-	if err != nil {
-		return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
-	}
-
 	// attachState is what the NVMe driver established; the tracking write below persists it.
 	var attachState *models.VolumeAttachState
 	trackingInfo := &models.VolumeTrackingInfo{
@@ -122,7 +117,10 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 			}).WithError(fileErr).Error("Could not write tracking file.")
 
 			// If an attachment error exists, then we should capture that failure along with a write file error.
-			if err != nil {
+			if err != nil && protocol == NVMe {
+				// Keep the lease error's type so the CO sees a retriable status.
+				err = fmt.Errorf("attachment failed: %w; could not write tracking file: %v", err, fileErr)
+			} else if err != nil {
 				err = fmt.Errorf("attachment failed: %v; could not write tracking file: %v", err, fileErr)
 			} else {
 				err = fmt.Errorf("could not write tracking file: %v", fileErr)
@@ -140,7 +138,12 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 		// NVMe stage never mounts at the staging path: publish mounts the device at each target path.
 		spec := hostnvme.NewAttachSpec(publishInfo, publishInfo.InternalID, "", req.Secrets)
 		attachState, err = c.nvmeDriver.Attach(ctx, volumeID, spec)
+		err = orchestratorError(err)
 	case ISCSI:
+		var locker distlock.Locker
+		if locker, err = c.nodeHelper.LockFor(ctx, volumeID, publishInfo); err != nil {
+			return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
+		}
 		err = c.attachISCSIVolume(ctx, volumeID, publishInfo, req.Secrets, locker)
 	case FCP:
 		err = c.attachFCPVolume(ctx, volumeID, publishInfo, req.Secrets)
@@ -221,7 +224,7 @@ func (c *Core) attachISCSIVolume(
 		)
 		return luksErr
 	}); err != nil {
-		return fmt.Errorf("could not map LUKS volume on host; %w", orchestratorErrorForLockError(err))
+		return fmt.Errorf("could not map LUKS volume on host; %w", orchestratorError(err))
 	}
 
 	if convert.ToBool(publishInfo.LUKSEncryption) {
@@ -245,7 +248,7 @@ func (c *Core) attachISCSIVolume(
 			luksDevice := luks.NewDevice(publishInfo.DevicePath, publishInfo.InternalID, c.cmd, c.dev)
 			return ensureLUKSVolumePassphrase(ctx, luksDevice, volume, secrets, c.controller)
 		}); err != nil {
-			return fmt.Errorf("could not set LUKS volume passphrase; %w", orchestratorErrorForLockError(err))
+			return fmt.Errorf("could not set LUKS volume passphrase; %w", orchestratorError(err))
 		}
 	}
 

@@ -10,11 +10,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/netapp/trident/config"
 	adapterblock "github.com/netapp/trident/pkg/host/adapter/block"
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
+	"github.com/netapp/trident/pkg/locks/distlock"
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
@@ -76,12 +78,12 @@ func (f *mountFS) EnsureUnmount(_ context.Context, target string, _ bool) error 
 
 type mountLUKS struct {
 	luks.Service
-	called     bool
-	internalID string
-	secrets    map[string]string
-	err        error
-	mapper     *luks.Device
-	lookups    []string
+	called  bool
+	volInfo luks.VolumeInfo
+	secInfo luks.SecretInfo
+	err     error
+	mapper  *luks.Device
+	lookups []string
 }
 
 func (l *mountLUKS) DeviceByUUID(_ context.Context, uuid string) (*luks.Device, error) {
@@ -101,15 +103,10 @@ func (l *mountLUKS) lookup() (*luks.Device, error) {
 	return l.mapper, nil
 }
 
-func (l *mountLUKS) ExtractSecrets(secrets map[string]string) (luks.Secret, luks.Secret) {
-	l.secrets = secrets
-	return luks.Secret{}, luks.Secret{}
-}
-
 func (l *mountLUKS) EnsurePassphrase(
-	_ context.Context, internalID, _ string, _, _ luks.Secret, _ *luks.EnsurePassphraseOptions,
+	_ context.Context, _ string, volInfo luks.VolumeInfo, secInfo luks.SecretInfo,
 ) error {
-	l.called, l.internalID = true, internalID
+	l.called, l.volInfo, l.secInfo = true, volInfo, secInfo
 	return l.err
 }
 
@@ -124,7 +121,7 @@ func mountState(fsType models.FilesystemType, encrypted bool) *models.VolumeAtta
 }
 
 func newMountDriver(b *mountBlock, f *mountFS, l *mountLUKS, n *mountNVMe) *Driver {
-	return newDriver(WithBlock(b), WithFilesystem(f), WithLUKS(l), WithNVMe(n))
+	return newDriver(withBlock(b), withFilesystem(f), withLUKS(l), withNVMe(n))
 }
 
 func TestMount(t *testing.T) {
@@ -160,15 +157,18 @@ func TestMount(t *testing.T) {
 		mapper := luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")
 		f, l := &mountFS{}, &mountLUKS{mapper: mapper}
 		d := newMountDriver(&mountBlock{}, f, l, &mountNVMe{})
-		secrets := map[string]string{"k": "v"}
+		secrets := map[string]string{luks.SecretKeyPassphraseName: "name", luks.SecretKeyPassphrase: "pass"}
 
-		require.NoError(t, d.Mount(ctx, "pvc-1", mountState(models.FilesystemExt4, true),
+		state := mountState(models.FilesystemExt4, true)
+		state.ProvisionerAccessMode = config.ReadWriteMany
+
+		require.NoError(t, d.Mount(ctx, "pvc-1", state,
 			&models.VolumeMountSpec{MountPoint: "/target", InternalID: "trident_pvc_1", Secrets: secrets}))
 		assert.Equal(t, []mountCall{{"/dev/dm-0", "/target", "", models.FilesystemExt4}}, f.mounts)
 		assert.Equal(t, []string{"internalID:trident_pvc_1"}, l.lookups)
 		assert.True(t, l.called)
-		assert.Equal(t, "trident_pvc_1", l.internalID)
-		assert.Equal(t, secrets, l.secrets)
+		assert.Equal(t, luks.VolumeInfo{Name: "pvc-1", UUID: "trident_pvc_1", Access: config.ReadWriteMany}, l.volInfo)
+		assert.Equal(t, luks.Secret{Name: "name", Passphrase: "pass"}, l.secInfo.Current)
 	})
 
 	t.Run("LUKS finds the mapper by the tracked dm UUID", func(t *testing.T) {
@@ -195,13 +195,45 @@ func TestMount(t *testing.T) {
 		assert.Equal(t, []mountCall{{"/dev/dm-0", "/target", "rw,ro", models.FilesystemRaw}}, f.mounts)
 	})
 
-	t.Run("a passphrase failure is logged, not returned", func(t *testing.T) {
+	t.Run("empty publish secrets skip passphrase ensure", func(t *testing.T) {
 		mapper := luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")
-		f, l := &mountFS{}, &mountLUKS{mapper: mapper, err: errors.New("no working passphrase provided")}
+		f, l := &mountFS{}, &mountLUKS{mapper: mapper, err: errors.New("should not be called")}
 		d := newMountDriver(&mountBlock{}, f, l, &mountNVMe{})
 
 		require.NoError(t, d.Mount(ctx, "pvc-1", mountState(models.FilesystemExt4, true), spec))
+		assert.False(t, l.called)
 		assert.Len(t, f.mounts, 1)
+	})
+
+	t.Run("a passphrase failure blocks the mount", func(t *testing.T) {
+		mapper := luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")
+		f, l := &mountFS{}, &mountLUKS{mapper: mapper, err: errors.New("no working passphrase provided")}
+		d := newMountDriver(&mountBlock{}, f, l, &mountNVMe{})
+		withSecrets := &models.VolumeMountSpec{
+			MountPoint: "/target", InternalID: "trident_pvc_1",
+			Secrets: map[string]string{luks.SecretKeyPassphraseName: "name", luks.SecretKeyPassphrase: "pass"},
+		}
+
+		err := d.Mount(ctx, "pvc-1", mountState(models.FilesystemExt4, true), withSecrets)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no working passphrase provided")
+		assert.Empty(t, f.mounts)
+	})
+
+	t.Run("a lease held by another host blocks the mount", func(t *testing.T) {
+		mapper := luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x")
+		f, l := &mountFS{}, &mountLUKS{mapper: mapper, err: errLeaseConflict}
+		d := newMountDriver(&mountBlock{}, f, l, &mountNVMe{})
+		withSecrets := &models.VolumeMountSpec{
+			MountPoint: "/target", InternalID: "trident_pvc_1",
+			Secrets: map[string]string{luks.SecretKeyPassphraseName: "name", luks.SecretKeyPassphrase: "pass"},
+		}
+
+		err := d.Mount(ctx, "pvc-1", mountState(models.FilesystemExt4, true), withSecrets)
+
+		assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
+		assert.Empty(t, f.mounts)
 	})
 
 	t.Run("LUKS with the mapper closed is refused", func(t *testing.T) {
@@ -254,7 +286,7 @@ func TestUnmount(t *testing.T) {
 
 	t.Run("mounted target is unmounted", func(t *testing.T) {
 		f := &mountFS{mounted: true}
-		d := newDriver(WithFilesystem(f))
+		d := newDriver(withFilesystem(f))
 
 		require.NoError(t, d.Unmount(ctx, "pvc-1", spec))
 		assert.Equal(t, []string{"/target"}, f.unmounts)
@@ -262,14 +294,14 @@ func TestUnmount(t *testing.T) {
 
 	t.Run("target that is not mounted is left alone", func(t *testing.T) {
 		f := &mountFS{}
-		d := newDriver(WithFilesystem(f))
+		d := newDriver(withFilesystem(f))
 
 		require.NoError(t, d.Unmount(ctx, "pvc-1", spec))
 		assert.Empty(t, f.unmounts)
 	})
 
 	t.Run("a failed mount check is an internal error", func(t *testing.T) {
-		d := newDriver(WithFilesystem(&mountFS{mountedErr: errors.New("boom")}))
+		d := newDriver(withFilesystem(&mountFS{mountedErr: errors.New("boom")}))
 
 		err := d.Unmount(ctx, "pvc-1", spec)
 
@@ -279,7 +311,7 @@ func TestUnmount(t *testing.T) {
 	})
 
 	t.Run("a failed unmount is an invalid input error", func(t *testing.T) {
-		d := newDriver(WithFilesystem(&mountFS{mounted: true, unmountErr: errors.New("device busy")}))
+		d := newDriver(withFilesystem(&mountFS{mounted: true, unmountErr: errors.New("device busy")}))
 
 		err := d.Unmount(ctx, "pvc-1", spec)
 

@@ -112,10 +112,11 @@ func (d *Driver) Discover(
 }
 
 // resolveDevices fills in the device stack of a state that has none, as a tracking file written by an older
-// Trident has. If the namespace is gone, the volume's open LUKS mapper, named from internalID, is used instead
-// so that detach can still close it.
+// Trident has, or that lacks the crypt layer of a LUKS volume. If the volume's open LUKS mapper is not on the
+// namespace, as when the namespace is gone, the mapper named from internalID is used so that detach can close it.
 func (d *Driver) resolveDevices(ctx context.Context, state *models.VolumeAttachState, internalID string) error {
-	if len(state.BlockAttachInfo.Devices) > 0 {
+	_, hasCrypt := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt)
+	if hasCrypt || (len(state.BlockAttachInfo.Devices) > 0 && !state.Encryption.IsLUKS()) {
 		return nil
 	}
 
@@ -125,10 +126,10 @@ func (d *Driver) resolveDevices(ctx context.Context, state *models.VolumeAttachS
 	}
 	if discovered != nil {
 		state.BlockAttachInfo = discovered.BlockAttachInfo
-		return nil
 	}
 
-	if !state.Encryption.IsLUKS() || internalID == "" {
+	if _, ok := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); ok ||
+		!state.Encryption.IsLUKS() || internalID == "" {
 		return nil
 	}
 	crypt, err := d.mapperByInternalID(ctx, internalID)
@@ -137,7 +138,7 @@ func (d *Driver) resolveDevices(ctx context.Context, state *models.VolumeAttachS
 	}
 	if crypt != nil {
 		crypt.Base = state.NVMeNamespaceUUID
-		state.BlockAttachInfo.Devices = models.BlockDeviceStack{*crypt}
+		state.BlockAttachInfo.Devices = append(state.BlockAttachInfo.Devices, *crypt)
 	}
 	return nil
 }

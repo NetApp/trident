@@ -30,7 +30,7 @@ func (e *fakeExitError) ExitCode() int { return e.code }
 func newTestAdapter(t *testing.T) (Adapter, afero.Fs) {
 	t.Helper()
 	fs := afero.NewMemMapFs()
-	a := New(WithFs(fs))
+	a := &adapter{fs: fs}
 	return a, fs
 }
 
@@ -196,7 +196,7 @@ func TestDevice_WithHolders(t *testing.T) {
 
 func TestDevice_ChrootPrefix(t *testing.T) {
 	fs := afero.NewMemMapFs()
-	a := New(WithFs(fs), WithChrootPrefix("/host"))
+	a := New(fs, tridentexec.NewCommand(), WithChrootPrefix("/host"))
 
 	base := filepath.Join("/host", sysfsBlockPath, "sda")
 	require.NoError(t, fs.MkdirAll(filepath.Join(base, "slaves"), 0o755))
@@ -646,7 +646,7 @@ func TestDeviceForDMUUID_SkipsUnreadableUUID(t *testing.T) {
 
 func TestDeviceForDMUUID_WithChrootPrefix(t *testing.T) {
 	fs := afero.NewMemMapFs()
-	a := New(WithFs(fs), WithChrootPrefix("/host"))
+	a := New(fs, tridentexec.NewCommand(), WithChrootPrefix("/host"))
 
 	base := filepath.Join("/host", sysfsBlockPath, "dm-0")
 	require.NoError(t, fs.MkdirAll(filepath.Join(base, "slaves"), 0o755))

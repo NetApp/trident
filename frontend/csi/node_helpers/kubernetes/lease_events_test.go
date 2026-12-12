@@ -67,6 +67,7 @@ func TestEnsureEventRecorder_CreatesRecorder(t *testing.T) {
 
 func TestLockFor_RWXLUKS_WiresEventRecorder(t *testing.T) {
 	h := newLockForHelper(t)
+	h.hostName = "node-a"
 	h.k8sClients = &clik8sclient.Clients{
 		Namespace:  "trident",
 		KubeClient: &kubernetes.Clientset{},
@@ -74,7 +75,7 @@ func TestLockFor_RWXLUKS_WiresEventRecorder(t *testing.T) {
 	fakeRec := record.NewFakeRecorder(10)
 	h.eventRecorder = fakeRec
 
-	locker, err := h.LockFor(context.Background(), "luks-lock-1", "node-a", rwxLUKSPublishInfo())
+	locker, err := h.LockFor(context.Background(), "luks-lock-1", rwxLUKSPublishInfo())
 	require.NoError(t, err)
 	assert.IsType(t, &distlock.LeaseLock{}, locker)
 }
@@ -85,7 +86,7 @@ func TestLockFor_NonRWX_NoopEmitsNoLeaseEvents(t *testing.T) {
 		LUKSEncryption: "false",
 		VolumeMode:     string(config.Filesystem),
 	}
-	locker, err := h.LockFor(context.Background(), "vol-1", "host-1", publishInfo)
+	locker, err := h.LockFor(context.Background(), "vol-1", publishInfo)
 	require.NoError(t, err)
 	assert.IsType(t, &distlock.NoopLock{}, locker)
 }

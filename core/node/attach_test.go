@@ -622,6 +622,44 @@ func TestAttachNVMeVolume_AttachError(t *testing.T) {
 	assert.Contains(t, err.Error(), "nvme connect failed")
 }
 
+func TestAttachNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(
+				&models.VolumeAttachState{}, tc.err)
+
+			_, err := attachNVMe(core, mocks, samplePublishInfo(NVMe), nil)
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
+// A failed tracking write after a failed NVMe attach must not hide the lease error's type from the CSI frontend.
+func TestAttach_NVMeLeaseConflictSurvivesTrackingWriteFailure(t *testing.T) {
+	core, mocks := newTestCore(t)
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(errors.New("disk full"))
+	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(&models.VolumeAttachState{}, conflict)
+
+	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: samplePublishInfo(NVMe)})
+
+	assert.True(t, errors.IsVolumeStateError(err))
+	assert.ErrorContains(t, err, "could not write tracking file")
+}
+
 func TestAttachNVMeVolume_PassphraseErrorReturnsAttachState(t *testing.T) {
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
@@ -779,15 +817,16 @@ func TestAttachProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 	}
 }
 
-// TestAttach_LockForErrorStopsBeforeTrackingWrite pins that Attach fails with a distributed-lock
-// error, and writes no tracking file and dispatches to no protocol, when the lock cannot be built.
-func TestAttach_LockForErrorStopsBeforeTrackingWrite(t *testing.T) {
+// TestAttach_ISCSILockForErrorStopsBeforeISCSIAttach pins that an iSCSI Attach fails with a
+// distributed-lock error, and never reaches the iSCSI attach, when the lock cannot be built.
+func TestAttach_ISCSILockForErrorStopsBeforeISCSIAttach(t *testing.T) {
 	ctx := context.Background()
 	nodeHelper := mockNodeHelpers.NewMockNodeHelper(gomock.NewController(t))
 	core, _ := newTestCore(t, WithNodeHelper(nodeHelper))
 	publishInfo := samplePublishInfo(ISCSI)
 
-	nodeHelper.EXPECT().LockFor(ctx, "test-volume", "test-node", publishInfo).
+	nodeHelper.EXPECT().WriteTrackingInfo(ctx, "test-volume", gomock.Any()).Return(nil).Times(2)
+	nodeHelper.EXPECT().LockFor(ctx, "test-volume", publishInfo).
 		Return(nil, errors.New("lease API unavailable")).Times(1)
 
 	err := core.Attach(ctx, "test-volume", AttachRequest{PublishInfo: publishInfo})

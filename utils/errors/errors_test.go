@@ -381,6 +381,14 @@ func TestAdditionalSimpleErrorTypes(t *testing.T) {
 			expectedMsg: "simple passphrase error",
 		},
 		{
+			name: "IncorrectLUKSPassphraseError_Wrapped",
+			createErr: func() error {
+				return fmt.Errorf("critical section failed: %w", IncorrectLUKSPassphraseError("wrong passphrase"))
+			},
+			isErrFunc:   IsIncorrectLUKSPassphraseError,
+			expectedMsg: "critical section failed: wrong passphrase",
+		},
+		{
 			name:        "NodeNotSafeToPublishForBackendError",
 			createErr:   func() error { return NodeNotSafeToPublishForBackendError("node1", "ontap") },
 			isErrFunc:   IsNodeNotSafeToPublishForBackendError,

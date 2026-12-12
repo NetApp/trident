@@ -159,20 +159,24 @@ func (d *Driver) Attach(
 		// LUKS service wants the "raw" device path.
 		// This is the literal device path of the underlying device.
 		rawDevicePath = nvmeDev.Path()
-		currentSecret, previousSecret := d.luks.ExtractSecrets(spec.Secrets)
 
 		// The mapper is named from the internalID; the passphrase name is recorded against volumeID.
 		// EnsureDevice owns the full lifecycle:
 		// check formatted → check empty → record passphrase name → format → open → resolve device.
-		if err := d.closeStaleMapper(ctx, spec.InternalID, nvmeDev.Name()); err != nil {
-			return state, fmt.Errorf("LUKS device setup failed: %w", err)
+		volInfo := luksVolume(volumeID, spec.InternalID, spec.ProvisionerAccessMode)
+		if err := d.closeStaleMapper(ctx, volInfo, nvmeDev.Name()); err != nil {
+			return state, fmt.Errorf("could not map LUKS volume on host; %w", err)
 		}
-		opts := luks.DefaultEnsureDeviceOptions()
-		opts.VolumeID = volumeID
-		var luksErr error
-		luksDev, luksErr = d.luks.EnsureDevice(ctx, spec.InternalID, rawDevicePath, currentSecret, previousSecret, opts)
-		if luksErr != nil {
-			return state, fmt.Errorf("LUKS device setup failed: %w", luksErr)
+
+		luksDev, err = d.luks.EnsureDevice(
+			ctx,
+			rawDevicePath,
+			volInfo,
+			luks.ExtractSecrets(spec.Secrets),
+			luks.DefaultEnsureDeviceOptions(),
+		)
+		if err != nil {
+			return state, fmt.Errorf("could not map LUKS volume on host; %w", err)
 		}
 
 		// Store the LUKS device identity.
@@ -230,7 +234,7 @@ func (d *Driver) Attach(
 	// Phase 3: Filesystem: detect, format, repair, mount.
 	switch fsType {
 	case filesystem.Raw:
-		if err := d.ensureAttachedPassphrase(ctx, volumeID, spec, rawDevicePath); err != nil {
+		if err := d.ensureAttachedPassphrase(ctx, rawDevicePath, volumeID, spec); err != nil {
 			return state, err
 		}
 		Logc(ctx).WithFields(fields).Info("NVMe raw block volume attached.")
@@ -262,12 +266,10 @@ func (d *Driver) Attach(
 		}
 	}
 
-	if err := d.ensureAttachedPassphrase(ctx, volumeID, spec, rawDevicePath); err != nil {
+	if err := d.ensureAttachedPassphrase(ctx, rawDevicePath, volumeID, spec); err != nil {
 		return state, err
 	}
-
 	Logc(ctx).WithFields(fields).Info("NVMe volume attached.")
-
 	return state, nil
 }
 
@@ -275,8 +277,8 @@ func (d *Driver) Attach(
 // luks.EnsureDevice reuses a mapper that exists by name. After a node is removed and re-added, the namespace
 // comes back under a new kernel name and the old mapper is left on a device that is gone, so it must be closed
 // before the open. A mapper whose stack cannot be read is closed too.
-func (d *Driver) closeStaleMapper(ctx context.Context, internalID, nsName string) error {
-	mapper, err := d.luks.DeviceByInternalID(ctx, internalID)
+func (d *Driver) closeStaleMapper(ctx context.Context, volInfo luks.VolumeInfo, nsName string) error {
+	mapper, err := d.luks.DeviceByInternalID(ctx, volInfo.UUID)
 	if tridenterrors.IsNotFoundError(err) {
 		return nil
 	} else if err != nil {
@@ -288,9 +290,11 @@ func (d *Driver) closeStaleMapper(ctx context.Context, internalID, nsName string
 		return nil
 	}
 
-	Logc(ctx).WithFields(LogFields{"mapper": mapper.MapperName(), "device": nsName}).WithError(err).
-		Info("Removing stale LUKS mapping.")
-	if err := d.luks.EnsureClose(ctx, mapper.ID(), false); err != nil {
+	Logc(ctx).WithFields(LogFields{
+		"mapper": mapper.MapperName(),
+		"device": nsName,
+	}).WithError(err).Info("Removing stale LUKS mapping.")
+	if err := d.luks.EnsureClose(ctx, volInfo, mapper.ID(), false); err != nil {
 		return fmt.Errorf("could not remove LUKS mapping '%s' for device '%s'; %w", mapper.MapperName(), nsName, err)
 	}
 	return nil
@@ -299,7 +303,7 @@ func (d *Driver) closeStaleMapper(ctx context.Context, internalID, nsName string
 // ensureAttachedPassphrase verifies or rotates the LUKS passphrase once the volume is attached.
 // Any failure is returned as a *LUKSPassphraseError.
 func (d *Driver) ensureAttachedPassphrase(
-	ctx context.Context, volumeID string, spec *models.VolumeAttachSpec, rawDevicePath string,
+	ctx context.Context, rawPath string, volumeID string, spec *models.VolumeAttachSpec,
 ) error {
 	if !spec.Encryption.IsLUKS() {
 		return nil
@@ -307,8 +311,15 @@ func (d *Driver) ensureAttachedPassphrase(
 	if err := BetweenAttachAndLUKSPassphrase.Inject(); err != nil {
 		return &LUKSPassphraseError{err: err}
 	}
-	if err := d.ensurePassphrase(ctx, volumeID, spec.InternalID, rawDevicePath, spec.Secrets); err != nil {
+
+	if err := d.luks.EnsurePassphrase(
+		ctx,
+		rawPath,
+		luksVolume(volumeID, spec.InternalID, spec.ProvisionerAccessMode),
+		luks.ExtractSecrets(spec.Secrets),
+	); err != nil {
 		return &LUKSPassphraseError{err: fmt.Errorf("could not set LUKS volume passphrase; %w", err)}
 	}
+
 	return nil
 }

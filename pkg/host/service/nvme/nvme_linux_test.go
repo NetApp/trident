@@ -221,13 +221,10 @@ func connectedHost() *fakeHost {
 
 // newTestService returns the service on the host's adapters. Poll intervals are short.
 func newTestService(h *fakeHost) *service {
-	s := New(
-		WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(h.fs))),
-		WithBlockAdapter(block.New(block.WithFs(h.fs))),
-	).(*service)
+	s := New(nvme.New(h.fs, h), block.New(h.fs, tridentexec.NewCommand())).(*service)
 	s.connectInterval = 2 * time.Millisecond
-	s.ensureDeviceInterval = 2 * time.Millisecond
-	s.ensureSizeInterval = time.Millisecond
+	s.deviceInterval = 2 * time.Millisecond
+	s.resizeInterval = time.Millisecond
 	return s
 }
 
@@ -290,7 +287,7 @@ func TestPreChecks(t *testing.T) {
 
 	t.Run("lsmod fails", func(t *testing.T) {
 		// The adapter reports the exec failure; the service wraps it as NVMe driver info.
-		s := New(WithNVMeAdapter(stubTransport{err: fmt.Errorf("lsmod failed")})).(*service)
+		s := New(stubTransport{err: fmt.Errorf("lsmod failed")}, block.NewDefault()).(*service)
 
 		err := s.PreChecks(context.Background())
 		require.Error(t, err)
@@ -316,7 +313,7 @@ func TestHostNQN(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, h.hostNQN, nqn)
 
-	s := New(WithNVMeAdapter(stubHostNQN{err: fmt.Errorf("no such file")}))
+	s := New(stubHostNQN{err: fmt.Errorf("no such file")}, block.NewDefault())
 	_, err = s.HostNQN(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to get hostnqn; ")
@@ -393,10 +390,7 @@ func TestDeviceByUUID(t *testing.T) {
 	t.Run("sysfs cannot be read", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(
-			WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))),
-			WithBlockAdapter(block.New(block.WithFs(h.fs))),
-		)
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.New(h.fs, tridentexec.NewCommand()))
 
 		_, err := s.DeviceByUUID(context.Background(), testNQN, testUUID)
 		require.Error(t, err)
@@ -580,10 +574,7 @@ func TestEnsureConnections(t *testing.T) {
 	t.Run("a subsystem that cannot be read is treated as having no paths", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(
-			WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))),
-			WithBlockAdapter(block.New(block.WithFs(h.fs))),
-		).(*service)
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.New(h.fs, tridentexec.NewCommand())).(*service)
 		s.connectInterval = time.Millisecond
 
 		err := s.EnsureConnections(context.Background(), testNQN, []string{testIP1})
@@ -687,10 +678,7 @@ func TestEnsureDevice(t *testing.T) {
 	t.Run("a sysfs read error is retried until the context ends", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(
-			WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))),
-			WithBlockAdapter(block.New(block.WithFs(h.fs))),
-		)
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.New(h.fs, tridentexec.NewCommand()))
 
 		_, err := s.EnsureDevice(withTimeout(t, 30*time.Millisecond), testNQN, testUUID)
 
@@ -931,109 +919,15 @@ func TestEnsureSize(t *testing.T) {
 	})
 }
 
-func TestEnsureDisconnect(t *testing.T) {
-	t.Run("invalid arguments", func(t *testing.T) {
-		s := newTestService(newFakeHost())
-		assert.ErrorContains(t, s.EnsureDisconnect(context.Background(), "", testUUID, false), "empty subsystem NQN")
-		assert.ErrorContains(t, s.EnsureDisconnect(context.Background(), testNQN, "", false), "empty namespace UUID")
+func TestDisconnect(t *testing.T) {
+	t.Run("empty NQN", func(t *testing.T) {
+		assert.ErrorContains(t, newTestService(newFakeHost()).Disconnect(context.Background(), ""), "empty subsystem NQN")
 	})
 
-	t.Run("the last namespace disconnects the subsystem", func(t *testing.T) {
+	t.Run("disconnects the subsystem", func(t *testing.T) {
 		h := connectedHost()
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false))
-		assert.Equal(t, []string{"disconnect -n " + testNQN}, h.ran("disconnect"))
-	})
-
-	t.Run("the namespace uuid case is ignored", func(t *testing.T) {
-		h := connectedHost()
-
-		err := newTestService(h).EnsureDisconnect(context.Background(), testNQN, strings.ToUpper(testUUID), false)
-		require.NoError(t, err)
+		require.NoError(t, newTestService(h).Disconnect(context.Background(), testNQN))
 		assert.Len(t, h.ran("disconnect"), 1)
-	})
-
-	t.Run("another namespace keeps the subsystem", func(t *testing.T) {
-		h := connectedHost()
-		h.addNamespace("nvme0n2", otherUUID, 1<<30)
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false))
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("a namespace with an unreadable uuid keeps the subsystem", func(t *testing.T) {
-		h := connectedHost()
-		h.addNamespace("nvme0n2", "", 1<<30)
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false))
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("without a live path nothing can be enumerated and the subsystem stays", func(t *testing.T) {
-		h := connectedHost()
-		h.setState("nvme0", "connecting")
-		h.setState("nvme1", "connecting")
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false))
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("force disconnects when no path is live", func(t *testing.T) {
-		h := connectedHost()
-		h.setState("nvme0", "connecting")
-		h.setState("nvme1", "connecting")
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, true))
-		assert.Equal(t, []string{"disconnect -n " + testNQN}, h.ran("disconnect"))
-	})
-
-	t.Run("force does not override visible namespaces", func(t *testing.T) {
-		h := connectedHost()
-		h.addNamespace("nvme0n2", otherUUID, 1<<30)
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, true))
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("a subsystem that is already gone is done", func(t *testing.T) {
-		h := newFakeHost()
-
-		require.NoError(t, newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false))
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("a sysfs read error is returned and nothing is disconnected", func(t *testing.T) {
-		h := connectedHost()
-		boom := fmt.Errorf("input/output error")
-		s := New(WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))))
-
-		err := s.EnsureDisconnect(context.Background(), testNQN, testUUID, false)
-		assert.ErrorIs(t, err, boom)
-		assert.Empty(t, h.ran("disconnect"))
-	})
-
-	t.Run("a disconnect error is returned", func(t *testing.T) {
-		h := connectedHost()
-		h.disconnect = func(context.Context) error { return fmt.Errorf("device busy") }
-
-		err := newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "disconnect subsystem "+testNQN+": ")
-		assert.Contains(t, err.Error(), "device busy")
-	})
-
-	t.Run("the disconnect is killed when the context ends", func(t *testing.T) {
-		h := connectedHost()
-		h.disconnect = func(ctx context.Context) error {
-			<-ctx.Done()
-			return errors.TimeoutError("command timed out")
-		}
-
-		start := time.Now()
-		err := newTestService(h).EnsureDisconnect(withTimeout(t, 50*time.Millisecond), testNQN, testUUID, false)
-
-		require.Error(t, err)
-		assert.Less(t, time.Since(start), 2*time.Second)
 	})
 }
 
@@ -1052,7 +946,7 @@ func TestAttachAfterADisconnectRemovesTheSubsystem(t *testing.T) {
 		h.addController(ip, "live")
 		if connects == 1 {
 			// The disconnect for B runs right after C's first connect, before C's namespace is visible.
-			return newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false)
+			return newTestService(h).Disconnect(context.Background(), testNQN)
 		}
 		h.addNamespace("nvme0n2", otherUUID, 1<<30) // Volume C.
 		return nil
@@ -1083,7 +977,7 @@ func TestDisconnectThenAttach(t *testing.T) {
 	}
 	s := newTestService(h)
 
-	require.NoError(t, s.EnsureDisconnect(context.Background(), testNQN, testUUID, false))
+	require.NoError(t, s.Disconnect(context.Background(), testNQN))
 	require.Len(t, h.ran("disconnect"), 1)
 
 	require.NoError(t, s.EnsureConnections(context.Background(), testNQN, []string{testIP1}))
@@ -1203,7 +1097,7 @@ func TestSubsystem(t *testing.T) {
 	t.Run("a sysfs read error is returned wrapped", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))))
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.NewDefault())
 
 		sub, err := s.Subsystem(context.Background(), testNQN)
 
@@ -1309,7 +1203,7 @@ func TestConnectPaths(t *testing.T) {
 	t.Run("a sysfs read error is returned and nothing is connected", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))))
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.NewDefault())
 
 		err := s.ConnectPaths(context.Background(), testNQN, []string{testIP1})
 
@@ -1517,7 +1411,7 @@ func TestPrunePaths(t *testing.T) {
 	t.Run("a sysfs read error is returned", func(t *testing.T) {
 		h := connectedHost()
 		boom := fmt.Errorf("input/output error")
-		s := New(WithNVMeAdapter(nvme.New(nvme.WithCommand(h), nvme.WithFs(failFs{h.fs, "/sys/class", boom}))))
+		s := New(nvme.New(failFs{h.fs, "/sys/class", boom}, h), block.NewDefault())
 
 		err := s.PrunePaths(ctx, testNQN, nil)
 
@@ -1531,13 +1425,13 @@ type failingInjector struct{}
 
 func (failingInjector) Inject() error { return fmt.Errorf("injected fault") }
 
-func TestEnsureDisconnect_FaultInjection(t *testing.T) {
+func TestDisconnect_FaultInjection(t *testing.T) {
 	h := connectedHost()
 	saved := beforeNVMeDisconnect
 	defer func() { beforeNVMeDisconnect = saved }()
 	beforeNVMeDisconnect = failingInjector{}
 
-	err := newTestService(h).EnsureDisconnect(context.Background(), testNQN, testUUID, false)
+	err := newTestService(h).Disconnect(context.Background(), testNQN)
 
 	assert.EqualError(t, err, "injected fault")
 	assert.Empty(t, h.ran("disconnect"))

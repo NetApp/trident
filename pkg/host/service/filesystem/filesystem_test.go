@@ -96,7 +96,7 @@ func TestEnsureExpand(t *testing.T) {
 	for _, fsType := range []Type{Xfs, Ext4, Ext3} {
 		t.Run("grows "+string(fsType)+" on the temporary mount", func(t *testing.T) {
 			f := newFakeAdapter(100, 200)
-			s := New(WithMountAdapter(f))
+			s := New(f)
 
 			before, after, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "discard", fsType)
 
@@ -118,7 +118,7 @@ func TestEnsureExpand(t *testing.T) {
 
 	t.Run("raw has no filesystem to grow", func(t *testing.T) {
 		f := newFakeAdapter()
-		s := New(WithMountAdapter(f))
+		s := New(f)
 
 		before, after, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Raw)
 
@@ -129,7 +129,7 @@ func TestEnsureExpand(t *testing.T) {
 	})
 
 	t.Run("rejects missing inputs", func(t *testing.T) {
-		s := New(WithMountAdapter(newFakeAdapter()))
+		s := New(newFakeAdapter())
 
 		_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", "")
 		assert.ErrorContains(t, err, "filesystem type is empty")
@@ -142,7 +142,7 @@ func TestEnsureExpand(t *testing.T) {
 	t.Run("mount failure", func(t *testing.T) {
 		f := newFakeAdapter()
 		f.mountErr = errors.New("mount failed: exit status 32")
-		s := New(WithMountAdapter(f))
+		s := New(f)
 
 		_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Ext4)
 
@@ -154,7 +154,7 @@ func TestEnsureExpand(t *testing.T) {
 	t.Run("resize failure removes the temporary mount", func(t *testing.T) {
 		f := newFakeAdapter(100)
 		f.resizeErr = errors.New("exit status 1")
-		s := New(WithMountAdapter(f))
+		s := New(f)
 
 		_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Xfs)
 
@@ -167,7 +167,7 @@ func TestEnsureExpand(t *testing.T) {
 		for _, failAt := range []int{1, 2} {
 			f := newFakeAdapter(100, 200)
 			f.sizeErrAt = failAt
-			s := New(WithMountAdapter(f))
+			s := New(f)
 
 			_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Xfs)
 
@@ -180,7 +180,7 @@ func TestEnsureExpand(t *testing.T) {
 	t.Run("unmount failure is not returned", func(t *testing.T) {
 		f := newFakeAdapter(100, 200)
 		f.umountErr = errors.New("busy")
-		s := New(WithMountAdapter(f))
+		s := New(f)
 
 		before, after, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Xfs)
 
@@ -192,7 +192,7 @@ func TestEnsureExpand(t *testing.T) {
 	t.Run("a leftover temporary mount is reused and removed", func(t *testing.T) {
 		f := newFakeAdapter(100, 200)
 		f.mounted[testTmpMount] = true
-		s := New(WithMountAdapter(f))
+		s := New(f)
 
 		_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", Xfs)
 
@@ -209,14 +209,14 @@ func TestRemoveExpandMount(t *testing.T) {
 		f := newFakeAdapter()
 		f.mounted[testTmpMount] = true
 
-		require.NoError(t, New(WithMountAdapter(f)).RemoveExpandMount(ctx, testStagingPath))
+		require.NoError(t, New(f).RemoveExpandMount(ctx, testStagingPath))
 		assert.Equal(t, []string{"umount " + testTmpMount, "remove " + testTmpMount}, f.calls)
 	})
 
 	t.Run("nothing mounted removes the directory", func(t *testing.T) {
 		f := newFakeAdapter()
 
-		require.NoError(t, New(WithMountAdapter(f)).RemoveExpandMount(ctx, testStagingPath))
+		require.NoError(t, New(f).RemoveExpandMount(ctx, testStagingPath))
 		assert.Equal(t, []string{"remove " + testTmpMount}, f.calls)
 	})
 
@@ -225,7 +225,7 @@ func TestRemoveExpandMount(t *testing.T) {
 		f.mounted[testTmpMount] = true
 		f.umountErr = errors.New("umount failed")
 
-		assert.Error(t, New(WithMountAdapter(f)).RemoveExpandMount(ctx, testStagingPath))
+		assert.Error(t, New(f).RemoveExpandMount(ctx, testStagingPath))
 		assert.NotContains(t, f.calls, "remove "+testTmpMount)
 	})
 
@@ -233,7 +233,7 @@ func TestRemoveExpandMount(t *testing.T) {
 		f := newFakeAdapter()
 		f.removeErr = errors.New("directory not empty")
 
-		assert.ErrorContains(t, New(WithMountAdapter(f)).RemoveExpandMount(ctx, testStagingPath), "directory not empty")
+		assert.ErrorContains(t, New(f).RemoveExpandMount(ctx, testStagingPath), "directory not empty")
 	})
 }
 
@@ -245,7 +245,7 @@ func TestEnsureMount_FindsMountBySource(t *testing.T) {
 		f := newFakeAdapter()
 		f.mounted["/target"] = true
 
-		require.NoError(t, New(WithMountAdapter(f)).EnsureMount(ctx, source, "/target", "", Ext4))
+		require.NoError(t, New(f).EnsureMount(ctx, source, "/target", "", Ext4))
 		assert.Equal(t, "253:3", f.mountedSource)
 		assert.Empty(t, f.calls)
 	})
@@ -253,7 +253,7 @@ func TestEnsureMount_FindsMountBySource(t *testing.T) {
 	t.Run("a raw bind mount is found by path", func(t *testing.T) {
 		f := newFakeAdapter()
 
-		require.NoError(t, New(WithMountAdapter(f)).EnsureMount(ctx, source, "/target", "", Raw))
+		require.NoError(t, New(f).EnsureMount(ctx, source, "/target", "", Raw))
 		assert.Equal(t, "/dev/dm-3", f.mountedSource)
 		assert.Equal(t, []string{"bind /dev/dm-3 /target"}, f.calls)
 	})
@@ -261,8 +261,12 @@ func TestEnsureMount_FindsMountBySource(t *testing.T) {
 	t.Run("no ID falls back to the path", func(t *testing.T) {
 		f := newFakeAdapter()
 
-		require.NoError(t, New(WithMountAdapter(f)).EnsureMount(ctx, Source{Path: "/dev/dm-3"}, "/target", "", Ext4))
+		require.NoError(t, New(f).EnsureMount(ctx, Source{Path: "/dev/dm-3"}, "/target", "", Ext4))
 		assert.Equal(t, "/dev/dm-3", f.mountedSource)
 		assert.Equal(t, []string{"mount /dev/dm-3 /target"}, f.calls)
 	})
+}
+
+func TestNew_PanicsOnNilDependency(t *testing.T) {
+	assert.PanicsWithValue(t, msgFailedConstructor+": nil filesystem adapter", func() { New(nil) })
 }

@@ -21,3 +21,8 @@ func NewNoopLock() *NoopLock {
 func (d *NoopLock) WithLock(ctx context.Context, fn func(context.Context) error) error {
 	return fn(ctx)
 }
+
+// Release does nothing; a NoopLock never holds a lock.
+func (d *NoopLock) Release(context.Context) error {
+	return nil
+}

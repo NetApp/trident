@@ -7,11 +7,14 @@ package block
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/spf13/afero"
 
 	tridentexec "github.com/netapp/trident/utils/exec"
 )
+
+const msgFailedConstructor = "failed to construct block adapter"
 
 // TopologyAdapter covers block device discovery and DM device lifecycle.
 type TopologyAdapter interface {
@@ -96,18 +99,30 @@ type adapter struct {
 
 type Option func(*adapter)
 
-func WithChrootPrefix(prefix string) Option      { return func(c *adapter) { c.chrt = prefix } }
-func WithCommand(cmd tridentexec.Command) Option { return func(a *adapter) { a.cmd = cmd } }
-func WithFs(fs afero.Fs) Option                  { return func(c *adapter) { c.fs = fs } }
+func WithChrootPrefix(prefix string) Option { return func(a *adapter) { a.chrt = prefix } }
 
-func New(opts ...Option) Adapter {
-	a := &adapter{
-		chrt: "",
-		cmd:  tridentexec.NewCommand(),
-		fs:   afero.NewOsFs(),
-	}
+func newAdapter(fs afero.Fs, cmd tridentexec.Command, opts ...Option) *adapter {
+	a := &adapter{cmd: cmd, fs: fs}
 	for _, opt := range opts {
 		opt(a)
 	}
 	return a
+}
+
+// NewDefault initializes an Adapter with stock default values
+// and accepts options for testing and certain driver contexts.
+func NewDefault(opts ...Option) Adapter {
+	return newAdapter(afero.NewOsFs(), tridentexec.NewCommand(), opts...)
+}
+
+// New requires all structural dependencies for the Adapter.
+// If any required dependency is nil, the constructor panics.
+func New(fs afero.Fs, cmd tridentexec.Command, opts ...Option) Adapter {
+	switch {
+	case fs == nil:
+		panic(fmt.Sprintf("%s: nil filesystem", msgFailedConstructor))
+	case cmd == nil:
+		panic(fmt.Sprintf("%s: nil command", msgFailedConstructor))
+	}
+	return newAdapter(fs, cmd, opts...)
 }

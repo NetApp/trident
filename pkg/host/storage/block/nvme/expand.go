@@ -91,12 +91,15 @@ func (d *Driver) Expand(
 		} else if passphrase == "" {
 			return tridenterrors.InvalidInputError("cannot expand LUKS encrypted volume; empty passphrase provided")
 		}
-		current, _ := d.luks.ExtractSecrets(spec.Secrets)
-		if err := d.luks.EnsureResize(ctx, luksDev.ID(), current); err != nil {
+
+		secInfo := luks.ExtractSecrets(spec.Secrets)
+		// The internal ID is empty on purpose: the resize resolves the mapper by its dm UUID, which is required.
+		volInfo := luksVolume(volumeID, "", state.ProvisionerAccessMode)
+		if err := d.luks.EnsureResize(ctx, volInfo, luksDev.ID(), secInfo.Current); err != nil {
 			Logc(ctx).WithFields(fields).WithError(err).Error("Failed to resize LUKS device.")
 			if tridenterrors.IsIncorrectLUKSPassphraseError(err) {
 				err = tridenterrors.InvalidInputError(err.Error())
-			} else {
+			} else if !isLeaseError(err) {
 				err = tridenterrors.InternalError("failed to resize LUKS mapping for volume %s: %v", volumeID, err)
 			}
 			return fmt.Errorf("could not resize LUKS mapping for volume %s; %w", volumeID, err)

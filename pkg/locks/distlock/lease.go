@@ -138,6 +138,26 @@ func (l *LeaseLock) WithLock(ctx context.Context, fn func(context.Context) error
 	return l.release(ctx)
 }
 
+// Release deletes the Lease only if this host holds it, so a sticky Lease left by a failed critical
+// section can be cleared. A missing Lease or one held by another host is not an error.
+func (l *LeaseLock) Release(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("%w: nil context", ErrLockInvalidArgument)
+	}
+	lease, err := l.client.Get(ctx, l.lockID, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to inspect lease %s: %w", l.lockID, err)
+	}
+	if convert.ToVal(lease.Spec.HolderIdentity) != l.hostID {
+		return nil
+	}
+	l.leaseUID = string(lease.UID)
+	return l.release(ctx)
+}
+
 func (l *LeaseLock) acquire(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("supplied context cannot be nil")

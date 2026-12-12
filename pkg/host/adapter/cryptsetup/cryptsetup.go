@@ -8,11 +8,14 @@ package cryptsetup
 
 import (
 	"context"
+	"fmt"
 
 	tridentexec "github.com/netapp/trident/utils/exec"
 )
 
 const (
+	msgFailedConstructor = "failed to construct cryptsetup adapter"
+
 	// LUKS format options.
 	luksCipherMode      = "aes-xts-plain64"
 	luksType            = "luks2"
@@ -147,18 +150,14 @@ type adapter struct {
 	cmd tridentexec.Command
 }
 
-type Option func(*adapter)
+// NewDefault initializes an Adapter with the stock command runner.
+func NewDefault() Adapter { return New(tridentexec.NewCommand()) }
 
-func WithCommand(cmd tridentexec.Command) Option {
-	return func(c *adapter) { c.cmd = cmd }
-}
-
-func New(opts ...Option) Adapter {
-	a := &adapter{
-		cmd: tridentexec.NewCommand(),
+// New requires all structural dependencies for the Adapter.
+// If any required dependency is nil, the constructor panics.
+func New(cmd tridentexec.Command) Adapter {
+	if cmd == nil {
+		panic(fmt.Sprintf("%s: nil command", msgFailedConstructor))
 	}
-	for _, opt := range opts {
-		opt(a)
-	}
-	return a
+	return &adapter{cmd: cmd}
 }

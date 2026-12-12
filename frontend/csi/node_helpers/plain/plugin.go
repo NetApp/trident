@@ -121,8 +121,14 @@ func (h *helper) NewControllerClient(restClient controllerAPI.TridentController)
 // LockFor returns a no-op distlock.Locker. The plain CSI helper has no distributed coordination
 // primitive (no Kubernetes Lease API) to back a real cross-host lock with, so multi-attach LUKS
 // mutation ordering across hosts is not coordinated for this container orchestrator.
-func (h *helper) LockFor(ctx context.Context, _, _ string, _ *models.VolumePublishInfo) (distlock.Locker, error) {
+func (h *helper) LockFor(ctx context.Context, _ string, _ *models.VolumePublishInfo) (distlock.Locker, error) {
 	Logc(ctx).Trace(">>>> plain_helper.LockFor")
 	defer Logc(ctx).Trace("<<<< plain_helper.LockFor")
+	return distlock.NewNoopLock(), nil
+}
+
+func (h *helper) Locker(ctx context.Context, _ string) (distlock.Locker, error) {
+	Logc(ctx).Trace(">>>> plain_helper.Locker")
+	defer Logc(ctx).Trace("<<<< plain_helper.Locker")
 	return distlock.NewNoopLock(), nil
 }

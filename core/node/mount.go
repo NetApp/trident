@@ -74,11 +74,6 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 	protocol := publishInfo.GetStorageProtocol()
 	fields["Protocol"] = protocol
 
-	locker, err := c.nodeHelper.LockFor(ctx, volumeID, c.hostName, publishInfo)
-	if err != nil {
-		return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
-	}
-
 	switch protocol {
 	case NFS:
 		return c.mountNFSVolume(ctx, volumeID, targetPath, publishInfo)
@@ -87,6 +82,10 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 	case FCP:
 		return c.mountFCPVolume(ctx, volumeID, targetPath, publishInfo, req.Secrets)
 	case ISCSI:
+		locker, err := c.nodeHelper.LockFor(ctx, volumeID, publishInfo)
+		if err != nil {
+			return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
+		}
 		return c.mountISCSIVolume(ctx, volumeID, targetPath, publishInfo, req.Secrets, locker)
 	case NVMe:
 		spec := &models.VolumeMountSpec{
@@ -96,7 +95,7 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 			Secrets:      req.Secrets,
 		}
 		if err = c.nvmeDriver.Mount(ctx, volumeID, trackingInfo.AttachState(), spec); err != nil {
-			return err
+			return orchestratorError(err)
 		}
 		return c.nodeHelper.AddPublishedPath(ctx, volumeID, targetPath)
 	default:
@@ -280,7 +279,7 @@ func (c *Core) mountISCSIVolume(
 				// Fail the publish on every lock error. Another host may hold the Lease while
 				// formatting, and a failure on this host can leave the Lease and holder in place.
 				Logc(ctx).WithError(err).Error("Failed to ensure current LUKS passphrase.")
-				return orchestratorErrorForLockError(err)
+				return orchestratorError(err)
 			}
 		}
 

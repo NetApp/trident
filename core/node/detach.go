@@ -119,11 +119,6 @@ func (c *Core) detach(ctx context.Context, volumeID string, force bool) error {
 	protocol := publishInfo.GetStorageProtocol()
 	fields["Protocol"] = protocol
 
-	locker, err := c.nodeHelper.LockFor(ctx, volumeID, c.hostName, publishInfo)
-	if err != nil {
-		return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
-	}
-
 	switch protocol {
 	case NFS:
 		return c.detachNFSVolume(ctx, volumeID)
@@ -132,14 +127,17 @@ func (c *Core) detach(ctx context.Context, volumeID string, force bool) error {
 	case FCP:
 		return c.detachFCPVolumeRetry(ctx, volumeID, publishInfo, force)
 	case ISCSI:
+		locker, err := c.nodeHelper.LockFor(ctx, volumeID, publishInfo)
+		if err != nil {
+			return fmt.Errorf("failed to create distributed lock for volume %s: %v", volumeID, err)
+		}
 		return c.detachISCSIVolumeRetry(ctx, volumeID, trackingInfo, force, locker)
 	case NVMe:
 		// NVMe stage never mounts at the staging path; the driver only removes a leftover temporary expand mount.
-		spec := &models.VolumeDetachSpec{Force: force, IgnoreFlushErrors: c.unsafeDetach,
-			InternalID: publishInfo.InternalID}
+		spec := &models.VolumeDetachSpec{Force: force, IgnoreFlushErrors: c.unsafeDetach, InternalID: publishInfo.InternalID}
 		// A failed detach keeps the tracking info, so kubelet retries NodeUnstageVolume.
 		if err = c.nvmeDriver.Detach(ctx, volumeID, trackingInfo.AttachState(), spec); err != nil {
-			return err
+			return orchestratorError(err)
 		}
 		return c.nodeHelper.DeleteTrackingInfo(ctx, volumeID)
 	default:
@@ -491,7 +489,7 @@ func (c *Core) detachISCSIVolume(
 							"Returning an error so the caller can retry. " +
 							"Manual cleanup may be required.",
 					)
-					return orchestratorErrorForLockError(err)
+					return orchestratorError(err)
 				}
 				// ErrLockAcquireConflict and other transient errors: log and continue cleanup.
 				Logc(ctx).WithError(err).Debug("Unable to remove LUKS device. Continuing with tracking file removal.")
@@ -557,7 +555,7 @@ func (c *Core) detachISCSIVolume(
 			}); err != nil {
 				if !errors.IsMaxWaitExceededError(err) {
 					Logc(ctx).WithFields(fields).WithError(err).Error("Failed to close LUKS device.")
-					return orchestratorErrorForLockError(err)
+					return orchestratorError(err)
 				}
 				Logc(ctx).WithFields(fields).WithError(err).Debug("LUKS close wait time exceeded, continuing with device removal.")
 			}
@@ -694,7 +692,7 @@ func (c *Core) detachISCSIVolume(
 		}); err != nil {
 			if errors.Is(err, distlock.ErrLockDeleteFailed) {
 				Logc(ctx).WithField("devicePath", luksMapperPath).Error(err.Error())
-				return orchestratorErrorForLockError(err)
+				return orchestratorError(err)
 			}
 			// ErrLockAcquireConflict and other transient errors: log warning and continue cleanup.
 			Logc(ctx).WithFields(LogFields{

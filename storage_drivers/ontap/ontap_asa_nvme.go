@@ -1,4 +1,4 @@
-// Copyright 2025 NetApp, Inc. All Rights Reserved.
+// Copyright 2026 NetApp, Inc. All Rights Reserved.
 package ontap
 
 import (
@@ -20,6 +20,8 @@ import (
 	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/pkg/collection"
 	"github.com/netapp/trident/pkg/convert"
+	adapterblock "github.com/netapp/trident/pkg/host/adapter/block"
+	adapternvme "github.com/netapp/trident/pkg/host/adapter/nvme"
 	hostnvme "github.com/netapp/trident/pkg/host/service/nvme"
 	"github.com/netapp/trident/storage"
 	sa "github.com/netapp/trident/storage_attribute"
@@ -879,7 +881,7 @@ func (d *ASANVMeStorageDriver) Publish(
 
 	if publishInfo.Localhost {
 		// Get its HostNQN and populate it in publishInfo.
-		nqn, err := hostnvme.New().HostNQN(ctx)
+		nqn, err := hostnvme.New(adapternvme.NewDefault(), adapterblock.NewDefault()).HostNQN(ctx)
 		if err != nil {
 			return err
 		}

@@ -23,3 +23,8 @@ func (d *ErrorAfterLocker) WithLock(ctx context.Context, fn func(context.Context
 	}
 	return d.Err
 }
+
+// Release returns the configured error, simulating a failed lock delete.
+func (d *ErrorAfterLocker) Release(context.Context) error {
+	return d.Err
+}

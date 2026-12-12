@@ -328,3 +328,54 @@ func TestWithLock_CrossNode_StickyLeaseBlocks(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, ErrLockAcquireConflict, "host B must not acquire while host A holds the sticky lease")
 }
+
+func leaseCount(t *testing.T, cs *fake.Clientset) int {
+	t.Helper()
+	leases, err := cs.CoordinationV1().Leases(testNamespace).List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	return len(leases.Items)
+}
+
+func TestRelease_NoLease(t *testing.T) {
+	lock, cs := newLock(t, testHostA)
+
+	assert.NoError(t, lock.Release(context.Background()))
+	assert.Zero(t, leaseCount(t, cs), "Release must not create a lease")
+}
+
+func TestRelease_HeldByThisHost(t *testing.T) {
+	lock, cs := newLock(t, testHostA)
+	seedLease(t, cs, testHostA)
+
+	assert.NoError(t, lock.Release(context.Background()))
+	assert.Zero(t, leaseCount(t, cs))
+}
+
+func TestRelease_HeldByAnotherHost(t *testing.T) {
+	lock, cs := newLock(t, testHostA)
+	seedLease(t, cs, testHostB)
+
+	assert.NoError(t, lock.Release(context.Background()))
+	assert.Equal(t, 1, leaseCount(t, cs), "another host's lease must not be deleted")
+}
+
+func TestRelease_GetError(t *testing.T) {
+	lock, cs := newLock(t, testHostA)
+	errGet := errors.New("api unavailable")
+	injectGetError(cs, errGet)
+
+	assert.ErrorIs(t, lock.Release(context.Background()), errGet)
+}
+
+func TestRelease_DeleteFailed(t *testing.T) {
+	lock, cs := newLock(t, testHostA)
+	seedLease(t, cs, testHostA)
+	injectDeleteError(cs, errors.New("api unavailable"))
+
+	assert.ErrorIs(t, lock.Release(context.Background()), ErrLockDeleteFailed)
+	assert.Equal(t, 1, leaseCount(t, cs))
+}
+
+func TestNoopLock_Release(t *testing.T) {
+	assert.NoError(t, NewNoopLock().Release(context.Background()))
+}

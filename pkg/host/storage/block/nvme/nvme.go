@@ -26,6 +26,10 @@ import (
 	"time"
 
 	"github.com/netapp/trident/config"
+	adapterblock "github.com/netapp/trident/pkg/host/adapter/block"
+	"github.com/netapp/trident/pkg/host/adapter/cryptsetup"
+	adapterfs "github.com/netapp/trident/pkg/host/adapter/filesystem"
+	adapternvme "github.com/netapp/trident/pkg/host/adapter/nvme"
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/luks"
@@ -34,7 +38,10 @@ import (
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/limiter"
 	"github.com/netapp/trident/utils/models"
+	"github.com/netapp/trident/utils/osutils"
 )
+
+const msgFailedConstructor = "failed to construct NVMe driver"
 
 const (
 	attachKey  = "attach"
@@ -76,7 +83,6 @@ type Driver struct {
 	filesystem filesystem.Service
 
 	/** Detach retry windows: when a LUKS close (by dm UUID) and a flush (by namespace UUID) first failed. */
-	// TODO (websterj): Make a reusable primitive for block protocols to share for flush and close failures.
 	failuresLock      sync.Mutex
 	luksCloseFailedAt map[string]time.Time
 	nvmeFlushFailedAt map[string]time.Time
@@ -84,31 +90,24 @@ type Driver struct {
 
 type Option func(*Driver)
 
-func WithBlock(svc block.Service) Option           { return func(d *Driver) { d.block = svc } }
-func WithNVMe(svc nvme.Service) Option             { return func(d *Driver) { d.nvme = svc } }
-func WithLUKS(svc luks.Service) Option             { return func(d *Driver) { d.luks = svc } }
-func WithFilesystem(svc filesystem.Service) Option { return func(d *Driver) { d.filesystem = svc } }
+func withBlock(svc block.Service) Option           { return func(d *Driver) { d.block = svc } }
+func withNVMe(svc nvme.Service) Option             { return func(d *Driver) { d.nvme = svc } }
+func withLUKS(svc luks.Service) Option             { return func(d *Driver) { d.luks = svc } }
+func withFilesystem(svc filesystem.Service) Option { return func(d *Driver) { d.filesystem = svc } }
 
 // WithDriverContext sets the frontend the Driver serves; the default is CSI.
 // Docker has no self-healing: a Docker attach publishes no session and leaves a failed attach as it is, since
 // without sessions the Driver cannot tell whether other volumes use the subsystem.
 func WithDriverContext(c config.DriverContext) Option { return func(d *Driver) { d.driverContext = c } }
 
-// New allocates and returns a new Driver. The caller owns the instance; construct it once and share
-// the reference. Use newDriver in tests that need per-test service mocks.
-func New(opts ...Option) *Driver { return newDriver(opts...) }
-
-// newDriver allocates a fresh Driver. Use this in tests that need isolated instances with per-test service mocks.
+// newDriver allocates a fresh Driver without validating its services.
+// Use this in tests that need isolated instances with per-test service fakes.
 func newDriver(opts ...Option) *Driver {
 	d := &Driver{
+		driverContext:     config.ContextCSI,
 		limiters:          make(map[string]limiter.Limiter),
 		waitLock:          storage.NewCountingRWMutex(),
 		sessionLock:       sync.RWMutex{},
-		driverContext:     config.ContextCSI,
-		block:             block.New(),
-		nvme:              nvme.New(),
-		luks:              luks.New(),
-		filesystem:        filesystem.New(),
 		failuresLock:      sync.Mutex{},
 		luksCloseFailedAt: make(map[string]time.Time),
 		nvmeFlushFailedAt: make(map[string]time.Time),
@@ -137,6 +136,38 @@ func newDriver(opts ...Option) *Driver {
 	}
 	d.limiters = sharedMap
 	return d
+}
+
+// New requires all structural dependencies for the Driver.
+// If any required dependency is nil, the constructor panics.
+func New(n nvme.Service, b block.Service, l luks.Service, f filesystem.Service, opts ...Option) *Driver {
+	switch {
+	case n == nil:
+		panic(fmt.Sprintf("%s: nil NVMe service", msgFailedConstructor))
+	case b == nil:
+		panic(fmt.Sprintf("%s: nil block service", msgFailedConstructor))
+	case l == nil:
+		panic(fmt.Sprintf("%s: nil LUKS service", msgFailedConstructor))
+	case f == nil:
+		panic(fmt.Sprintf("%s: nil filesystem service", msgFailedConstructor))
+	}
+	structural := []Option{withNVMe(n), withBlock(b), withLUKS(l), withFilesystem(f)}
+	return newDriver(append(structural, opts...)...)
+}
+
+// NewStandalone returns a Driver with stock services for a single host in Docker contexts.
+func NewStandalone(c config.DriverContext) *Driver {
+	// Eventually, the chroot prefix should be injected at startup.
+	// But until the other protocol drivers arrive, leave this here as a workaround for Docker.
+	chrt := osutils.ChrootPathPrefix
+	blockAdapter := adapterblock.NewDefault(adapterblock.WithChrootPrefix(chrt))
+	return New(
+		nvme.New(adapternvme.NewDefault(adapternvme.WithChrootPrefix(chrt)), blockAdapter),
+		block.New(blockAdapter),
+		luks.New(cryptsetup.NewDefault(), blockAdapter, luks.NewNoopHelper()),
+		filesystem.New(adapterfs.NewDefault()),
+		WithDriverContext(c),
+	)
 }
 
 func (d *Driver) acquireLimiter(ctx context.Context, key string) (release func(), err error) {
@@ -192,13 +223,8 @@ func (d *Driver) mapperByInternalID(ctx context.Context, internalID string) (*mo
 	return new(dev.Info()), nil
 }
 
-// ensurePassphrase verifies the LUKS passphrase on the raw device and rotates it from the previous one if needed.
-// The mapper is named from internalID; the passphrase names are recorded against volumeID.
-func (d *Driver) ensurePassphrase(
-	ctx context.Context, volumeID, internalID, rawDevicePath string, secrets map[string]string,
-) error {
-	current, previous := d.luks.ExtractSecrets(secrets)
-	opts := luks.DefaultEnsurePassphraseOptions()
-	opts.VolumeID = volumeID
-	return d.luks.EnsurePassphrase(ctx, internalID, rawDevicePath, current, previous, opts)
+// luksVolume returns the LUKS service's view of a volume: its name keys the lock and passphrase records, and its
+// internal ID names the mapper when no dm UUID is known.
+func luksVolume(volumeID, internalID string, access config.AccessMode) luks.VolumeInfo {
+	return luks.VolumeInfo{Name: volumeID, UUID: internalID, Access: access}
 }

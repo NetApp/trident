@@ -14,7 +14,7 @@ import (
 // TestUnsupported verifies every Adapter method reports UnsupportedError on windows.
 func TestUnsupported(t *testing.T) {
 	ctx := context.Background()
-	ad := New()
+	ad := NewDefault()
 
 	t.Run("Version", func(t *testing.T) {
 		out, err := ad.Version(ctx)

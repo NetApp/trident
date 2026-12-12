@@ -79,12 +79,12 @@ func newTestNodeCore(
 	mockNVMe.EXPECT().PreChecks(gomock.Any()).Return(storage.ErrTransportNotLoaded).AnyTimes()
 
 	return node.NewCore(
+		mockNVMe,
 		node.WithController(node.NewController(mockClient, mockChap)),
 		node.WithNodeHelper(mockLocalStore),
 		node.WithHostName("test-node"),
 		node.WithOsUtils(mockOsUtils),
 		node.WithLegacyISCSI(mockISCSI),
-		node.WithNVMeDriver(mockNVMe),
 	)
 }
 
@@ -104,8 +104,12 @@ func newReadyNodeCore(t testing.TB) *node.Core {
 // newNotReadyNodeCore returns a *node.Core that has never been bootstrapped, for tests that need
 // Plugin.IsReady() to report false because the node core hasn't finished registering.
 func newNotReadyNodeCore() *node.Core {
-	return node.NewCore()
+	return node.NewCore(stubProtocol{})
 }
+
+// stubProtocol satisfies storage.Protocol for cores whose NVMe driver is never called. Any call panics with a
+// nil dereference, so a test that exercises the driver must use a mock instead.
+type stubProtocol struct{ storage.Protocol }
 
 func TestNewControllerPlugin(t *testing.T) {
 	testCases := []struct {
@@ -171,7 +175,7 @@ func TestNewNodePlugin(t *testing.T) {
 	// NewNodePlugin no longer wires the node core's Controller itself - that is main.go's job
 	// (see controllerRestURL/tridentcontroller.WireClient) - so it stores whatever Core it is
 	// given as-is, with no NewControllerClient call expected here.
-	nodeCore := node.NewCore(node.WithHostName("test-node"))
+	nodeCore := node.NewCore(stubProtocol{}, node.WithHostName("test-node"))
 
 	plugin, err := NewNodePlugin(
 		"test-node", "unix:///tmp/csi.sock", []byte("aes-key"),
@@ -197,7 +201,7 @@ func TestNewAllInOnePlugin(t *testing.T) {
 	mockControllerHelper := mock_controller_helpers.NewMockControllerHelper(ctrl)
 	mockNodeHelper := mock_node_helpers.NewMockNodeHelper(ctrl)
 
-	nodeCore := node.NewCore(node.WithHostName("test-node"))
+	nodeCore := node.NewCore(stubProtocol{}, node.WithHostName("test-node"))
 
 	plugin, err := NewAllInOnePlugin(
 		"test-node", "unix:///tmp/csi.sock", []byte("aes-key"),
@@ -382,7 +386,7 @@ func TestPlugin_Deactivate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			plugin := &Plugin{role: tc.role, grpc: &mockNonBlockingGRPCServer{}}
 			if tc.withNodeOrchestrator {
-				plugin.nodeOrchestrator = node.NewCore()
+				plugin.nodeOrchestrator = node.NewCore(stubProtocol{})
 			}
 
 			assert.NoError(t, plugin.Deactivate())

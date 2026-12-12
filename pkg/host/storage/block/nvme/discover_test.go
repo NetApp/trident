@@ -44,7 +44,7 @@ func TestDiscover_CryptLayer(t *testing.T) {
 		adapterblock.NewCryptDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
 	}
 	discover := func(l *discoverLUKS) (*models.VolumeAttachState, error) {
-		d := newDriver(WithBlock(&discoverBlock{stack: stack}), WithLUKS(l), WithNVMe(&mountNVMe{}))
+		d := newDriver(withBlock(&discoverBlock{stack: stack}), withLUKS(l), withNVMe(&mountNVMe{}))
 		return d.Discover(ctx, publishInfo)
 	}
 

@@ -79,10 +79,15 @@ func (d *Driver) Mount(
 	}
 	devicePath := source.Path
 
-	// A passphrase that cannot be verified or rotated does not block the publish.
-	if state.Encryption.IsLUKS() {
-		if err := d.ensurePassphrase(ctx, volumeID, spec.InternalID, nvmeDev.Path(), spec.Secrets); err != nil {
+	// Rotate only when publish secrets are present (node-publish-secret is optional; stage holds the key).
+	// When secrets are set, fail the publish on every EnsurePassphrase error: on RWX a failure under the
+	// lease can leave the Lease on this host.
+	if state.Encryption.IsLUKS() && len(spec.Secrets) > 0 {
+		volInfo := luksVolume(volumeID, spec.InternalID, state.ProvisionerAccessMode)
+		secInfo := luks.ExtractSecrets(spec.Secrets)
+		if err := d.luks.EnsurePassphrase(ctx, nvmeDev.Path(), volInfo, secInfo); err != nil {
 			Logc(ctx).WithError(err).Error("Failed to ensure current LUKS passphrase.")
+			return err
 		}
 	}
 

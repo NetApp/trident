@@ -17,6 +17,7 @@ import (
 	. "github.com/netapp/trident/logging"
 	mockOrchestrator "github.com/netapp/trident/mocks/mock_core"
 	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
+	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/models"
 )
 
@@ -268,4 +269,20 @@ func TestVersion(t *testing.T) {
 	orchestrator := mockOrchestrator.NewMockOrchestrator(mockCtrl)
 	h, _ := NewHelper(orchestrator)
 	assert.Equal(t, csi.Version, h.Version())
+}
+
+// main asserts the plain helper is a NodeHelper at runtime; this fails the build instead.
+var _ nodehelpers.NodeHelper = &helper{}
+
+// The plain helper has no Lease API, so every lock it hands out is a no-op.
+func TestLocks_AreNoop(t *testing.T) {
+	h := &helper{}
+
+	locker, err := h.LockFor(context.Background(), "vol-1", &models.VolumePublishInfo{})
+	assert.NoError(t, err)
+	assert.IsType(t, &distlock.NoopLock{}, locker)
+
+	locker, err = h.Locker(context.Background(), "vol-1")
+	assert.NoError(t, err)
+	assert.IsType(t, &distlock.NoopLock{}, locker)
 }

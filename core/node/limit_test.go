@@ -14,7 +14,7 @@ import (
 )
 
 func TestInitializeLimiters_CreatesOneLimiterPerWorkflowAndProtocol(t *testing.T) {
-	core := NewCore()
+	core := NewCore(newTestMocks(t).NVMeDriver)
 
 	require.NoError(t, core.initializeLimiters(context.Background()))
 

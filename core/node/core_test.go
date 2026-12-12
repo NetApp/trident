@@ -65,6 +65,8 @@ func (f lockerFunc) WithLock(ctx context.Context, fn func(context.Context) error
 	return f(ctx, fn)
 }
 
+func (f lockerFunc) Release(context.Context) error { return nil }
+
 // fakeNVMeHost answers the NVMe driver's PreChecks and Register calls that node registration makes, so tests set
 // them once before the Core is built. Unset functions fail the test, as an unexpected call on a strict mock.
 type fakeNVMeHost struct {
@@ -112,7 +114,7 @@ func newTestMocks(t *testing.T) *testMocks {
 	// Default: returns a noop lock for all volumes. Tests that need
 	// specific locker behavior (e.g. LUKS RWX) can override this expectation.
 	mocks.NodeHelper.EXPECT().
-		LockFor(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		LockFor(gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(distlock.NewNoopLock(), nil).
 		AnyTimes()
 	mocks.NVMeDriver.EXPECT().PreChecks(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
@@ -165,7 +167,6 @@ func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testM
 	opts := []Option{
 		WithLegacyISCSI(mocks.ISCSI),
 		WithFCP(mocks.FCP),
-		WithNVMeDriver(mocks.NVMeDriver),
 		WithDevices(mocks.Devices),
 		WithFilesystem(mocks.Filesystem),
 		WithMount(mocks.Mount),
@@ -177,7 +178,7 @@ func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testM
 	}
 	opts = append(opts, extraOpts...)
 
-	core := NewCore(opts...)
+	core := NewCore(mocks.NVMeDriver, opts...)
 	t.Cleanup(core.stopNodeInfoRefresh)
 	return core, mocks
 }
@@ -255,19 +256,26 @@ func sampleTrackingInfo(protocol models.StorageProtocol) *models.VolumeTrackingI
 }
 
 func TestNewCore_Defaults(t *testing.T) {
-	core := NewCore()
+	mocks := newTestMocks(t)
+	core := NewCore(mocks.NVMeDriver)
 
 	require.NotNil(t, core)
 	assert.NotNil(t, core.volumeLocks)
 	assert.NotNil(t, core.readyChan)
 	assert.NotNil(t, publishedISCSISessions, "NewCore must initialize the package-level published session maps")
 	assert.NotNil(t, currentISCSISessions)
+	assert.Equal(t, mocks.NVMeDriver, core.nvmeDriver)
+}
+
+func TestNewCore_NilNVMeDriverPanics(t *testing.T) {
+	assert.Panics(t, func() { NewCore(nil) })
 }
 
 func TestNewCore_OptionsApply(t *testing.T) {
 	mocks := newTestMocks(t)
 
 	core := NewCore(
+		mocks.NVMeDriver,
 		WithLegacyISCSI(mocks.ISCSI),
 		WithFCP(mocks.FCP),
 		WithDevices(mocks.Devices),
@@ -305,8 +313,8 @@ func TestNewCore_OptionsApply(t *testing.T) {
 }
 
 func TestCore_SetController(t *testing.T) {
-	core := NewCore()
 	mocks := newTestMocks(t)
+	core := NewCore(mocks.NVMeDriver)
 
 	core.SetController(mocks.Controller)
 
@@ -314,7 +322,7 @@ func TestCore_SetController(t *testing.T) {
 }
 
 func TestCore_GetNameAndVersion(t *testing.T) {
-	core := NewCore()
+	core := NewCore(newTestMocks(t).NVMeDriver)
 
 	assert.Equal(t, "TridentNodeOrchestrator", core.GetName())
 	assert.NotEmpty(t, core.Version())

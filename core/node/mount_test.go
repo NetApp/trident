@@ -4,6 +4,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -478,6 +479,17 @@ func TestMountNVMeVolume_MountsThroughDriverAndTracksPublishedPath(t *testing.T)
 	assert.NoError(t, err)
 }
 
+func TestMountNVMeVolume_LeaseConflictIsRetriable(t *testing.T) {
+	core, mocks := newTestCore(t)
+	trackingInfo := nvmeMountTrackingInfo()
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+
+	mocks.NVMeDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(conflict)
+
+	err := mountNVMe(core, mocks, trackingInfo, nil)
+	assert.True(t, errors.IsVolumeStateError(err))
+}
+
 func TestMountNVMeVolume_StateCarriesNamespaceIdentityAndFilesystem(t *testing.T) {
 	core, mocks := newTestCore(t)
 	trackingInfo := nvmeMountTrackingInfo()
@@ -788,7 +800,7 @@ func TestMount_LockForErrorStopsBeforeProtocolMount(t *testing.T) {
 	ti := sampleTrackingInfo(ISCSI)
 
 	nodeHelper.EXPECT().ReadTrackingInfo(ctx, "vol1").Return(ti, nil).Times(1)
-	nodeHelper.EXPECT().LockFor(ctx, "vol1", "test-node", &ti.VolumePublishInfo).
+	nodeHelper.EXPECT().LockFor(ctx, "vol1", &ti.VolumePublishInfo).
 		Return(nil, errors.New("lease API unavailable")).Times(1)
 
 	err := core.Mount(ctx, "vol1", testMountReq("/target", false, nil))

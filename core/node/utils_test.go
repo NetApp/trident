@@ -4,6 +4,8 @@ package node
 
 import (
 	"context"
+	stderrors "errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	mockTridentController "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_tridentcontroller"
 	"github.com/netapp/trident/mocks/mock_utils/mock_devices/mock_luks"
 	"github.com/netapp/trident/pkg/locks"
+	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
@@ -459,4 +462,21 @@ func TestReadAllTrackingFiles(t *testing.T) {
 
 	require.Len(t, publishInfos, 1, "only the readable, non-empty volume tracking file must be returned")
 	assert.Equal(t, goodInfo.VolumePublishInfo, publishInfos[0], "the tracking file's publish info must be returned")
+}
+
+func TestOrchestratorError(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol-1", distlock.ErrLockDeleteFailed)
+	other := stderrors.New("cryptsetup failed")
+
+	err := orchestratorError(conflict)
+	assert.True(t, errors.IsVolumeStateError(err))
+	assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
+
+	err = orchestratorError(deleteFailed)
+	assert.True(t, errors.IsInternalError(err))
+	assert.ErrorIs(t, err, distlock.ErrLockDeleteFailed)
+
+	assert.Same(t, other, orchestratorError(other))
+	assert.NoError(t, orchestratorError(nil))
 }

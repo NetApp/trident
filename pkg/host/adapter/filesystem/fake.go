@@ -45,7 +45,7 @@ type FakeAdapter struct {
 // registers the mount/umount/resize exec handlers.
 func NewFake(fh *test.FakeHost) *FakeAdapter {
 	fa := &FakeAdapter{
-		Adapter: New(WithFs(fh), WithCommand(fh)),
+		Adapter: New(fh, fh),
 		fh:      fh,
 		sizes:   make(map[string]uint64),
 	}

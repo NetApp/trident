@@ -22,7 +22,8 @@ const (
 type LockProvider interface {
 	// LockFor returns a request-bound distlock.Locker instance for a given resource ID.
 	// Depending on the environment, this may return a concrete or a NOOP locker.
-	LockFor(ctx context.Context, resourceID, hostID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error)
+	LockFor(ctx context.Context, resourceID string, publishInfo *models.VolumePublishInfo) (distlock.Locker, error)
+	Locker(ctx context.Context, resourceID string) (distlock.Locker, error)
 }
 
 type NodeHelper interface {

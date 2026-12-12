@@ -171,7 +171,7 @@ func TestIsMapperStale(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			stale, err := New(WithBlockAdapter(tc.topology)).IsMapperStale(context.Background(), uuid, "nvme0n1")
+			stale, err := New(tc.topology).IsMapperStale(context.Background(), uuid, "nvme0n1")
 
 			if tc.wantErr != nil {
 				assert.ErrorIs(t, err, tc.wantErr)
@@ -181,4 +181,8 @@ func TestIsMapperStale(t *testing.T) {
 			assert.Equal(t, tc.wantStale, stale)
 		})
 	}
+}
+
+func TestNew_PanicsOnNilDependency(t *testing.T) {
+	assert.PanicsWithValue(t, msgFailedConstructor+": nil block adapter", func() { New(nil) })
 }
