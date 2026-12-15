@@ -560,28 +560,34 @@ func TestNVMeNamespaceDelete(t *testing.T) {
 
 	// case 1: Successful delete
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(ns, nil)
-	mock.EXPECT().NVMeNamespaceDelete(ctx, UUID).Return(nil)
+	mock.EXPECT().NVMeNamespaceDelete(ctx, UUID, false).Return(nil)
 	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
-	err = oapi.NVMeNamespaceDelete(ctx, Name)
+	err = oapi.NVMeNamespaceDelete(ctx, Name, false)
 	assert.NoError(t, err, "No error expected while deleting namespace")
+
+	// case 1a: skipRecoveryQueue is passed through to the REST client
+	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(ns, nil)
+	mock.EXPECT().NVMeNamespaceDelete(ctx, UUID, true).Return(nil)
+	err = oapi.NVMeNamespaceDelete(ctx, Name, true)
+	assert.NoError(t, err, "No error expected while deleting namespace with skipRecoveryQueue")
 
 	// case 2: Error while getting namespace
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(nil, errors.New("error while getting namespace"))
 	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
-	err = oapi.NVMeNamespaceDelete(ctx, Name)
+	err = oapi.NVMeNamespaceDelete(ctx, Name, false)
 	assert.Error(t, err, "Expected error while deleting namespace")
 
 	// case 3: Empty response when getting namespace
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(nil, nil)
 	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
-	err = oapi.NVMeNamespaceDelete(ctx, Name)
+	err = oapi.NVMeNamespaceDelete(ctx, Name, false)
 	assert.Error(t, err, "Expected error while deleting namespace")
 
 	// case 4: Error while deleting namespace
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(ns, nil)
-	mock.EXPECT().NVMeNamespaceDelete(ctx, UUID).Return(errors.New("error while deleting namespace"))
+	mock.EXPECT().NVMeNamespaceDelete(ctx, UUID, false).Return(errors.New("error while deleting namespace"))
 	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
-	err = oapi.NVMeNamespaceDelete(ctx, Name)
+	err = oapi.NVMeNamespaceDelete(ctx, Name, false)
 	assert.Error(t, err, "Expected error while deleting namespace")
 }
 
@@ -4072,25 +4078,31 @@ func TestLunDestroy(t *testing.T) {
 
 	// case 1: Delete LUN
 	rsi.EXPECT().LunGetByName(ctx, "/"+*lun.Name, gomock.Any()).Return(lun, nil)
-	rsi.EXPECT().LunDelete(ctx, *lun.UUID).Return(nil)
-	err := oapi.LunDestroy(ctx, "/"+*lun.Name)
+	rsi.EXPECT().LunDelete(ctx, *lun.UUID, false).Return(nil)
+	err := oapi.LunDestroy(ctx, "/"+*lun.Name, false)
 	assert.NoError(t, err, "error returned while deleting a LUN")
+
+	// case 1a: skipRecoveryQueue is passed through to the REST client
+	rsi.EXPECT().LunGetByName(ctx, "/"+*lun.Name, gomock.Any()).Return(lun, nil)
+	rsi.EXPECT().LunDelete(ctx, *lun.UUID, true).Return(nil)
+	err = oapi.LunDestroy(ctx, "/"+*lun.Name, true)
+	assert.NoError(t, err, "error returned while deleting a LUN with skipRecoveryQueue")
 
 	// case 2: Delete LUN returned error
 	rsi.EXPECT().LunGetByName(ctx, "/"+*lun.Name, gomock.Any()).Return(lun, nil)
-	rsi.EXPECT().LunDelete(ctx, *lun.UUID).Return(errors.New("failed to delete lun"))
-	err = oapi.LunDestroy(ctx, "/"+*lun.Name)
+	rsi.EXPECT().LunDelete(ctx, *lun.UUID, false).Return(errors.New("failed to delete lun"))
+	err = oapi.LunDestroy(ctx, "/"+*lun.Name, false)
 	assert.Error(t, err, "no error returned while deleting a LUN")
 
 	// case 3: Delete LUN, LUN verification returned error
 	rsi.EXPECT().LunGetByName(ctx, "/"+*lun.Name, gomock.Any()).Return(nil, errors.New("failed to get lun"))
-	err = oapi.LunDestroy(ctx, "/"+*lun.Name)
+	err = oapi.LunDestroy(ctx, "/"+*lun.Name, false)
 	assert.Error(t, err, "no error returned while deleting a LUN")
 
 	lun.UUID = nil
 	// case 4: LUN response contain LUN UUID nil
 	rsi.EXPECT().LunGetByName(ctx, "/"+*lun.Name, gomock.Any()).Return(lun, nil)
-	err = oapi.LunDestroy(ctx, "/"+*lun.Name)
+	err = oapi.LunDestroy(ctx, "/"+*lun.Name, false)
 	assert.Error(t, err, "no error returned while deleting a LUN")
 }
 

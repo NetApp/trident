@@ -1232,7 +1232,7 @@ func TestOntapAPIZAPI_LunDestroy_Success(t *testing.T) {
 	mock.EXPECT().LunOffline("/vol/test_volume/test_lun").Return(lunOfflineResponse, nil).Times(1)
 	mock.EXPECT().LunDestroy("/vol/test_volume/test_lun").Return(lunDestroyResponse, nil).Times(1)
 
-	err := oapi.LunDestroy(ctx, "/vol/test_volume/test_lun")
+	err := oapi.LunDestroy(ctx, "/vol/test_volume/test_lun", false)
 	assert.NoError(t, err)
 }
 
@@ -1244,7 +1244,7 @@ func TestOntapAPIZAPI_LunDestroy_OfflineError(t *testing.T) {
 
 	mock.EXPECT().LunOffline(lunPath).Return(nil, errors.New("offline failed")).Times(1)
 
-	err := oapi.LunDestroy(ctx, lunPath)
+	err := oapi.LunDestroy(ctx, lunPath, false)
 	assert.Error(t, err, "expected error when LUN offline operation fails")
 	assert.Contains(t, err.Error(), "offline failed")
 }
@@ -1264,7 +1264,7 @@ func TestOntapAPIZAPI_LunDestroy_DestroyError(t *testing.T) {
 	mock.EXPECT().LunOffline(lunPath).Return(lunOfflineResponse, nil).Times(1)
 	mock.EXPECT().LunDestroy(lunPath).Return(nil, errors.New("destroy failed")).Times(1)
 
-	err := oapi.LunDestroy(ctx, lunPath)
+	err := oapi.LunDestroy(ctx, lunPath, false)
 	assert.Error(t, err, "expected error when LUN destroy operation fails")
 	assert.Contains(t, err.Error(), "destroy failed")
 }
@@ -8455,7 +8455,7 @@ func TestOntapAPIZAPI_UnsupportedOperations(t *testing.T) {
 			return o.(api.OntapAPIZAPI).NamespaceSize(ctx, "ss1")
 		}},
 		{"NVMeNamespaceDelete", func(o api.OntapAPI) (any, error) {
-			return nil, o.NVMeNamespaceDelete(ctx, "/vol/vol1/ns0")
+			return nil, o.NVMeNamespaceDelete(ctx, "/vol/vol1/ns0", false)
 		}},
 		{"NVMeSubsystemCreate", func(o api.OntapAPI) (any, error) { return o.NVMeSubsystemCreate(ctx, "ss1", "c") }},
 		{"NVMeSubsystemAddNamespace", func(o api.OntapAPI) (any, error) {

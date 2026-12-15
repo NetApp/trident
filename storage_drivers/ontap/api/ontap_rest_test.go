@@ -1292,7 +1292,7 @@ func TestOntapREST_LunDelete(t *testing.T) {
 			rs := newRestClient(server.Listener.Addr().String(), server.Client())
 			assert.NotNil(t, rs)
 
-			err := rs.LunDelete(ctx, "fake-lunName")
+			err := rs.LunDelete(ctx, "fake-lunName", false)
 			if !test.isErrorExpected {
 				assert.NoError(t, err, "could not delete LUN")
 			} else {
@@ -3952,6 +3952,47 @@ func mockNvmeNamespaceDeleteAsync(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func TestOntapREST_DeleteBypassRecoveryQueue(t *testing.T) {
+	deleters := map[string]func(rs *RestClient, skip bool) error{
+		"LUN":       func(rs *RestClient, skip bool) error { return rs.LunDelete(ctx, "fake-uuid", skip) },
+		"Namespace": func(rs *RestClient, skip bool) error { return rs.NVMeNamespaceDelete(ctx, "fake-uuid", skip) },
+	}
+	tests := []struct {
+		name        string
+		version     string
+		skip        bool
+		expectParam bool
+	}{
+		{"supported version", "9.17.1", true, true},
+		{"newer version", "9.18.1", true, true},
+		{"unsupported version ignores flag", "9.16.1", true, false},
+		{"flag not requested", "9.17.1", false, false},
+	}
+
+	for kind, deleteFn := range deleters {
+		for _, test := range tests {
+			t.Run(kind+" "+test.name, func(t *testing.T) {
+				var gotQuery string
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotQuery = r.URL.Query().Get("bypass_recovery_queue")
+					setHTTPResponseHeader(w, http.StatusOK)
+					json.NewEncoder(w).Encode(nil)
+				}))
+				defer server.Close()
+				rs := newRestClient(server.Listener.Addr().String(), server.Client())
+				rs.SetOntapVersion(test.version)
+
+				assert.NoError(t, deleteFn(rs, test.skip))
+				if test.expectParam {
+					assert.Equal(t, "true", gotQuery)
+				} else {
+					assert.Empty(t, gotQuery)
+				}
+			})
+		}
+	}
+}
+
 func mockNvmeNamespaceDeleteSync(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "DELETE" {
 		setHTTPResponseHeader(w, http.StatusOK)
@@ -3979,7 +4020,7 @@ func TestOntapRest_NVMeNamespaceDelete(t *testing.T) {
 			rs := newRestClient(server.Listener.Addr().String(), server.Client())
 			assert.NotNil(t, rs)
 
-			err := rs.NVMeNamespaceDelete(ctx, test.uuid)
+			err := rs.NVMeNamespaceDelete(ctx, test.uuid, false)
 			if !test.isErrorExpected {
 				assert.NoError(t, err, "expected no error when deleting thenamespace")
 			} else {

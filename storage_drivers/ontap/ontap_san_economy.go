@@ -768,7 +768,7 @@ func (d *SANEconomyStorageDriver) Create(
 				)
 				Logc(ctx).Error(errMessage)
 				createErrors = append(createErrors, errors.New(errMessage))
-				if err := d.API.LunDestroy(ctx, lunPathEco); err != nil {
+				if err := d.API.LunDestroy(ctx, lunPathEco, false); err != nil {
 					Logc(ctx).WithField("LUN", lunPathEco).WithError(err).Error("Could not clean up LUN.")
 				} else {
 					Logc(ctx).WithField("volume", name).Debugf("Cleaned up LUN after wait error.")
@@ -819,7 +819,7 @@ func (d *SANEconomyStorageDriver) Create(
 			createErrors = append(createErrors, errors.New(errMessage))
 
 			// Don't leave the new LUN around
-			if err = d.API.LunDestroy(ctx, lunPathEco); err != nil {
+			if err = d.API.LunDestroy(ctx, lunPathEco, false); err != nil {
 				Logc(ctx).WithField("LUN", lunPathEco).WithError(err).Error("Could not clean up LUN.")
 			} else {
 				Logc(ctx).WithField("volume", name).Debugf("Cleaned up LUN after set attribute error.")
@@ -1342,7 +1342,7 @@ func (d *SANEconomyStorageDriver) Destroy(ctx context.Context, volConfig *storag
 		return errors.New(msg)
 	}
 
-	if err = d.API.LunDestroy(ctx, lunPathEco); err != nil {
+	if err = d.API.LunDestroy(ctx, lunPathEco, false); err != nil {
 		fields := LogFields{
 			"Method": "Destroy",
 			"Type":   "SANEconomyStorageDriver",
@@ -1989,7 +1989,7 @@ func (d *SANEconomyStorageDriver) RestoreSnapshot(
 			return errors.New(msg)
 		}
 
-		if err = d.API.LunDestroy(ctx, snapLunCopyPath); err != nil {
+		if err = d.API.LunDestroy(ctx, snapLunCopyPath, false); err != nil {
 			return fmt.Errorf("could not delete snapshot copy LUN %s", snapLunCopyName)
 		}
 	}
@@ -2032,7 +2032,7 @@ func (d *SANEconomyStorageDriver) RestoreSnapshot(
 	}
 
 	// Delete original LUN
-	if err = d.API.LunDestroy(ctx, tempVolLunPath); err != nil {
+	if err = d.API.LunDestroy(ctx, tempVolLunPath, false); err != nil {
 		Logc(ctx).WithError(err).Warningf("Could not delete original LUN %s after RestoreSnapshot", tempVolLunPath)
 	}
 
@@ -2085,7 +2085,7 @@ func (d *SANEconomyStorageDriver) DeleteSnapshot(
 	snapPath := GetLUNPathEconomy(bucketVol, snapLunName)
 
 	// Don't leave the new LUN around
-	if err = d.API.LunDestroy(ctx, snapPath); err != nil {
+	if err = d.API.LunDestroy(ctx, snapPath, false); err != nil {
 		Logc(ctx).WithField("LUN", snapPath).WithError(err).Error("Snap LUN delete failed.")
 		return fmt.Errorf("error deleting snapshot: %w", err)
 	}

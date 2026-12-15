@@ -1513,10 +1513,21 @@ func TestDestroyASANVMe(t *testing.T) {
 			name: "Positive - Namespace exists and is destroyed successfully",
 			setupMocks: func() {
 				mockAPI.EXPECT().NVMeNamespaceExists(ctx, volConfig.InternalName).Return(true, nil)
-				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName).Return(nil)
+				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName, false).Return(nil)
 			},
 			verify: func(t *testing.T, err error) {
 				assert.NoError(t, err, "Expected no error during LUN destruction")
+			},
+		},
+		{
+			name: "Positive - skipRecoveryQueue is passed to namespace delete",
+			setupMocks: func() {
+				volConfig.SkipRecoveryQueue = "true"
+				mockAPI.EXPECT().NVMeNamespaceExists(ctx, volConfig.InternalName).Return(true, nil)
+				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName, true).Return(nil)
+			},
+			verify: func(t *testing.T, err error) {
+				assert.NoError(t, err, "Expected no error during namespace destruction")
 			},
 		},
 		{
@@ -1534,7 +1545,7 @@ func TestDestroyASANVMe(t *testing.T) {
 				driver.Config.DriverContext = tridentconfig.ContextDocker
 
 				mockAPI.EXPECT().NVMeNamespaceExists(ctx, volConfig.InternalName).Return(true, nil).Times(1)
-				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName).Return(nil).Times(1)
+				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName, false).Return(nil).Times(1)
 			},
 			verify: func(t *testing.T, err error) {
 				assert.NoError(t, err, "Expected no error during LUN destruction")
@@ -1554,7 +1565,7 @@ func TestDestroyASANVMe(t *testing.T) {
 			name: "Negative - Error destroying Namespace",
 			setupMocks: func() {
 				mockAPI.EXPECT().NVMeNamespaceExists(ctx, volConfig.InternalName).Return(true, nil)
-				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName).Return(fmt.Errorf("error destroying Namespace"))
+				mockAPI.EXPECT().NVMeNamespaceDelete(ctx, volConfig.InternalName, false).Return(fmt.Errorf("error destroying Namespace"))
 			},
 			verify: func(t *testing.T, err error) {
 				assert.Error(t, err)

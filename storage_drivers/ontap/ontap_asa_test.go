@@ -879,7 +879,7 @@ func TestCreateASA(t *testing.T) {
 					storagePool.InternalAttributes()[FormatOptions],
 					storagePool.Name()).
 					Return(errors.New("api-error")).Times(1)
-				mockAPI.EXPECT().LunDestroy(ctx, volumeName).Return(nil).Times(1)
+				mockAPI.EXPECT().LunDestroy(ctx, volumeName, false).Return(nil).Times(1)
 			},
 			verify: func(t *testing.T, err error) {
 				assert.NoError(t, err)
@@ -1425,7 +1425,18 @@ func TestDestroyASA(t *testing.T) {
 			name: "Positive - LUN exists and is destroyed successfully",
 			setupMocks: func() {
 				mockAPI.EXPECT().LunExists(ctx, volConfig.InternalName).Return(true, nil)
-				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName).Return(nil)
+				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName, false).Return(nil)
+			},
+			verify: func(t *testing.T, err error) {
+				assert.NoError(t, err, "Expected no error during LUN destruction")
+			},
+		},
+		{
+			name: "Positive - skipRecoveryQueue is passed to LUN destroy",
+			setupMocks: func() {
+				volConfig.SkipRecoveryQueue = "true"
+				mockAPI.EXPECT().LunExists(ctx, volConfig.InternalName).Return(true, nil)
+				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName, true).Return(nil)
 			},
 			verify: func(t *testing.T, err error) {
 				assert.NoError(t, err, "Expected no error during LUN destruction")
@@ -1449,7 +1460,7 @@ func TestDestroyASA(t *testing.T) {
 				mockAPI.EXPECT().IscsiInterfaceGet(ctx, driver.Config.SVM).Return([]string{"iscsiInterfaces"}, nil).Times(1)
 				mockAPI.EXPECT().LunMapInfo(ctx, driver.Config.IgroupName, volConfig.InternalName).Return(1, nil).Times(1)
 				mockAPI.EXPECT().LunExists(ctx, volConfig.InternalName).Return(true, nil).Times(1)
-				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName).Return(nil).Times(1)
+				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName, false).Return(nil).Times(1)
 			},
 			verify: func(t *testing.T, err error) {
 				assert.NoError(t, err, "Expected no error during LUN destruction")
@@ -1469,7 +1480,7 @@ func TestDestroyASA(t *testing.T) {
 			name: "Negative - Error destroying LUN",
 			setupMocks: func() {
 				mockAPI.EXPECT().LunExists(ctx, volConfig.InternalName).Return(true, nil)
-				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName).Return(errors.New("error destroying LUN"))
+				mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName, false).Return(errors.New("error destroying LUN"))
 			},
 			verify: func(t *testing.T, err error) {
 				assert.Error(t, err)
@@ -3883,7 +3894,7 @@ func TestOntapASAVolumeDestroy_DockerRemovesSCSIDevice(t *testing.T) {
 			Return(device, nil).Times(1),
 		mockISCSI.EXPECT().PrepareDeviceForRemoval(ctx, device, publishMatcher, nil, true, false).
 			Return("", nil).Times(1),
-		mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName).Return(nil).Times(1),
+		mockAPI.EXPECT().LunDestroy(ctx, volConfig.InternalName, false).Return(nil).Times(1),
 	)
 
 	err := driver.Destroy(ctx, &volConfig)

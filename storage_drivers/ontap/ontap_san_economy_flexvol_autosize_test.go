@@ -706,8 +706,8 @@ func TestDestroy_PreDeleteSizingUnderFlexvolLock(t *testing.T) {
 		},
 	)
 	mockAPI.EXPECT().LunUnmap(testCtx, "igroup1", gomock.Any()).Return(nil)
-	mockAPI.EXPECT().LunDestroy(testCtx, lunPath).DoAndReturn(
-		func(_ context.Context, _ string) error {
+	mockAPI.EXPECT().LunDestroy(testCtx, lunPath, false).DoAndReturn(
+		func(_ context.Context, _ string, _ bool) error {
 			assertFlexvolHeld(t, tracker, bucketVol, "LUN destroy")
 			return nil
 		},
@@ -770,8 +770,8 @@ func TestDeleteSnapshot_PreDeleteSizingUnderFlexvolLock(t *testing.T) {
 			return flexVol, nil
 		},
 	)
-	mockAPI.EXPECT().LunDestroy(testCtx, snapPath).DoAndReturn(
-		func(_ context.Context, _ string) error {
+	mockAPI.EXPECT().LunDestroy(testCtx, snapPath, false).DoAndReturn(
+		func(_ context.Context, _ string, _ bool) error {
 			assertFlexvolHeld(t, tracker, bucketVol, "snapshot LUN destroy")
 			return nil
 		},

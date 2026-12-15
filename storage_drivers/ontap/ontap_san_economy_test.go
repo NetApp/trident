@@ -1565,7 +1565,7 @@ func TestOntapSanEconomyVolumeCreate_GetLUNFailed(t *testing.T) {
 	mockAPI.EXPECT().VolumeSetSize(ctx, gomock.Any(), gomock.Any()).Times(1).Return(nil)
 	mockAPI.EXPECT().LunCreate(ctx, gomock.Any()).Times(1).Return(nil)
 	mockAPI.EXPECT().LunGetByName(ctx, gomock.Any()).Times(1).Return(nil, errors.New("failed to fetch lun"))
-	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(nil)
 	mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).Return(nil)
 
 	result := d.Create(ctx, volConfig, pool1, volAttrs)
@@ -1608,13 +1608,13 @@ func TestOntapSanEconomyVolumeCreate_LUNSetAttributeFailed(t *testing.T) {
 
 			switch test.errorType {
 			case "Lun":
-				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(errors.New(test.message))
+				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(errors.New(test.message))
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).Return(nil)
 			case "Volume":
-				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(nil)
+				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).Return(errors.New(test.message))
 			default:
-				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(nil)
+				mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).Return(nil)
 			}
 
@@ -2555,7 +2555,7 @@ func expectDestroyEconomySnapDelete(
 		volumeInfoCalls = 2
 	}
 	mockAPI.EXPECT().VolumeInfo(ctx, bucketVol).Return(flexVol, nil).Times(volumeInfoCalls)
-	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(nil)
 	mockAPI.EXPECT().LunList(ctx, economyFlexvolLUNListPath(bucketVol)).Return(remainingLuns, nil).Times(1)
 	if len(remainingLuns) > 0 {
 		mockAPI.EXPECT().VolumeSetSize(ctx, bucketVol, gomock.Any()).Return(nil).Times(1)
@@ -2576,7 +2576,7 @@ func expectDestroyEconomyMainLUNDelete(
 	mockAPI.EXPECT().VolumeInfo(ctx, bucketVol).Return(flexVol, nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, gomock.Any()).Return([]string{"igroup1"}, nil)
 	mockAPI.EXPECT().LunUnmap(ctx, "igroup1", gomock.Any()).Return(nil)
-	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(nil)
 	mockAPI.EXPECT().LunList(ctx, economyFlexvolLUNListPath(bucketVol)).Return(api.Luns{}, nil)
 	mockAPI.EXPECT().VolumeDestroy(ctx, bucketVol, true, true).Return(nil)
 }
@@ -2670,7 +2670,7 @@ func TestOntapSanEconomyVolumeDestroy_NameTemplateVolume(t *testing.T) {
 	mockAPI.EXPECT().LunList(ctx, "/vol/*/"+internalName+"_snapshot_mySnap").Return(api.Luns{snapLun}, nil)
 	mockAPI.EXPECT().LunGetByName(ctx, snapLun.Name).Return(&snapLun, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, bucketVol).Return(flexVol, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, snapLun.Name).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, snapLun.Name, false).Return(nil)
 	mockAPI.EXPECT().LunList(ctx, economyFlexvolLUNListPath(bucketVol)).Return(api.Luns{mainLun}, nil)
 	mockAPI.EXPECT().VolumeSetSize(ctx, bucketVol, gomock.Any()).Return(nil)
 
@@ -2679,7 +2679,7 @@ func TestOntapSanEconomyVolumeDestroy_NameTemplateVolume(t *testing.T) {
 	mockAPI.EXPECT().VolumeInfo(ctx, bucketVol).Return(flexVol, nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, mainLun.Name).Return([]string{"igroup1"}, nil)
 	mockAPI.EXPECT().LunUnmap(ctx, "igroup1", mainLun.Name).Return(nil)
-	mockAPI.EXPECT().LunDestroy(ctx, mainLun.Name).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, mainLun.Name, false).Return(nil)
 	mockAPI.EXPECT().LunList(ctx, economyFlexvolLUNListPath(bucketVol)).Return(api.Luns{}, nil)
 	mockAPI.EXPECT().VolumeDestroy(ctx, bucketVol, true, true).Return(nil)
 
@@ -2772,7 +2772,7 @@ func TestOntapSanEconomyVolumeDestroy_DeleteSnapshotFailed(t *testing.T) {
 	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Return(api.Luns{snapLun}, nil)
 	mockAPI.EXPECT().LunGetByName(ctx, snapLun.Name).Return(&snapLun, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, "volumeName").Return(flexVol, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(errors.New("failed to delete lun"))
+	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(errors.New("failed to delete lun"))
 
 	result := d.Destroy(ctx, volConfig)
 
@@ -2839,7 +2839,7 @@ func TestOntapSanEconomyVolumeDestroy_LUNDestroyFailed(t *testing.T) {
 	mockAPI.EXPECT().VolumeInfo(ctx, "volumeName").Return(flexVol, nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, gomock.Any()).Return([]string{"igroup1"}, nil)
 	mockAPI.EXPECT().LunUnmap(ctx, "igroup1", gomock.Any()).Return(nil)
-	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any()).Return(errors.New("failed to destroy lun"))
+	mockAPI.EXPECT().LunDestroy(ctx, gomock.Any(), false).Return(errors.New("failed to destroy lun"))
 
 	result := d.Destroy(ctx, volConfig)
 
@@ -4221,7 +4221,7 @@ func TestOntapSanEconomyVolumeRestoreSnapshot(t *testing.T) {
 	mockAPI.EXPECT().LunRename(ctx, volLunPath, tempVolLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, snapLunCopyPath, volLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, tempVolLunPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath).Times(1).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath, false).Times(1).Return(nil)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, &storage.VolumeConfig{})
 
@@ -4251,7 +4251,7 @@ func TestOntapSanEconomyVolumeRestoreSnapshot_InternalID(t *testing.T) {
 	mockAPI.EXPECT().LunRename(ctx, volLunPath, tempVolLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, snapLunCopyPath, volLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, tempVolLunPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath).Times(1).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath, false).Times(1).Return(nil)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, sourceVolConfig)
 
@@ -4357,13 +4357,13 @@ func TestOntapSanEconomyVolumeRestoreSnapshot_SnapLunCopyExists(t *testing.T) {
 	// Check for snapLunCopy (exists)
 	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(1).Return(api.Luns{snapLunCopy}, nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, snapLunCopyPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, snapLunCopyPath).Times(1).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, snapLunCopyPath, false).Times(1).Return(nil)
 	mockAPI.EXPECT().LunGetByName(ctx, snapLunPath).Times(1).Return(&snapLun, nil)
 	mockAPI.EXPECT().LunCloneCreate(ctx, bucketVol, snapLun.Name, snapLunCopy.Name, snapLun.Qos).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, volLunPath, tempVolLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, snapLunCopyPath, volLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, tempVolLunPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath).Times(1).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath, false).Times(1).Return(nil)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, &storage.VolumeConfig{})
 
@@ -4424,7 +4424,7 @@ func TestOntapSanEconomyVolumeRestoreSnapshot_SnapLunCopyExistsDestroyFailed(t *
 	// Check for snapLunCopy (exists)
 	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(1).Return(api.Luns{snapLunCopy}, nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, snapLunCopyPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, snapLunCopyPath).Times(1).Return(failed)
+	mockAPI.EXPECT().LunDestroy(ctx, snapLunCopyPath, false).Times(1).Return(failed)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, &storage.VolumeConfig{})
 
@@ -4560,7 +4560,7 @@ func TestOntapSanEconomyVolumeRestoreSnapshot_UnmapFailed(t *testing.T) {
 	mockAPI.EXPECT().LunRename(ctx, volLunPath, tempVolLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, snapLunCopyPath, volLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, tempVolLunPath).Times(1).Return(nil, failed)
-	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath).Times(1).Return(nil)
+	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath, false).Times(1).Return(nil)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, &storage.VolumeConfig{})
 
@@ -4585,7 +4585,7 @@ func TestOntapSanEconomyVolumeRestoreSnapshot_DestroyFailed(t *testing.T) {
 	mockAPI.EXPECT().LunRename(ctx, volLunPath, tempVolLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunRename(ctx, snapLunCopyPath, volLunPath).Times(1).Return(nil)
 	mockAPI.EXPECT().LunListIgroupsMapped(ctx, tempVolLunPath).Times(1).Return([]string{}, nil)
-	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath).Times(1).Return(failed)
+	mockAPI.EXPECT().LunDestroy(ctx, tempVolLunPath, false).Times(1).Return(failed)
 
 	result := d.RestoreSnapshot(ctx, snapConfig, &storage.VolumeConfig{})
 
@@ -4616,7 +4616,7 @@ func TestOntapSanEconomyVolumeDeleteSnapshot(t *testing.T) {
 	mockAPI.EXPECT().LunList(ctx, "/vol/*/storagePrefix_my_Lun_snapshot_snap_1").Return(api.Luns{snapshotLun}, nil)
 	mockAPI.EXPECT().LunGetByName(ctx, snapPath).Return(&snapshotLun, nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, "my_Bucket").Return(&api.Volume{Size: "1073741824"}, nil).Times(2)
-	mockAPI.EXPECT().LunDestroy(ctx, snapPath)
+	mockAPI.EXPECT().LunDestroy(ctx, snapPath, false)
 	mockAPI.EXPECT().LunList(ctx, "/vol/my_Bucket/*").Return(api.Luns{sourceLun}, nil)
 
 	result := d.DeleteSnapshot(ctx, snapConfig, nil)

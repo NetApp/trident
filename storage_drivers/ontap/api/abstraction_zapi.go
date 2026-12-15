@@ -656,7 +656,7 @@ func (d OntapAPIZAPI) LunCreate(ctx context.Context, lun Lun) error {
 	return err
 }
 
-func (d OntapAPIZAPI) LunDestroy(ctx context.Context, lunPath string) error {
+func (d OntapAPIZAPI) LunDestroy(ctx context.Context, lunPath string, _ bool) error {
 	offlineResponse, err := d.api.LunOffline(lunPath)
 	if err != nil {
 		fields := LogFields{"LUN": lunPath, "offlineResponse": offlineResponse}
@@ -3072,7 +3072,7 @@ func (d OntapAPIZAPI) NamespaceSize(ctx context.Context, subsystemName string) (
 	return 0, errors.UnsupportedError("ZAPI call is not supported yet")
 }
 
-func (d OntapAPIZAPI) NVMeNamespaceDelete(ctx context.Context, name string) error {
+func (d OntapAPIZAPI) NVMeNamespaceDelete(ctx context.Context, name string, _ bool) error {
 	return errors.UnsupportedError("ZAPI call is not supported yet")
 }
 

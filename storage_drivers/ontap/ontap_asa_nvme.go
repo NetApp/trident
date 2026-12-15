@@ -838,14 +838,11 @@ func (d *ASANVMeStorageDriver) Destroy(ctx context.Context, volConfig *storage.V
 		Logc(ctx).Debug("No actions for Destroy for Docker.")
 	}
 
-	// skipRecoveryQueue is not supported yet. Log it and continue.
-	if skipRecoveryQueueValue, err := strconv.ParseBool(volConfig.SkipRecoveryQueue); err == nil {
-		Logc(ctx).WithField("skipRecoveryQueue", skipRecoveryQueueValue).Warn(
-			"SkipRecoveryQueue is not supported. It will be ignored when deleting ASA NVMe namespace.")
-	}
+	// ONTAP versions that do not support bypassing the recovery queue ignore the flag.
+	skipRecoveryQueue, _ := strconv.ParseBool(volConfig.SkipRecoveryQueue)
 
 	// Delete the Namespace
-	err = d.API.NVMeNamespaceDelete(ctx, name)
+	err = d.API.NVMeNamespaceDelete(ctx, name, skipRecoveryQueue)
 	if err != nil {
 		return fmt.Errorf("error destroying ASA NVMe namespace %v: %w", name, err)
 	}

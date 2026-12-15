@@ -94,7 +94,7 @@ type OntapAPI interface {
 	LunList(ctx context.Context, pattern string) (Luns, error)
 	LunCreate(ctx context.Context, lun Lun) error
 	LunCloneCreate(ctx context.Context, flexvol, source, lunName string, qosPolicyGroup QosPolicyGroup) error
-	LunDestroy(ctx context.Context, lunPath string) error
+	LunDestroy(ctx context.Context, lunPath string, skipRecoveryQueue bool) error
 	LunGetFSType(ctx context.Context, lunPath string) (string, error)
 	LunGetAttribute(ctx context.Context, lunPath, attributeName string) (string, error)
 	LunSetAttribute(ctx context.Context, lunPath, attribute, fstype, context, luks, formatOptions, poolName string) error
@@ -282,7 +282,7 @@ type OntapAPI interface {
 	NVMeNamespaceGetByName(ctx context.Context, name string) (*NVMeNamespace, error)
 	NVMeNamespaceList(ctx context.Context, pattern string) (NVMeNamespaces, error)
 	NVMeNamespaceGetSize(ctx context.Context, namespacePath string) (int, error)
-	NVMeNamespaceDelete(ctx context.Context, namespacePath string) error
+	NVMeNamespaceDelete(ctx context.Context, namespacePath string, skipRecoveryQueue bool) error
 	NVMeSubsystemCreate(ctx context.Context, subsystemName, comment string) (*NVMeSubsystem, error)
 	NVMeSubsystemDelete(ctx context.Context, subsysUUID string) error
 	NVMeSubsystemGetByName(ctx context.Context, subsysName string) (*NVMeSubsystem, error)

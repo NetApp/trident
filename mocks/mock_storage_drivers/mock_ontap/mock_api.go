@@ -909,17 +909,17 @@ func (mr *MockOntapAPIMockRecorder) LunCreate(ctx, lun any) *gomock.Call {
 }
 
 // LunDestroy mocks base method.
-func (m *MockOntapAPI) LunDestroy(ctx context.Context, lunPath string) error {
+func (m *MockOntapAPI) LunDestroy(ctx context.Context, lunPath string, skipRecoveryQueue bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LunDestroy", ctx, lunPath)
+	ret := m.ctrl.Call(m, "LunDestroy", ctx, lunPath, skipRecoveryQueue)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // LunDestroy indicates an expected call of LunDestroy.
-func (mr *MockOntapAPIMockRecorder) LunDestroy(ctx, lunPath any) *gomock.Call {
+func (mr *MockOntapAPIMockRecorder) LunDestroy(ctx, lunPath, skipRecoveryQueue any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LunDestroy", reflect.TypeOf((*MockOntapAPI)(nil).LunDestroy), ctx, lunPath)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LunDestroy", reflect.TypeOf((*MockOntapAPI)(nil).LunDestroy), ctx, lunPath, skipRecoveryQueue)
 }
 
 // LunExists mocks base method.
@@ -1273,17 +1273,17 @@ func (mr *MockOntapAPIMockRecorder) NVMeNamespaceCreate(ctx, ns any) *gomock.Cal
 }
 
 // NVMeNamespaceDelete mocks base method.
-func (m *MockOntapAPI) NVMeNamespaceDelete(ctx context.Context, namespacePath string) error {
+func (m *MockOntapAPI) NVMeNamespaceDelete(ctx context.Context, namespacePath string, skipRecoveryQueue bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NVMeNamespaceDelete", ctx, namespacePath)
+	ret := m.ctrl.Call(m, "NVMeNamespaceDelete", ctx, namespacePath, skipRecoveryQueue)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // NVMeNamespaceDelete indicates an expected call of NVMeNamespaceDelete.
-func (mr *MockOntapAPIMockRecorder) NVMeNamespaceDelete(ctx, namespacePath any) *gomock.Call {
+func (mr *MockOntapAPIMockRecorder) NVMeNamespaceDelete(ctx, namespacePath, skipRecoveryQueue any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceDelete", reflect.TypeOf((*MockOntapAPI)(nil).NVMeNamespaceDelete), ctx, namespacePath)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceDelete", reflect.TypeOf((*MockOntapAPI)(nil).NVMeNamespaceDelete), ctx, namespacePath, skipRecoveryQueue)
 }
 
 // NVMeNamespaceExists mocks base method.

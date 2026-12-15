@@ -190,7 +190,7 @@ type RestClientInterface interface {
 	// LunList finds LUNs with the specified pattern
 	LunList(ctx context.Context, pattern string, fields []string) (*san.LunCollectionGetOK, error)
 	// LunDelete deletes a LUN
-	LunDelete(ctx context.Context, lunUUID string) error
+	LunDelete(ctx context.Context, lunUUID string, skipRecoveryQueue bool) error
 	// LunGetComment gets the comment for a given LUN.
 	LunGetComment(ctx context.Context, lunPath string) (string, error)
 	// LunSetComment sets the comment for a given LUN.
@@ -428,7 +428,7 @@ type RestClientInterface interface {
 	NVMeNamespaceList(ctx context.Context, pattern string, fields []string) (*nvme.NvmeNamespaceCollectionGetOK, error)
 	// NVMeNamespaceGetByName gets the Namespace with the specified name.
 	NVMeNamespaceGetByName(ctx context.Context, name string, fields []string) (*models.NvmeNamespace, error)
-	NVMeNamespaceDelete(ctx context.Context, nsUUID string) error
+	NVMeNamespaceDelete(ctx context.Context, nsUUID string, skipRecoveryQueue bool) error
 	// NVMe Subsystem operations
 	// NVMeSubsystemAddNamespace adds namespace to subsystem-map
 	NVMeSubsystemAddNamespace(ctx context.Context, subsystemUUID, nsUUID string) error

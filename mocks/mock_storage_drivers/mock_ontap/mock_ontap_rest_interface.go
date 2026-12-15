@@ -969,17 +969,17 @@ func (mr *MockRestClientInterfaceMockRecorder) LunCreate(ctx, lunPath, sizeInByt
 }
 
 // LunDelete mocks base method.
-func (m *MockRestClientInterface) LunDelete(ctx context.Context, lunUUID string) error {
+func (m *MockRestClientInterface) LunDelete(ctx context.Context, lunUUID string, skipRecoveryQueue bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "LunDelete", ctx, lunUUID)
+	ret := m.ctrl.Call(m, "LunDelete", ctx, lunUUID, skipRecoveryQueue)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // LunDelete indicates an expected call of LunDelete.
-func (mr *MockRestClientInterfaceMockRecorder) LunDelete(ctx, lunUUID any) *gomock.Call {
+func (mr *MockRestClientInterfaceMockRecorder) LunDelete(ctx, lunUUID, skipRecoveryQueue any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LunDelete", reflect.TypeOf((*MockRestClientInterface)(nil).LunDelete), ctx, lunUUID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LunDelete", reflect.TypeOf((*MockRestClientInterface)(nil).LunDelete), ctx, lunUUID, skipRecoveryQueue)
 }
 
 // LunGet mocks base method.
@@ -1349,17 +1349,17 @@ func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceCreate(ctx, ns any) 
 }
 
 // NVMeNamespaceDelete mocks base method.
-func (m *MockRestClientInterface) NVMeNamespaceDelete(ctx context.Context, nsUUID string) error {
+func (m *MockRestClientInterface) NVMeNamespaceDelete(ctx context.Context, nsUUID string, skipRecoveryQueue bool) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "NVMeNamespaceDelete", ctx, nsUUID)
+	ret := m.ctrl.Call(m, "NVMeNamespaceDelete", ctx, nsUUID, skipRecoveryQueue)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // NVMeNamespaceDelete indicates an expected call of NVMeNamespaceDelete.
-func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceDelete(ctx, nsUUID any) *gomock.Call {
+func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceDelete(ctx, nsUUID, skipRecoveryQueue any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceDelete", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeNamespaceDelete), ctx, nsUUID)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceDelete", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeNamespaceDelete), ctx, nsUUID, skipRecoveryQueue)
 }
 
 // NVMeNamespaceGetByName mocks base method.
@@ -2900,18 +2900,18 @@ func (mr *MockRestClientInterfaceMockRecorder) VolumeCloneSplitStart(ctx, volume
 }
 
 // VolumeCreate mocks base method.
-func (m *MockRestClientInterface) VolumeCreate(ctx context.Context, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment string, qosPolicyGroup api.QosPolicyGroup, encrypt *bool, snapshotReserve int, dpVolume bool, autosize *api.VolumeAutosizePolicy) (string, error) {
+func (m *MockRestClientInterface) VolumeCreate(ctx context.Context, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment string, qosPolicyGroup api.QosPolicyGroup, encrypt *bool, snapshotReserve int, dpVolume bool, autosizePolicy *api.VolumeAutosizePolicy) (string, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "VolumeCreate", ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosize)
+	ret := m.ctrl.Call(m, "VolumeCreate", ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosizePolicy)
 	ret0, _ := ret[0].(string)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // VolumeCreate indicates an expected call of VolumeCreate.
-func (mr *MockRestClientInterfaceMockRecorder) VolumeCreate(ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosize any) *gomock.Call {
+func (mr *MockRestClientInterfaceMockRecorder) VolumeCreate(ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosizePolicy any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VolumeCreate", reflect.TypeOf((*MockRestClientInterface)(nil).VolumeCreate), ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosize)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VolumeCreate", reflect.TypeOf((*MockRestClientInterface)(nil).VolumeCreate), ctx, name, aggregateName, size, spaceReserve, snapshotPolicy, unixPermissions, unixGroupID, exportPolicy, securityStyle, tieringPolicy, comment, qosPolicyGroup, encrypt, snapshotReserve, dpVolume, autosizePolicy)
 }
 
 // VolumeCreateBalanced mocks base method.
@@ -3161,17 +3161,17 @@ func (mr *MockRestClientInterfaceMockRecorder) VolumeRename(ctx, volumeName, new
 }
 
 // VolumeSetAutosizePolicy mocks base method.
-func (m *MockRestClientInterface) VolumeSetAutosizePolicy(ctx context.Context, volumeName, volumeUUID string, autosize api.VolumeAutosizePolicy) error {
+func (m *MockRestClientInterface) VolumeSetAutosizePolicy(ctx context.Context, volumeName, volumeUUID string, autosizePolicy api.VolumeAutosizePolicy) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "VolumeSetAutosizePolicy", ctx, volumeName, volumeUUID, autosize)
+	ret := m.ctrl.Call(m, "VolumeSetAutosizePolicy", ctx, volumeName, volumeUUID, autosizePolicy)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // VolumeSetAutosizePolicy indicates an expected call of VolumeSetAutosizePolicy.
-func (mr *MockRestClientInterfaceMockRecorder) VolumeSetAutosizePolicy(ctx, volumeName, volumeUUID, autosize any) *gomock.Call {
+func (mr *MockRestClientInterfaceMockRecorder) VolumeSetAutosizePolicy(ctx, volumeName, volumeUUID, autosizePolicy any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VolumeSetAutosizePolicy", reflect.TypeOf((*MockRestClientInterface)(nil).VolumeSetAutosizePolicy), ctx, volumeName, volumeUUID, autosize)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VolumeSetAutosizePolicy", reflect.TypeOf((*MockRestClientInterface)(nil).VolumeSetAutosizePolicy), ctx, volumeName, volumeUUID, autosizePolicy)
 }
 
 // VolumeSetComment mocks base method.

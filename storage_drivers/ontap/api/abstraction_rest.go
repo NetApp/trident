@@ -2597,7 +2597,7 @@ func (d OntapAPIREST) LunCreate(ctx context.Context, lun Lun) error {
 	return nil
 }
 
-func (d OntapAPIREST) LunDestroy(ctx context.Context, lunPath string) error {
+func (d OntapAPIREST) LunDestroy(ctx context.Context, lunPath string, skipRecoveryQueue bool) error {
 	logFields := LogFields{
 		"Method": "LunDestroy",
 		"Type":   "OntapAPIREST",
@@ -2616,7 +2616,7 @@ func (d OntapAPIREST) LunDestroy(ctx context.Context, lunPath string) error {
 		return fmt.Errorf("error getting LUN %v: LUN UUID is nil", lunPath)
 	}
 
-	err = d.api.LunDelete(ctx, *lun.UUID)
+	err = d.api.LunDelete(ctx, *lun.UUID, skipRecoveryQueue)
 	if err != nil {
 		return fmt.Errorf("error deleting LUN %v: %v", lunPath, err)
 	}
@@ -3682,7 +3682,7 @@ func (d OntapAPIREST) NVMeNamespaceList(ctx context.Context, pattern string) (NV
 	return namespaces, nil
 }
 
-func (d OntapAPIREST) NVMeNamespaceDelete(ctx context.Context, name string) error {
+func (d OntapAPIREST) NVMeNamespaceDelete(ctx context.Context, name string, skipRecoveryQueue bool) error {
 	logFields := LogFields{
 		"Method":    "NVMeNamespaceDelete",
 		"Type":      "OntapAPIREST",
@@ -3703,7 +3703,7 @@ func (d OntapAPIREST) NVMeNamespaceDelete(ctx context.Context, name string) erro
 		return fmt.Errorf("namespace %s not found", name)
 	}
 
-	return d.api.NVMeNamespaceDelete(ctx, *nsResponse.UUID)
+	return d.api.NVMeNamespaceDelete(ctx, *nsResponse.UUID, skipRecoveryQueue)
 }
 
 // NVMeSubsystemAddNamespace adds a namespace to subsystem Map.

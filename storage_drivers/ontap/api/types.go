@@ -21,6 +21,7 @@ const (
 	LIFServices               Feature = "LIF_SERVICES"
 	NVMeProtocol              Feature = "NVME_PROTOCOL"
 	BalancedPlacement         Feature = "BALANCED_PLACEMENT"
+	SkipRecoveryQueue         Feature = "SKIP_RECOVERY_QUEUE"
 )
 
 // ONTAP FlexVol autosize.mode values.

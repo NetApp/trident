@@ -471,6 +471,7 @@ var restFeaturesByVersion = map[Feature]*versionutils.Version{
 	LIFServices:               versionutils.MustParseSemantic("9.6.0"),
 	NVMeProtocol:              versionutils.MustParseSemantic("9.10.1"),
 	BalancedPlacement:         versionutils.MustParseSemantic("9.19.1"),
+	SkipRecoveryQueue:         versionutils.MustParseSemantic("9.17.1"),
 }
 
 var (
@@ -504,6 +505,21 @@ func IsRESTSupportedDefault(version string) (bool, error) {
 	}
 
 	return true, nil
+}
+
+// skipRecoveryQueueParam returns the value for the bypass_recovery_queue query parameter of a LUN or
+// NVMe namespace delete. ONTAP accepts the parameter from 9.17.1 on; on older versions the request is
+// ignored with a warning, so the delete still succeeds and the volume goes to the recovery queue as before.
+func (c *RestClient) skipRecoveryQueueParam(ctx context.Context, skipRecoveryQueue bool) *bool {
+	if !skipRecoveryQueue {
+		return nil
+	}
+	if !c.SupportsFeature(ctx, SkipRecoveryQueue) {
+		Logc(ctx).WithField("ontapVersion", c.GetOntapVersion()).Warn(
+			"skipRecoveryQueue requested but this ONTAP version does not support bypass_recovery_queue; ignoring.")
+		return nil
+	}
+	return &skipRecoveryQueue
 }
 
 // SupportsFeature returns true if the Ontap version supports the supplied feature
@@ -3546,11 +3562,14 @@ func (c *RestClient) LunList(ctx context.Context, pattern string, fields []strin
 func (c *RestClient) LunDelete(
 	ctx context.Context,
 	lunUUID string,
+	skipRecoveryQueue bool,
 ) error {
 	params := san.NewLunDeleteParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
 	params.UUID = lunUUID
+
+	params.BypassRecoveryQueue = c.skipRecoveryQueueParam(ctx, skipRecoveryQueue)
 
 	lunDeleteResult, lunDeleteAccepted, err := c.api.San.LunDelete(params, c.authInfo)
 	if err != nil {
@@ -7707,7 +7726,7 @@ func (c *RestClient) NVMeNamespaceGetByName(ctx context.Context, name string, fi
 	return nil, errors.NotFoundError("could not find namespace with name %v", name)
 }
 
-func (c *RestClient) NVMeNamespaceDelete(ctx context.Context, nsUUID string) error {
+func (c *RestClient) NVMeNamespaceDelete(ctx context.Context, nsUUID string, skipRecoveryQueue bool) error {
 	params := nvme.NewNvmeNamespaceDeleteParamsWithTimeout(c.httpClient.Timeout)
 	params.Context = ctx
 	params.HTTPClient = c.httpClient
@@ -7717,6 +7736,8 @@ func (c *RestClient) NVMeNamespaceDelete(ctx context.Context, nsUUID string) err
 	}
 
 	params.UUID = nsUUID
+
+	params.BypassRecoveryQueue = c.skipRecoveryQueueParam(ctx, skipRecoveryQueue)
 
 	nsDeleteOK, nsDeleteAccepted, err := c.api.NvMe.NvmeNamespaceDelete(params, c.authInfo)
 	if err != nil {

@@ -433,7 +433,7 @@ func (d *ASAStorageDriver) Create(
 
 		// Don't leave the new LUN around.
 		// If the following LunDestroy() fails for any reason, LUN must be manually deleted.
-		if err := d.API.LunDestroy(ctx, name); err != nil {
+		if err := d.API.LunDestroy(ctx, name, false); err != nil {
 			Logc(ctx).WithField("LUN", name).Errorf("Could not clean up LUN; %v", err)
 		} else {
 			Logc(ctx).WithField("LUN", name).Debugf("Cleaned up LUN after set attribute error.")
@@ -719,14 +719,11 @@ func (d *ASAStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volum
 		}
 	}
 
-	// skipRecoveryQueue is not supported yet. Log it and continue.
-	if skipRecoveryQueueValue, err := strconv.ParseBool(volConfig.SkipRecoveryQueue); err == nil {
-		Logc(ctx).WithField("skipRecoveryQueue", skipRecoveryQueueValue).Warn(
-			"SkipRecoveryQueue is not supported. It will be ignored when deleting the LUN.")
-	}
+	// ONTAP versions that do not support bypassing the recovery queue ignore the flag.
+	skipRecoveryQueue, _ := strconv.ParseBool(volConfig.SkipRecoveryQueue)
 
 	// Delete the LUN
-	err = d.API.LunDestroy(ctx, name)
+	err = d.API.LunDestroy(ctx, name, skipRecoveryQueue)
 	if err != nil {
 		return fmt.Errorf("error destroying LUN %v: %v", name, err)
 	}
