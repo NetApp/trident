@@ -1601,8 +1601,7 @@ func TestPollerVolumeCreateResponse_Result(t *testing.T) {
 			errText:       "pool CP1 is full",
 		},
 		{
-			// Only the detail is matched: the friendly "code: message" form is lost today because the
-			// pool-size check reads the error body before GetMessageFromError parses it.
+			// Only the Azure detail is matched; the text around it is not stable.
 			name: "OtherFailure",
 			pollResponses: []fakeARMResponse{armJSON(http.StatusOK,
 				`{"status":"Failed","error":{"code":"InvalidSubnet","message":"subnet SN1 is not delegated"}}`)},

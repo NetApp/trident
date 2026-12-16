@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/netapp/trident/storage"
+	drivers "github.com/netapp/trident/storage_drivers"
 
+	"cloud.google.com/go/netapp/apiv1/netapppb"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func setCapacityPools(sdk *Client, capacityPools map[string]*CapacityPool) {
@@ -704,4 +707,449 @@ func TestCapacityPools_ReturnsAllWithAutoTiering(t *testing.T) {
 		}
 	}
 	assert.True(t, found, "auto-tiering pool should be in the list")
+}
+
+// TestListComputeZones pins that ListComputeZones lists the zones of the configured project and region and follows
+// every page.
+func TestListComputeZones(t *testing.T) {
+	tests := []struct {
+		name         string
+		pages        map[string]string
+		want         []string
+		wantRequests []string
+	}{
+		{
+			name:         "one page",
+			pages:        map[string]string{"": `{"items":[{"name":"fake-location-a"},{"name":"fake-location-b"}]}`},
+			want:         []string{flexZoneA, flexZoneB},
+			wantRequests: []string{testZonesPath + "?pageToken="},
+		},
+		{
+			name: "two pages",
+			pages: map[string]string{
+				"":       `{"items":[{"name":"fake-location-a"}],"nextPageToken":"page-2"}`,
+				"page-2": `{"items":[{"name":"fake-location-b"}]}`,
+			},
+			want:         []string{flexZoneA, flexZoneB},
+			wantRequests: []string{testZonesPath + "?pageToken=", testZonesPath + "?pageToken=page-2"},
+		},
+		{
+			name:         "no zones",
+			pages:        map[string]string{"": `{}`},
+			wantRequests: []string{testZonesPath + "?pageToken="},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			zones := &fakeZones{pages: test.pages}
+			sdk := getFakeSDK()
+			sdk.sdkClient.compute = newFakeComputeClient(t, zones.ServeHTTP)
+
+			got := sdk.ListComputeZones(ctx)
+
+			assert.Equal(t, test.want, got, "ListComputeZones must return every zone in order")
+			assert.Equal(t, test.wantRequests, zones.requests(t), "every page of the configured region must be listed")
+		})
+	}
+}
+
+// TestDiscoverCapacityPools pins that discoverCapacityPools lists storage pools in the configured region, and in
+// every compute zone when a Flex storage pool is configured, follows every page, and converts each storage pool.
+func TestDiscoverCapacityPools(t *testing.T) {
+	fullPool := testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_EXTREME)
+	fullPool.State = netapppb.StoragePool_CREATING
+	fullPool.Zone = flexZoneA
+	fullPool.AllowAutoTiering = true
+	fullPool.Type = new(netapppb.StoragePoolType_UNIFIED)
+	fullPool.Mode = new(netapppb.Mode_DEFAULT)
+
+	fullWant := testDiscoveredPool(Location, "CP1", ServiceLevelExtreme)
+	fullWant.State = StoragePoolStateCreating
+	fullWant.Zone = flexZoneA
+	fullWant.AutoTiering = true
+	fullWant.PoolType = StoragePoolTypeUnified
+	fullWant.Mode = netapppb.Mode_DEFAULT.String()
+
+	cp1 := testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_PREMIUM)
+	cp2 := testGCNVStoragePool(Location, "CP2", netapppb.ServiceLevel_STANDARD)
+	flexB := testGCNVStoragePool(flexZoneB, "flex-b", netapppb.ServiceLevel_FLEX)
+	const twoZones = `{"items":[{"name":"fake-location-a"},{"name":"fake-location-b"}]}`
+
+	tests := []struct {
+		name             string
+		flex             bool
+		listStoragePools func(*netapppb.ListStoragePoolsRequest) (*netapppb.ListStoragePoolsResponse, error)
+		want             []*CapacityPool
+		wantRequests     []*netapppb.ListStoragePoolsRequest
+		wantZoneRequests int
+		assertErr        assert.ErrorAssertionFunc
+	}{
+		{
+			name:             "every field is converted",
+			listStoragePools: storagePoolsIn(Location, fullPool),
+			want:             []*CapacityPool{fullWant},
+			wantRequests:     []*netapppb.ListStoragePoolsRequest{listStoragePoolsRequest(Location, "")},
+			assertErr:        assert.NoError,
+		},
+		{
+			name: "every page is read",
+			listStoragePools: listStoragePoolsFrom(map[storagePoolPage]*netapppb.ListStoragePoolsResponse{
+				{parent: testBaseID(Location)}: {
+					StoragePools:  []*netapppb.StoragePool{cp1},
+					NextPageToken: "page-2",
+				},
+				{parent: testBaseID(Location), token: "page-2"}: {StoragePools: []*netapppb.StoragePool{cp2}},
+			}),
+			want: []*CapacityPool{
+				testDiscoveredPool(Location, "CP1", ServiceLevelPremium),
+				testDiscoveredPool(Location, "CP2", ServiceLevelStandard),
+			},
+			wantRequests: []*netapppb.ListStoragePoolsRequest{
+				listStoragePoolsRequest(Location, ""), listStoragePoolsRequest(Location, "page-2"),
+			},
+			assertErr: assert.NoError,
+		},
+		{
+			name: "Flex storage pool adds every compute zone",
+			flex: true,
+			listStoragePools: listStoragePoolsFrom(map[storagePoolPage]*netapppb.ListStoragePoolsResponse{
+				{parent: testBaseID(Location)}:  {StoragePools: []*netapppb.StoragePool{cp1}},
+				{parent: testBaseID(flexZoneB)}: {StoragePools: []*netapppb.StoragePool{flexB}},
+			}),
+			want: []*CapacityPool{
+				testDiscoveredPool(Location, "CP1", ServiceLevelPremium),
+				testDiscoveredPool(flexZoneB, "flex-b", ServiceLevelFlex),
+			},
+			wantRequests: []*netapppb.ListStoragePoolsRequest{
+				listStoragePoolsRequest(Location, ""),
+				listStoragePoolsRequest(flexZoneA, ""),
+				listStoragePoolsRequest(flexZoneB, ""),
+			},
+			wantZoneRequests: 1,
+			assertErr:        assert.NoError,
+		},
+		{
+			name:             "no storage pools",
+			listStoragePools: storagePoolsIn(Location),
+			wantRequests:     []*netapppb.ListStoragePoolsRequest{listStoragePoolsRequest(Location, "")},
+			assertErr:        isNotFound,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &fakeNetAppServer{listStoragePools: test.listStoragePools}
+			sdk := newFakeGCNVClient(t, fake)
+			zones := &fakeZones{pages: map[string]string{"": twoZones}}
+			sdk.sdkClient.compute = newFakeComputeClient(t, zones.ServeHTTP)
+			if test.flex {
+				sPool := storage.NewStoragePool(nil, "flex-pool")
+				sPool.InternalAttributes()[serviceLevel] = ServiceLevelFlex
+				sdk.sdkClient.resources.SetStoragePools(map[string]storage.Pool{sPool.Name(): sPool})
+			}
+
+			got, err := sdk.discoverCapacityPools(ctx)
+
+			test.assertErr(t, err, "discoverCapacityPools must fail only when no storage pool is found")
+			if test.want == nil {
+				assert.Nil(t, got, "no pools must be returned when none are found")
+			} else {
+				require.NotNil(t, got, "the discovered pools must be returned")
+				assert.Equal(t, test.want, *got, "every storage pool must be converted in listing order")
+			}
+			reqs := requestsOf[*netapppb.ListStoragePoolsRequest](t, fake, "ListStoragePools")
+			require.Len(t, reqs, len(test.wantRequests), "one list request must be sent per location and page")
+			for i, want := range test.wantRequests {
+				assertProtoEqual(t, want, reqs[i], "list requests must name each location and page, in order")
+			}
+			assert.Len(t, zones.requests(t), test.wantZoneRequests, "compute zones must be listed only for Flex")
+		})
+	}
+}
+
+// TestDiscoverCapacityPoolsWithRetry pins that discoverCapacityPoolsWithRetry returns the discovered pools, and that
+// finding no pools is not retried.
+func TestDiscoverCapacityPoolsWithRetry(t *testing.T) {
+	tests := []struct {
+		name      string
+		pools     []*netapppb.StoragePool
+		want      []*CapacityPool
+		assertErr assert.ErrorAssertionFunc
+	}{
+		{
+			name:      "pools found",
+			pools:     []*netapppb.StoragePool{testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_PREMIUM)},
+			want:      []*CapacityPool{testDiscoveredPool(Location, "CP1", ServiceLevelPremium)},
+			assertErr: assert.NoError,
+		},
+		{
+			name:      "no pools is not retried",
+			assertErr: isNotFound,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &fakeNetAppServer{listStoragePools: storagePoolsIn(Location, test.pools...)}
+			sdk := newFakeGCNVClient(t, fake)
+
+			got, err := sdk.discoverCapacityPoolsWithRetry(ctx)
+
+			test.assertErr(t, err, "discoverCapacityPoolsWithRetry must return the discovery error")
+			if test.want == nil {
+				assert.Nil(t, got, "no pools must be returned when none are found")
+			} else {
+				require.NotNil(t, got, "the discovered pools must be returned")
+				assert.Equal(t, test.want, *got, "the discovered pools must be returned unchanged")
+			}
+			assert.Equal(t, []string{"ListStoragePools"}, fake.methods(), "discovery must run exactly once")
+		})
+	}
+}
+
+// TestDiscoverGCNVResources pins that DiscoverGCNVResources swaps the discovered pools into the cache, keyed by full
+// name, only when discovery succeeds.
+func TestDiscoverGCNVResources(t *testing.T) {
+	cp1 := testDiscoveredPool(Location, "CP1", ServiceLevelPremium)
+
+	tests := []struct {
+		name        string
+		pools       []*netapppb.StoragePool
+		wantUpdates []map[string]*CapacityPool
+		assertErr   assert.ErrorAssertionFunc
+	}{
+		{
+			name:        "discovered pools are cached",
+			pools:       []*netapppb.StoragePool{testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_PREMIUM)},
+			wantUpdates: []map[string]*CapacityPool{{cp1.FullName: cp1}},
+			assertErr:   assert.NoError,
+		},
+		{
+			name:      "failed discovery leaves the cache alone",
+			assertErr: isNotFound,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &fakeNetAppServer{listStoragePools: storagePoolsIn(Location, test.pools...)}
+			sdk := newFakeGCNVClient(t, fake)
+			var updates []map[string]*CapacityPool
+			updater := func(_ time.Time, cPools map[string]*CapacityPool) { updates = append(updates, cPools) }
+
+			err := sdk.DiscoverGCNVResources(ctx, updater)
+
+			test.assertErr(t, err, "DiscoverGCNVResources must return the discovery error")
+			assert.Equal(t, test.wantUpdates, updates, "the cache must be updated once, and only on success")
+		})
+	}
+}
+
+// TestRefreshGCNVResources_StaleCache pins that a stale cache is rediscovered, that a failed discovery keeps the
+// cached pools and their age, and that a storage pool no capacity pool satisfies is reported.
+func TestRefreshGCNVResources_StaleCache(t *testing.T) {
+	oldPool := &CapacityPool{
+		Name:         "CP-old",
+		FullName:     testBaseID(Location) + "/storagePools/CP-old",
+		Location:     Location,
+		ServiceLevel: ServiceLevelPremium,
+		State:        StoragePoolStateReady,
+	}
+	staleAt := time.Now().Add(-time.Hour)
+	standardCP1 := testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_STANDARD)
+
+	tests := []struct {
+		name          string
+		pools         []*netapppb.StoragePool
+		wantCached    []string
+		wantRefreshed bool
+		assertErr     assert.ErrorAssertionFunc
+	}{
+		{
+			name:          "discovered pools replace the cache",
+			pools:         []*netapppb.StoragePool{testGCNVStoragePool(Location, "CP1", netapppb.ServiceLevel_PREMIUM)},
+			wantCached:    []string{testCapacityPoolFullName},
+			wantRefreshed: true,
+			assertErr:     assert.NoError,
+		},
+		{
+			name:          "storage pool not satisfied by the discovered pools",
+			pools:         []*netapppb.StoragePool{standardCP1},
+			wantCached:    []string{testCapacityPoolFullName},
+			wantRefreshed: true,
+			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
+				return assert.ErrorContains(t, err, "Trident pool pool1", msgAndArgs...)
+			},
+		},
+		{
+			name:       "failed discovery keeps the cache",
+			wantCached: []string{oldPool.FullName},
+			assertErr:  isNotFound,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fake := &fakeNetAppServer{listStoragePools: storagePoolsIn(Location, test.pools...)}
+			sdk := newFakeGCNVClient(t, fake)
+			_, updater, unlock := sdk.sdkClient.resources.LockAndCheckStale(0)
+			updater(staleAt, map[string]*CapacityPool{oldPool.FullName: oldPool})
+			unlock()
+			sPool := storage.NewStoragePool(nil, "pool1")
+			sPool.InternalAttributes()[serviceLevel] = ServiceLevelPremium
+			sdk.sdkClient.resources.SetStoragePools(map[string]storage.Pool{sPool.Name(): sPool})
+
+			err := sdk.RefreshGCNVResources(ctx)
+
+			test.assertErr(t, err, "RefreshGCNVResources must return discovery and storage pool errors")
+			assert.Equal(t, []string{"ListStoragePools"}, fake.methods(), "a stale cache must be rediscovered")
+			assert.Equal(t, test.wantCached, cachedPoolNames(sdk), "the cache must hold the expected pools")
+			if test.wantRefreshed {
+				assert.True(t, sdk.sdkClient.resources.lastUpdateTime.After(staleAt), "the cache age must be reset")
+			} else {
+				assert.Equal(t, staleAt, sdk.sdkClient.resources.lastUpdateTime, "the cache age must be kept")
+			}
+		})
+	}
+}
+
+// TestCapacityPoolsForStoragePool_TieringPolicy pins that the auto tiering policy keeps only the remaining capacity
+// pools that allow auto-tiering, skipping empty cache entries, and that any other policy keeps them all.
+func TestCapacityPoolsForStoragePool_TieringPolicy(t *testing.T) {
+	premiumTiering := &CapacityPool{
+		Name: "premium-tiering", FullName: testBaseID(Location) + "/storagePools/premium-tiering",
+		ServiceLevel: ServiceLevelPremium, AutoTiering: true,
+	}
+	premiumPlain := &CapacityPool{
+		Name: "premium-plain", FullName: testBaseID(Location) + "/storagePools/premium-plain",
+		ServiceLevel: ServiceLevelPremium,
+	}
+	standardTiering := &CapacityPool{
+		Name: "standard-tiering", FullName: testBaseID(Location) + "/storagePools/standard-tiering",
+		ServiceLevel: ServiceLevelStandard, AutoTiering: true,
+	}
+	cached := map[string]*CapacityPool{
+		premiumTiering.FullName:  premiumTiering,
+		premiumPlain.FullName:    premiumPlain,
+		standardTiering.FullName: standardTiering,
+	}
+
+	tests := []struct {
+		name          string
+		withNilEntry  bool
+		serviceLevel  string
+		tieringPolicy string
+		want          []*CapacityPool
+	}{
+		{
+			name:          "auto keeps the auto-tiering pools",
+			tieringPolicy: drivers.TieringPolicyAuto,
+			want:          []*CapacityPool{premiumTiering, standardTiering},
+		},
+		{
+			name:          "auto applies after the service level filter",
+			serviceLevel:  ServiceLevelPremium,
+			tieringPolicy: drivers.TieringPolicyAuto,
+			want:          []*CapacityPool{premiumTiering},
+		},
+		{
+			name:          "auto skips an empty cache entry",
+			withNilEntry:  true,
+			tieringPolicy: drivers.TieringPolicyAuto,
+			want:          []*CapacityPool{premiumTiering, standardTiering},
+		},
+		{
+			name:          "none keeps every pool",
+			tieringPolicy: drivers.TieringPolicyNone,
+			want:          []*CapacityPool{premiumTiering, premiumPlain, standardTiering},
+		},
+		{
+			name: "no policy keeps every pool",
+			want: []*CapacityPool{premiumTiering, premiumPlain, standardTiering},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sdk := getFakeSDK()
+			cPools := make(map[string]*CapacityPool, len(cached)+1)
+			for fullName, cPool := range cached {
+				cPools[fullName] = cPool
+			}
+			if test.withNilEntry {
+				cPools[testBaseID(Location)+"/storagePools/missing"] = nil
+			}
+			setCapacityPools(sdk, cPools)
+
+			got := sdk.CapacityPoolsForStoragePool(ctx, storage.NewStoragePool(nil, "pool1"),
+				test.serviceLevel, test.tieringPolicy)
+
+			assert.ElementsMatch(t, test.want, got, "only pools matching the tiering policy must remain")
+		})
+	}
+}
+
+// TestFilterCapacityPoolsOnTopology_ZonalPools pins that a zonal capacity pool matches a topology naming its zone,
+// even when the topology also names the region, that a regional pool always matches, and that a preferred topology
+// puts its zone first.
+func TestFilterCapacityPoolsOnTopology_ZonalPools(t *testing.T) {
+	zonalA := &CapacityPool{Name: "zonal-a", Location: flexZoneA, Zone: flexZoneA}
+	zonalB := &CapacityPool{Name: "zonal-b", Location: flexZoneB, Zone: flexZoneB}
+	regional := &CapacityPool{Name: "regional", Location: Location, Zone: flexZoneA}
+	topologyIn := func(zone string) map[string]string {
+		return map[string]string{"topology.kubernetes.io/region": Location, "topology.kubernetes.io/zone": zone}
+	}
+
+	tests := []struct {
+		name      string
+		requisite []map[string]string
+		preferred []map[string]string
+		want      []*CapacityPool
+		wantFirst *CapacityPool
+	}{
+		{
+			name:      "topology without a region or zone matches every pool",
+			requisite: []map[string]string{{"example.com/rack": "rack-1"}},
+			want:      []*CapacityPool{zonalA, zonalB, regional},
+		},
+		{
+			name:      "zonal pool in a zone-only topology matches",
+			requisite: []map[string]string{{"topology.kubernetes.io/zone": flexZoneA}},
+			want:      []*CapacityPool{zonalA, regional},
+		},
+		{
+			name:      "zonal pool in the topology zone matches",
+			requisite: []map[string]string{topologyIn(flexZoneA)},
+			want:      []*CapacityPool{zonalA, regional},
+		},
+		{
+			name:      "zonal pools in either topology zone match",
+			requisite: []map[string]string{topologyIn(flexZoneA), topologyIn(flexZoneB)},
+			want:      []*CapacityPool{zonalA, zonalB, regional},
+		},
+		{
+			name:      "preferred zone comes first",
+			requisite: []map[string]string{topologyIn(flexZoneA), topologyIn(flexZoneB)},
+			preferred: []map[string]string{{"topology.kubernetes.io/zone": flexZoneB}},
+			want:      []*CapacityPool{zonalA, zonalB, regional},
+			wantFirst: zonalB,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sdk := getFakeSDK()
+
+			got := sdk.FilterCapacityPoolsOnTopology(ctx, []*CapacityPool{zonalA, zonalB, regional},
+				test.requisite, test.preferred)
+
+			assert.ElementsMatch(t, test.want, got,
+				"each matching pool must be returned once when the requisite topologies do not overlap")
+			if test.wantFirst != nil {
+				require.NotEmpty(t, got, "the preferred pool must be returned")
+				assert.Same(t, test.wantFirst, got[0], "the pool in the preferred zone must come first")
+			}
+		})
+	}
 }

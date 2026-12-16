@@ -1396,7 +1396,7 @@ func TestClient_DiscoverSubnetsWithRetry(t *testing.T) {
 		{
 			name:     "DataNotAList",
 			response: armJSON(http.StatusOK, `{"count":1,"totalRecords":1,"resultTruncated":"false","data":{"a":1}}`),
-			// The product message reads "subnet pool query ..."; only the stable tail is matched.
+			// Only the stable tail of the message is matched.
 			errText: "query returned invalid data",
 		},
 	}
