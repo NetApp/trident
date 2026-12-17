@@ -104,6 +104,8 @@ var (
 	duringConfigureISCSITargetBeforeISCSIAdmUpdate = fiji.Register("duringConfigureISCSITargetBeforeISCSIAdmUpdate", "iscsi")
 	duringPurgeOneLunBeforeFileWrite               = fiji.Register("duringPurgeOneLunBeforeFileWrite", "iscsi")
 	beforeIscsiLogout                              = fiji.Register("beforeIscsiLogout", "iscsi")
+
+	errMultipathDeviceSerialMismatch = errors.New("serial check failed")
 )
 
 type ISCSI interface {
@@ -609,6 +611,17 @@ func (client *Client) AttachVolume(
 	// If LUN Serial Number exists, then compare it with DM
 	// device's UUID in sysfs
 	if err = client.verifyMultipathDeviceSerial(ctx, deviceToUse, publishInfo.IscsiLunSerial); err != nil {
+		if errors.Is(err, errMultipathDeviceSerialMismatch) {
+			// The LUN ID was reused while a previous LUN's devices were still on the host. Rescanning updates the
+			// kernel's serial but not udev's WWID, so multipathd keeps the devices in the previous LUN's map. Purge
+			// them so the next attempt scans them as new devices.
+			for _, path := range client.iscsiUtils.GetSysfsBlockDirsForLUN(lunID, hostSessionMap) {
+				if purgeErr := client.purgeOneLun(ctx, path); purgeErr != nil {
+					Logc(ctx).WithError(purgeErr).WithField("path", path).Warn(
+						"Failed to purge LUN devices after multipath serial mismatch.")
+				}
+			}
+		}
 		return mpathSize, err
 	}
 
@@ -1372,7 +1385,7 @@ func (client *Client) verifyMultipathDeviceSerial(
 			"multipathDeviceUUID": multipathDeviceUUID,
 		}).Error("Failed to verify multipath device serial.")
 
-		return fmt.Errorf("multipath device '%s' serial check failed", multipathDevice)
+		return fmt.Errorf("multipath device '%s' %w", multipathDevice, errMultipathDeviceSerialMismatch)
 	}
 
 	Logc(ctx).WithFields(LogFields{

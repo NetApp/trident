@@ -1496,6 +1496,96 @@ tcp: [4] 127.0.0.2:3260,1029 ` + targetIQN + ` (non-flash)`
 	}
 }
 
+func TestClient_AttachVolume_PurgesDevicesOnlyOnMultipathSerialMismatch(t *testing.T) {
+	const targetIQN = "iqn.2016-04.com.open-iscsi:ef9f41e2ffa7:vs.3"
+	const vpdpg80Serial = "SYA5GZFJ8G1M905GVH7H"
+	const previousLunMultipathDeviceUUID = "mpath-3600a09803831504e695d2f6f6b39702d"
+	const iscsiadmSessionOutput = `tcp: [3] 127.0.0.1:3260,1028 ` + targetIQN + ` (non-flash)
+tcp: [4] 127.0.0.2:3260,1029 ` + targetIQN + ` (non-flash)`
+
+	tests := map[string]struct {
+		multipathDeviceUUID    string
+		multipathDeviceUUIDErr error
+		wantErr                string
+		wantSerialMismatch     bool
+		wantPurged             string
+	}{
+		"device held by previous LUN's multipath device is purged": {
+			multipathDeviceUUID: previousLunMultipathDeviceUUID,
+			wantErr:             "multipath device 'dm-0' serial check failed",
+			wantSerialMismatch:  true,
+			wantPurged:          "1",
+		},
+		"device is not purged when the multipath device UUID cannot be read": {
+			multipathDeviceUUIDErr: fmt.Errorf("failed to read uuid"),
+			wantErr:                "failed to read uuid",
+			wantSerialMismatch:     false,
+			wantPurged:             "",
+		},
+	}
+
+	for name, params := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+
+			mockCommand := mockexec.NewMockCommand(ctrl)
+			mockCommand.EXPECT().Execute(gomock.Any(), "iscsiadm", "-m", "session").
+				Return([]byte(iscsiadmSessionOutput), nil)
+
+			mockOsClient := mock_iscsi.NewMockOS(ctrl)
+			mockOsClient.EXPECT().PathExists("/dev/sda/block").Return(true, nil)
+
+			mockDevices := mock_devices.NewMockDevices(ctrl)
+			mockDevices.EXPECT().GetMultipathDeviceUUID("dm-0").
+				Return(params.multipathDeviceUUID, params.multipathDeviceUUIDErr)
+			mockDevices.EXPECT().GetLunSerial(gomock.Any(), "/dev/sda").Return(vpdpg80Serial, nil).AnyTimes()
+			mockDevices.EXPECT().ScanTargetLUN(gomock.Any(), gomock.Any()).AnyTimes()
+			mockDevices.EXPECT().FindMultipathDeviceForDevice(gomock.Any(), "sda").Return("dm-0").Times(2)
+
+			mockReconcileUtils := mock_iscsi.NewMockIscsiReconcileUtils(ctrl)
+			mockReconcileUtils.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), targetIQN).
+				Return(map[int]int{0: 0})
+			mockReconcileUtils.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).
+				Return([]string{"/dev/sda"}).AnyTimes()
+			mockReconcileUtils.EXPECT().GetDevicesForLUN([]string{"/dev/sda"}).Return([]string{"sda"}, nil).AnyTimes()
+
+			fs := afero.NewMemMapFs()
+			_, err := fs.Create("/dev/sda/rescan")
+			assert.NoError(t, err)
+			_, err = fs.Create("/dev/sda/delete")
+			assert.NoError(t, err)
+			assert.NoError(t, fs.MkdirAll("/sys/block/sda/holders/dm-0", 0o777))
+
+			iscsiClient := NewDetailed("", mockCommand, DefaultSelfHealingExclusion, mockOsClient, mockDevices,
+				mock_filesystem.NewMockFilesystem(ctrl), mock_mount.NewMockMount(ctrl), mockReconcileUtils,
+				afero.Afero{Fs: fs}, nil)
+
+			publishInfo := models.VolumePublishInfo{
+				FilesystemType: filesystem.Ext4,
+				VolumeAccessInfo: models.VolumeAccessInfo{
+					IscsiAccessInfo: models.IscsiAccessInfo{
+						IscsiTargetPortal: "127.0.0.1",
+						IscsiPortals:      []string{"127.0.0.2"},
+						IscsiTargetIQN:    targetIQN,
+						IscsiLunSerial:    vpdpg80Serial,
+					},
+				},
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			_, err = iscsiClient.AttachVolume(ctx, &publishInfo)
+			assert.EqualError(t, err, params.wantErr)
+			assert.Equal(t, params.wantSerialMismatch, errors.Is(err, errMultipathDeviceSerialMismatch))
+
+			deleted, err := afero.ReadFile(fs, "/dev/sda/delete")
+			assert.NoError(t, err)
+			assert.Equal(t, params.wantPurged, string(deleted))
+		})
+	}
+}
+
 func TestClient_AddSession(t *testing.T) {
 	type parameters struct {
 		sessions      *models.ISCSISessions
