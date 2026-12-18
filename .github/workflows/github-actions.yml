@@ -78,6 +78,10 @@ jobs:
           git diff --exit-code go.mod go.sum
   unit:
     strategy:
+      # A red windows or macOS leg must not cancel the ubuntu leg: the coverage
+      # report is published by the ubuntu leg, so a cancelled ubuntu leg would
+      # publish no number at all.
+      fail-fast: false
       matrix:
         os: [ ubuntu-latest, windows-latest, macos-latest ]
     runs-on: ${{matrix.os}}
@@ -157,149 +161,188 @@ jobs:
         with:
           name: "coverage-report-${{ runner.os }}-${{ github.run_number }}.html"
           path: ${{ runner.os }}-coverage.html
+      # The filter and the upload below are all the required leg does for coverage;
+      # the report is built by the coverage job after this matrix, so a registry or
+      # download failure there cannot fail this leg. continue-on-error keeps a bad
+      # filter from turning the leg red either.
+      # The tests above run ./..., so this profile covers every package in the module,
+      # including the generated, mock and test-helper packages this report deliberately
+      # leaves out; leaving them in the text pads the denominator with code that has no
+      # tests to cover it.
+      - if: runner.os == 'Linux'
+        name: Build the filtered coverage profile and log the total
+        continue-on-error: true
+        run: |
+          set -euo pipefail
 
+          # Keep in step with EXCLUDE_PACKAGES in the Makefile: the entries name the
+          # same packages, but the Makefile matches the whole package path as a regex,
+          # this filter matches a substring of each profile line's package directory
+          # (so bare "fake" drops only packages named fake, not files named fake.go).
+          # ToDo: run tests in the /cmd directory; its main packages have no tests and
+          # are not instrumented, so those files stay out of this report.
+          python3 << 'PY'
+          excludes = [
+              "client/clientset",                     # Auto-generated client code
+              "client/informers",                     # Auto-generated informer code
+              "client/listers",                       # Auto-generated lister code
+              "storage/external_test",                # Test code, excluded from production
+              "ontap/api/azgo",                       # Auto-generated code for ONTAP API (AZGO)
+              "ontap/api/rest",                       # Auto-generated code for ONTAP REST API
+              "astrads/api/v1alpha1",                 # Exclude deprecated AstraDS
+              "fake",                                 # Mock code for testing purposes
+              "github.com/netapp/trident/mocks/",     # Mock code for unit tests
+              "github.com/netapp/trident/operator/controllers/provisioner",                 # Auto-generated operator code
+              "github.com/netapp/trident/operator/controllers/provisioner/apis/netapp/v1",  # Auto-generated API definitions
+              "github.com/netapp/trident/storage_drivers/astrads/api/v1beta1",              # Exclude deprecated AstraDS
+          ]
+
+          def included(path):
+              directory = path.rsplit("/", 1)[0]
+              return not any(e in directory for e in excludes) and "zz_generated.deepcopy.go" not in path
+
+          with open("${{ runner.os }}-coverage.out", encoding="utf-8") as reader, \
+                  open("${{ runner.os }}-coverage_filtered.out", "w", encoding="utf-8") as writer:
+              for line in reader:
+                  line = line.strip()
+                  path = line.split(":", 1)[0]
+                  if line.startswith("mode:") or (path.endswith(".go") and included(path)):
+                      writer.write(line + "\n")
+          PY
+
+          # Log this profile's own total. The Makefile test-coverage target prints the
+          # same figure, but builds its profile from a filtered package list rather than
+          # ./..., so the two numbers are not expected to be equal.
+          OVERALL_COVERAGE=$(go tool cover -func=${{ runner.os }}-coverage_filtered.out | grep total | awk '{print $3}')
+          echo "Overall coverage (go tool cover): $OVERALL_COVERAGE"
+
+      - name: Upload the filtered coverage profile
+        uses: actions/upload-artifact@v6
+        # Only the ubuntu leg has a profile to publish.
+        if: always() && runner.os == 'Linux'
+        continue-on-error: true
+        with:
+          name: code-coverage-profile
+          path: ${{ runner.os }}-coverage_filtered.out
+          if-no-files-found: error
+          retention-days: 5
+
+  # Not a required check: the report used to be its own job and no ruleset requires
+  # it. It reads the profile the ubuntu leg uploaded, so there is no second test run.
+  # !cancelled() lets it run when macOS or Windows fails, as long as the ubuntu
+  # leg published a profile; a missing profile fails this job, not the test legs.
   coveragecomment:
-      name: UT Code Coverage Report
-      runs-on: ubuntu-latest
-      steps:
-        - name: Harden the runner (Audit all outbound calls)
-          uses: step-security/harden-runner@a5ad31d6a139d249332a2605b85202e8c0b78450 # v2.19.1
-          with:
-            egress-policy: audit
+    name: UT Code Coverage Report
+    needs: unit
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@a5ad31d6a139d249332a2605b85202e8c0b78450 # v2.19.1
+        with:
+          egress-policy: audit
 
-        - name: Check out code
-          uses: actions/checkout@v5
+      # gocover-cobertura resolves each profile path through the module, so it needs
+      # the source tree and go.mod alongside the profile.
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          check-latest: true
+      - name: Download the filtered coverage profile
+        uses: actions/download-artifact@v6
+        with:
+          name: code-coverage-profile
+      - name: Install gocover-cobertura
+        run: |
+          go install github.com/boumenot/gocover-cobertura@v1.6.0
+      - name: Convert Go coverage to Cobertura XML
+        run: |
+          # Generated, fake and mock files are already out of the filtered profile.
+          gocover-cobertura \
+            -ignore-files '.*\/testutils\/.*\.go$' \
+            < Linux-coverage_filtered.out > cobertura-coverage.xml
 
-        - name: Setup Golang for unit test
-          uses: actions/setup-go@v6
-          with:
-            go-version-file: "${{ github.workspace }}/go.mod"
-            cache: false
+      - name: Summarize code coverage
+        uses: irongut/CodeCoverageSummary@v1.3.0
+        # Below the threshold this job goes red, which blocks nothing: it is not a
+        # required check.
+        with:
+          filename: cobertura-coverage.xml
+          badge: true
+          fail_below_min: true
+          format: markdown
+          hide_complexity: true
+          indicators: false
+          output: both
+          thresholds: '85 100'
 
-        - name: Install dependencies
-          run: |
-            go install github.com/boumenot/gocover-cobertura@latest
-        # ToDo: run tests in /cmd directory
-        - name: Run the tests (not on Windows)
-          run: |
-            set -x
-            go version
-            
-            # Define packages to exclude
-            EXCLUDE_PACKAGES=(
-                "client/clientset"                     # Auto-generated client code
-                "client/informers"                     # Auto-generated informer code
-                "client/listers"                       # Auto-generated lister code
-                "storage/external_test"                # Test code, excluded from production
-                "ontap/api/azgo"                       # Auto-generated code for ONTAP API (AZGO)
-                "ontap/api/rest"                       # Auto-generated code for ONTAP REST API
-                "astrads/api/v1alpha1"                 # Exclude deprecated AstraDS
-                "fake"                                 # Mock code for testing purposes
-                "github.com/netapp/trident/mocks/"     # Mock code for unit tests
-                "github.com/netapp/trident/operator/controllers/provisioner"                 # Auto-generated operator code
-                "github.com/netapp/trident/operator/controllers/provisioner/apis/netapp/v1"  # Auto-generated API definitions
-                "github.com/netapp/trident/storage_drivers/astrads/api/v1beta1"              # Exclude deprecated AstraDS
-            )
-            
-            # Build regex pattern from exclusion list
-            EXCLUDE_REGEX=$(IFS="|"; echo "${EXCLUDE_PACKAGES[*]}")
-            
-            # Run tests excluding the specified packages
-            echo mkdir ${{ runner.temp }}/${{ runner.os }}-coverage-binary.out
-            mkdir ${{ runner.temp }}/${{ runner.os }}-coverage-binary.out
-            go test $(go list ./... | grep -Ev "$EXCLUDE_REGEX") -v -coverprofile=${{ runner.os }}-coverage.out
-            grep -v "zz_generated.deepcopy.go" ${{ runner.os }}-coverage.out > ${{ runner.os }}-coverage_filtered.out
-            
-            # Display coverage using go tool cover (same as Makefile)
-            OVERALL_COVERAGE=$(go tool cover -func=${{ runner.os }}-coverage_filtered.out | grep total | awk '{print $3}')
-            echo "Overall coverage (go tool cover): $OVERALL_COVERAGE"
-            
-        - name: Convert Go coverage to Cobertura XML
-          run: |
-            # Use the more actively maintained gocover-cobertura fork with file exclusions
-            # Exclude patterns: auto-generated files, mocks, test utilities
-            gocover-cobertura \
-              -ignore-files '.*zz_generated.*\.go$' \
-              -ignore-files '.*\/fake\/.*\.go$' \
-              -ignore-files '.*\/mocks\/.*\.go$' \
-              -ignore-files '.*_test\.go$' \
-              -ignore-files '.*\/testutils\/.*\.go$' \
-              < ${{ runner.os }}-coverage_filtered.out > cobertura-coverage.xml
+      # The three steps below run even when the threshold step goes red: a coverage
+      # drop is exactly when the comment matters.
+      - name: Ensure coverage report is writable
+        if: ${{ !cancelled() }}
+        run: |
+          if [[ -f code-coverage-results.md ]] && [[ ! -w code-coverage-results.md ]]; then
+            sudo chown "$(id -un):$(id -gn)" code-coverage-results.md
+          fi
 
-        - name: Summarize code coverage
-          uses: irongut/CodeCoverageSummary@v1.3.0
-          with:
-            filename: cobertura-coverage.xml
-            badge: true
-            fail_below_min: true
-            format: markdown
-            hide_complexity: true
-            indicators: false
-            output: both
-            thresholds: '85 100'
+      - name: Wrap full coverage report in collapsible <details>
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f code-coverage-results.md ]]; then
+            echo "::error::code-coverage-results.md not found; cannot wrap coverage output."
+            exit 1
+          fi
+          python3 << 'PY'
+          import html
+          import re
+          from pathlib import Path
 
-        - name: Ensure coverage report is writable
-          run: |
-            if [[ -f code-coverage-results.md ]] && [[ ! -w code-coverage-results.md ]]; then
-              sudo chown "$(id -un):$(id -gn)" code-coverage-results.md
-            fi
+          path = Path("code-coverage-results.md")
+          text = path.read_text(encoding="utf-8").rstrip()
 
-        - name: Wrap full coverage report in collapsible <details>
-          run: |
-            set -euo pipefail
-            if [[ ! -f code-coverage-results.md ]]; then
-              echo "::error::code-coverage-results.md not found; cannot wrap coverage output."
-              exit 1
-            fi
-            python3 << 'PY'
-            import html
-            import re
-            from pathlib import Path
+          def line_rate_pct(src: str):
+              m = re.search(r"Code%20Coverage-(\d+(?:\.\d+)?)%25", src)
+              if m:
+                  return m.group(1) + "%"
+              m = re.search(
+                  r"\*\*Summary\*\*\s*\|\s*\*\*(\d+(?:\.\d+)?)%", src, re.I
+              )
+              if m:
+                  return m.group(1) + "%"
+              return None
 
-            path = Path("code-coverage-results.md")
-            text = path.read_text(encoding="utf-8").rstrip()
+          pct = line_rate_pct(text)
+          if pct:
+              summary = f"Code coverage report ({pct} line rate) - click to expand"
+          else:
+              summary = "Code coverage report - click to expand"
 
-            def line_rate_pct(src: str):
-                m = re.search(r"Code%20Coverage-(\d+(?:\.\d+)?)%25", src)
-                if m:
-                    return m.group(1) + "%"
-                m = re.search(
-                    r"\*\*Summary\*\*\s*\|\s*\*\*(\d+(?:\.\d+)?)%", src, re.I
-                )
-                if m:
-                    return m.group(1) + "%"
-                return None
+          wrapped = (
+              "<details>\n<summary>"
+              + html.escape(summary)
+              + "</summary>\n\n"
+              + text
+              + "\n</details>\n"
+          )
+          path.write_text(wrapped, encoding="utf-8")
+          PY
 
-            pct = line_rate_pct(text)
-            if pct:
-                summary = f"Code coverage report ({pct} line rate) - click to expand"
-            else:
-                summary = "Code coverage report - click to expand"
+      - name: Add coverage PR comment
+        uses: marocchino/sticky-pull-request-comment@0ea0beb66eb9baf113663a64ec522f60e49231c0 # v3.0.4
+        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+        with:
+          recreate: true
+          path: code-coverage-results.md
 
-            wrapped = (
-                "<details>\n<summary>"
-                + html.escape(summary)
-                + "</summary>\n\n"
-                + text
-                + "\n</details>\n"
-            )
-            path.write_text(wrapped, encoding="utf-8")
-            PY
-
-        - name: Add coverage PR comment
-          uses: marocchino/sticky-pull-request-comment@0ea0beb66eb9baf113663a64ec522f60e49231c0 # v3.0.4
-          if: github.event_name == 'pull_request'
-          with:
-            recreate: true
-            path: code-coverage-results.md
-
-        - name: Upload coverage as artifacts
-          uses: actions/upload-artifact@v6
-          if: always()
-          with:
-            name: code-coverage
-            path: |
-              ${{ runner.os }}-coverage_filtered.out
-              cobertura-coverage.xml
-              code-coverage-results.md
-            retention-days: 5
+      - name: Upload coverage as artifacts
+        uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: code-coverage
+          path: |
+            Linux-coverage_filtered.out
+            cobertura-coverage.xml
+            code-coverage-results.md
+          retention-days: 5
