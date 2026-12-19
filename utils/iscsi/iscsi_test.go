@@ -58,6 +58,15 @@ var mockPublushInfo models.VolumePublishInfo = models.VolumePublishInfo{
 	},
 }
 
+// solidfireMockPublishInfo is mockPublushInfo with an Element/SolidFire target IQN and no LUN serial.
+// SolidFire is the one supported iSCSI backend that detaches without a serial, so PrepareDeviceForRemoval
+// must still remove its devices rather than take the no-serial skip path.
+func solidfireMockPublishInfo() *models.VolumePublishInfo {
+	info := mockPublushInfo
+	info.IscsiTargetIQN = "iqn.2010-01.com.solidfire:target-1"
+	return &info
+}
+
 func TestNew(t *testing.T) {
 	originalPluginMode := os.Getenv("DOCKER_PLUGIN_MODE")
 	defer func(pluginMode string) {
@@ -4090,6 +4099,7 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 		// PrepareDeviceForRemoval (e.g. after a ghost-device removal attempt), which is what
 		// causes removeSCSIDevice to skip flushing the (removed/non-existent) multipath device.
 		expectMultipathCleared bool
+		expectDevicesCleared   bool
 	}{
 		"Successful removal": {
 			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
@@ -4108,7 +4118,7 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{"sda", "sdb"},
 			},
-			publishInfo:       &mockPublushInfo,
+			publishInfo:       solidfireMockPublishInfo(),
 			allPublishInfos:   []models.VolumePublishInfo{},
 			ignoreErrors:      false,
 			force:             false,
@@ -4130,7 +4140,7 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{"sda", "sdb"},
 			},
-			publishInfo:       &mockPublushInfo,
+			publishInfo:       solidfireMockPublishInfo(),
 			allPublishInfos:   []models.VolumePublishInfo{},
 			ignoreErrors:      false,
 			force:             true,
@@ -4148,7 +4158,7 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{"sda", "sdb"},
 			},
-			publishInfo:       &mockPublushInfo,
+			publishInfo:       solidfireMockPublishInfo(),
 			allPublishInfos:   []models.VolumePublishInfo{},
 			ignoreErrors:      false,
 			force:             false,
@@ -4166,7 +4176,7 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{"sda", "sdb"},
 			},
-			publishInfo:       &mockPublushInfo,
+			publishInfo:       solidfireMockPublishInfo(),
 			allPublishInfos:   []models.VolumePublishInfo{},
 			ignoreErrors:      false,
 			force:             false,
@@ -4194,13 +4204,88 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{},
 			},
-			publishInfo:            &mockPublushInfo,
+			publishInfo:            solidfireMockPublishInfo(),
 			allPublishInfos:        []models.VolumePublishInfo{},
 			ignoreErrors:           false,
 			force:                  false,
 			expectedMultipath:      "",
 			expectedError:          false,
 			expectMultipathCleared: true,
+		},
+		"no multipath device and SCSI path belongs to another LUN": {
+			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
+				mockDevices := mock_devices.NewMockDevices(controller)
+				mockDevices.EXPECT().GetLunSerial(gomock.Any(), "/host/sys/block/sda/device").
+					Return("other-lun-serial", nil)
+				mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				mockDevices.EXPECT().RemoveDevice(gomock.Any(), []string{}, gomock.Any()).Return(nil)
+				mockDevices.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{},
+					devicesRemovalMaxWaitTime).Return(nil)
+				return mockDevices
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				Devices: []string{"sda"},
+			},
+			publishInfo: func() *models.VolumePublishInfo {
+				info := mockPublushInfo
+				info.IscsiLunSerial = "own-lun-serial"
+				return &info
+			}(),
+			allPublishInfos:   []models.VolumePublishInfo{},
+			ignoreErrors:      false,
+			force:             true,
+			expectedMultipath: "",
+			expectedError:     false,
+		},
+		"no multipath device and SCSI path matches the LUN serial": {
+			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
+				mockDevices := mock_devices.NewMockDevices(controller)
+				mockDevices.EXPECT().GetLunSerial(gomock.Any(), "/host/sys/block/sda/device").
+					Return("own-lun-serial", nil)
+				mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				mockDevices.EXPECT().RemoveDevice(gomock.Any(), []string{"sda"}, gomock.Any()).Return(nil)
+				mockDevices.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sda"},
+					devicesRemovalMaxWaitTime).Return(nil)
+				return mockDevices
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				Devices: []string{"sda"},
+			},
+			publishInfo: func() *models.VolumePublishInfo {
+				info := mockPublushInfo
+				info.IscsiLunSerial = "own-lun-serial"
+				return &info
+			}(),
+			allPublishInfos:   []models.VolumePublishInfo{},
+			ignoreErrors:      false,
+			force:             true,
+			expectedMultipath: "",
+			expectedError:     false,
+		},
+		"no multipath device and unreadable SCSI serial is still removed": {
+			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
+				mockDevices := mock_devices.NewMockDevices(controller)
+				mockDevices.EXPECT().GetLunSerial(gomock.Any(), "/host/sys/block/sda/device").
+					Return("", errors.New("vpd page 80 unavailable"))
+				mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				mockDevices.EXPECT().RemoveDevice(gomock.Any(), []string{"sda"}, gomock.Any()).Return(nil)
+				mockDevices.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sda"},
+					devicesRemovalMaxWaitTime).Return(nil)
+				return mockDevices
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				Devices: []string{"sda"},
+			},
+			publishInfo: func() *models.VolumePublishInfo {
+				info := mockPublushInfo
+				info.IscsiLunSerial = "own-lun-serial"
+				return &info
+			}(),
+			allPublishInfos:   []models.VolumePublishInfo{},
+			ignoreErrors:      false,
+			force:             true,
+			expectedMultipath: "",
+			expectedError:     false,
 		},
 		"Ghost device removal fails, logs warning and continues": {
 			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
@@ -4223,13 +4308,71 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 				MultipathDevice: "dm-0",
 				Devices:         []string{},
 			},
-			publishInfo:            &mockPublushInfo,
+			publishInfo:            solidfireMockPublishInfo(),
 			allPublishInfos:        []models.VolumePublishInfo{},
 			ignoreErrors:           false,
 			force:                  false,
 			expectedMultipath:      "",
 			expectedError:          false,
 			expectMultipathCleared: true,
+		},
+		"No LUN serial and non-SolidFire target skips removal": {
+			// Empty serial + non-SolidFire target: the recorded device cannot be confirmed to belong to this
+			// volume, so PrepareDeviceForRemoval returns early without touching any device. The mock has no
+			// expectations, so any device call would fail the test.
+			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
+				return mock_devices.NewMockDevices(controller)
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				MultipathDevice: "dm-0",
+				Devices:         []string{"sda", "sdb"},
+			},
+			publishInfo: func() *models.VolumePublishInfo {
+				info := mockPublushInfo // ONTAP target IQN, empty LUN serial
+				info.IscsiLunSerial = ""
+				return &info
+			}(),
+			allPublishInfos:        []models.VolumePublishInfo{},
+			ignoreErrors:           false,
+			force:                  false,
+			expectedMultipath:      "",
+			expectedError:          false,
+			expectMultipathCleared: true,
+			expectDevicesCleared:   true,
+		},
+		"FCP volume with empty iSCSI serial does not skip removal": {
+			// RemoveSCSIDeviceByPublishInfo passes FCP publishInfo (SANType=fcp, empty IscsiLunSerial/IscsiTargetIQN)
+			// into iscsi.PrepareDeviceForRemoval. SkipRemovalWithoutSerial must not suppress FCP cleanup.
+			getDevicesClient: func(controller *gomock.Controller) devices.Devices {
+				mockDevices := mock_devices.NewMockDevices(controller)
+				mockDevices.EXPECT().ListAllDevices(gomock.Any()).Times(2)
+				mockDevices.EXPECT().MultipathFlushDevice(gomock.Any(), gomock.Any()).Return(nil)
+				mockDevices.EXPECT().FlushDevice(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+				mockDevices.EXPECT().RemoveDevice(gomock.Any(), []string{"sda", "sdb"}, gomock.Any()).Return(nil)
+				mockDevices.EXPECT().WaitForDevicesRemoval(gomock.Any(), DevPrefix, []string{"sda", "sdb"},
+					devicesRemovalMaxWaitTime).Return(nil)
+				return mockDevices
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				MultipathDevice: "dm-0",
+				Devices:         []string{"sda", "sdb"},
+			},
+			publishInfo: &models.VolumePublishInfo{
+				SANType: "fcp",
+				VolumeAccessInfo: models.VolumeAccessInfo{
+					FCPAccessInfo: models.FCPAccessInfo{
+						FibreChannelAccessInfo: models.FibreChannelAccessInfo{
+							FCTargetWWNN: "20:00:00:a0:98:11:22:33",
+						},
+						FCPLunNumber: 2,
+					},
+				},
+			},
+			allPublishInfos:   []models.VolumePublishInfo{},
+			ignoreErrors:      true,
+			force:             false,
+			expectedMultipath: "/dev/dm-0",
+			expectedError:     false,
 		},
 	}
 
@@ -4261,6 +4404,78 @@ func TestPrepareDeviceForRemoval(t *testing.T) {
 			if params.expectMultipathCleared {
 				assert.Equal(t, "", params.deviceInfo.MultipathDevice, "expected MultipathDevice to be cleared")
 			}
+			if params.expectDevicesCleared {
+				assert.Empty(t, params.deviceInfo.Devices, "expected Devices to be cleared")
+			}
+		})
+	}
+}
+
+func TestIsSolidFireTargetIQN(t *testing.T) {
+	tests := map[string]struct {
+		iqn  string
+		want bool
+	}{
+		"SolidFire IQN":            {"iqn.2010-01.com.solidfire:target-1", true},
+		"SolidFire IQN mixed case": {"IQN.2010-01.COM.SolidFire:target-1", true},
+		"non-IQN with substring":   {"com.solidfire", false},
+		"IQN missing colon":        {"iqn.2010-01.com.solidfire.other:target-1", false},
+		"ONTAP IQN":                {"iqn.1992-08.com.netapp:sn.test:vs.2", false},
+		"GCNV fallback IQN":        {"iqn.2008-11.com.netapp.gcnv:foo", false},
+		"empty":                    {"", false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsSolidFireTargetIQN(tc.iqn))
+		})
+	}
+}
+
+func TestSkipRemovalWithoutSerial(t *testing.T) {
+	tests := map[string]struct {
+		publishInfo *models.VolumePublishInfo
+		want        bool
+	}{
+		"nil publishInfo": {nil, false},
+		"FCP by FCTargetWWNN does not skip": {&models.VolumePublishInfo{
+			SANType: "fcp",
+			VolumeAccessInfo: models.VolumeAccessInfo{FCPAccessInfo: models.FCPAccessInfo{
+				FibreChannelAccessInfo: models.FibreChannelAccessInfo{FCTargetWWNN: "20:00:00:a0:98:11:22:33"},
+			}},
+		}, false},
+		"FCP by StorageProtocol does not skip": {&models.VolumePublishInfo{
+			StorageProtocol: models.FCP,
+		}, false},
+		"unknown empty protocol does not skip": {&models.VolumePublishInfo{}, false},
+		"serial present, ONTAP": {&models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiTargetIQN: "iqn.1992-08.com.netapp:sn.test:vs.2", IscsiLunSerial: "abc123",
+			}},
+		}, false},
+		"no serial, ONTAP target skips": {&models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiTargetIQN: "iqn.1992-08.com.netapp:sn.test:vs.2", IscsiLunSerial: "",
+			}},
+		}, true},
+		"no serial, GCNV target skips": {&models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiTargetIQN: "iqn.2008-11.com.netapp.gcnv:foo", IscsiLunSerial: "",
+			}},
+		}, true},
+		"no serial, SolidFire target does not skip": {&models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiTargetIQN: "iqn.2010-01.com.solidfire:target-1", IscsiLunSerial: "",
+			}},
+		}, false},
+		"serial present, SolidFire target": {&models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiTargetIQN: "iqn.2010-01.com.solidfire:target-1", IscsiLunSerial: "abc123",
+			}},
+		}, false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, SkipRemovalWithoutSerial(tc.publishInfo))
 		})
 	}
 }

@@ -455,7 +455,7 @@ func TestDetachFCPVolumeRetry_SucceedsWithoutRetry(t *testing.T) {
 func TestDetachISCSIVolumeRetry_SucceedsWithoutRetry(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), ti.IscsiTargetIQN).Return(map[int]int{})
 	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(
@@ -470,7 +470,7 @@ func TestDetachISCSIVolumeRetry_SucceedsWithoutRetry(t *testing.T) {
 func TestDetachISCSIVolume_NoHostSessionMap_CleanupOnly(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), ti.IscsiTargetIQN).Return(map[int]int{})
 	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(
@@ -485,7 +485,7 @@ func TestDetachISCSIVolume_NoHostSessionMap_CleanupOnly(t *testing.T) {
 func TestDetachISCSIVolume_NoHostSessionMap_LUKSTeardownNonLegacyPath(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	ti.IscsiLunSerial = "" // skip serial-based device path resolution
@@ -522,7 +522,7 @@ func TestDetachISCSIVolume_LunSerialResolvesDevicePath(t *testing.T) {
 func TestDetachISCSIVolume_GetDeviceInfoError(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
 	mocks.ISCSI.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), int(ti.IscsiLunNumber), ti.IscsiTargetIQN, false).
@@ -536,7 +536,7 @@ func TestDetachISCSIVolume_GetDeviceInfoError(t *testing.T) {
 func TestDetachISCSIVolume_DeviceInfoNil_ContinuesCleanup(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
 	mocks.ISCSI.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
@@ -555,6 +555,17 @@ func TestDetachISCSIVolume_DeviceInfoNil_ContinuesCleanup(t *testing.T) {
 
 	err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
 	assert.NoError(t, err)
+}
+
+// solidfireTrackingInfo returns iSCSI tracking info for an Element/SolidFire target, the one supported
+// backend that detaches without a LUN serial. These detach tests use it so the full device-removal path
+// still runs under an empty serial (the SolidFire exemption in SkipRemovalWithoutSerial): an empty serial
+// avoids the GetMultipathDeviceBySerial resolution step, while the SolidFire IQN keeps Skip false. A
+// non-SolidFire empty-serial volume would instead take the no-serial skip path.
+func solidfireTrackingInfo() *models.VolumeTrackingInfo {
+	ti := sampleTrackingInfo(ISCSI)
+	ti.IscsiTargetIQN = "iqn.2010-01.com.solidfire:target-1"
+	return ti
 }
 
 // detachISCSISuccessMocks sets up all the expectations for a non-shared-target, always-logout
@@ -576,7 +587,7 @@ func detachISCSISuccessMocks(t *testing.T, mocks *testMocks, iscsiMock *mock_isc
 func TestDetachISCSIVolume_NotSharedTarget_AlwaysLogsOut(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.SharedTarget = false
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
@@ -594,7 +605,7 @@ func TestDetachISCSIVolume_NotSharedTarget_AlwaysLogsOut(t *testing.T) {
 func TestDetachISCSIVolume_SharedTarget_HasMountedDevice_NoLogout(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.SharedTarget = true
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
@@ -609,7 +620,7 @@ func TestDetachISCSIVolume_SharedTarget_HasMountedDevice_NoLogout(t *testing.T) 
 func TestDetachISCSIVolume_SharedTarget_MountCheckError_NoLogout(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.SharedTarget = true
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
@@ -624,7 +635,7 @@ func TestDetachISCSIVolume_SharedTarget_MountCheckError_NoLogout(t *testing.T) {
 func TestDetachISCSIVolume_SharedTarget_NotSafeToLogout_NoLogout(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.SharedTarget = true
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
@@ -639,7 +650,7 @@ func TestDetachISCSIVolume_SharedTarget_NotSafeToLogout_NoLogout(t *testing.T) {
 func TestDetachISCSIVolume_SharedTarget_SafeToLogout_LogsOutAllPortals(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.SharedTarget = true
 	ti.IscsiPortals = []string{"192.0.2.1:3260", "192.0.2.2:3260"}
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
@@ -657,10 +668,90 @@ func TestDetachISCSIVolume_SharedTarget_SafeToLogout_LogsOutAllPortals(t *testin
 	assert.NoError(t, err)
 }
 
+// TestDetachISCSIVolume_NoSerialNonSolidFire_SkipsDeviceCleanup verifies that an iSCSI volume
+// with no LUN serial on a non-SolidFire target returns early without touching host devices, LUKS,
+// or iSCSI sessions, while still cleaning up any temporary staging mount point, evicting only its
+// own entry from publishedISCSISessions, and removing the tracking file.
+func TestDetachISCSIVolume_NoSerialNonSolidFire_SkipsDeviceCleanup(t *testing.T) {
+	t.Run("with GlobalMount cleans temp mount, removes own session entry, and deletes tracking file", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		_ = withMockedIscsiUtils(t)
+		ti := sampleTrackingInfo(ISCSI) // ONTAP target IQN, empty LUN serial -> skip path
+		ti.LUKSEncryption = "true"
+		ti.DevicePath = "/dev/dm-7"
+		ti.GlobalMount = "/var/lib/kubelet/plugins/kubernetes.io/csi/vol/globalmount"
+		ti.SharedTarget = false
+
+		// No GetISCSIHostSessionMapForTarget, GetDeviceInfoForLUN, LUKS close,
+		// PrepareDeviceForRemoval, ghost check, Logout, or multipath flush expected.
+		mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), ti.GlobalMount).Return(nil)
+		mocks.ISCSI.EXPECT().RemoveLUNFromSessions(gomock.Any(), &ti.VolumePublishInfo, publishedISCSISessions)
+		mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
+
+		err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
+		assert.NoError(t, err)
+	})
+
+	t.Run("empty GlobalMount skips temp mount cleanup, removes own session entry, and deletes tracking file", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		_ = withMockedIscsiUtils(t)
+		ti := sampleTrackingInfo(ISCSI)
+		ti.GlobalMount = ""
+
+		mocks.ISCSI.EXPECT().RemoveLUNFromSessions(gomock.Any(), &ti.VolumePublishInfo, publishedISCSISessions)
+		mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
+
+		err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
+		assert.NoError(t, err)
+	})
+
+	t.Run("temp mount cleanup error preserves session tracking and tracking file", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		_ = withMockedIscsiUtils(t)
+		ti := sampleTrackingInfo(ISCSI)
+		ti.GlobalMount = "/var/lib/kubelet/plugins/kubernetes.io/csi/vol/globalmount"
+
+		mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), ti.GlobalMount).
+			Return(errors.New("unmount busy"))
+
+		err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to remove temporary directory")
+	})
+
+	t.Run("reused LUN owned by another volume skips RemoveLUNFromSessions", func(t *testing.T) {
+		origSessions := publishedISCSISessions
+		t.Cleanup(func() { publishedISCSISessions = origSessions })
+
+		core, mocks := newTestCore(t)
+		_ = withMockedIscsiUtils(t)
+		ti := sampleTrackingInfo(ISCSI)
+		ti.GlobalMount = ""
+		ti.IscsiLunNumber = 5
+		ti.IscsiTargetPortal = "192.0.2.1:3260"
+		ti.IscsiPortals = nil
+
+		publishedISCSISessions = models.NewISCSISessions()
+		require.NoError(t, publishedISCSISessions.AddPortal(ti.IscsiTargetPortal, models.PortalInfo{
+			ISCSITargetIQN: ti.IscsiTargetIQN,
+		}))
+		require.NoError(t, publishedISCSISessions.AddLUNToPortal(ti.IscsiTargetPortal, models.LUNData{
+			LUN:   5,
+			VolID: "other-live-volume",
+		}))
+
+		// RemoveLUNFromSessions is NOT expected: portal's LUN 5 belongs to "other-live-volume".
+		mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "stale-volume").Return(nil)
+
+		err := core.detachISCSIVolume(context.Background(), "stale-volume", ti, false, distlock.NewNoopLock())
+		assert.NoError(t, err)
+	})
+}
+
 func TestDetachISCSIVolume_PrepareDeviceForRemovalError_SameLunRetry(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
@@ -687,7 +778,7 @@ func TestDetachISCSIVolume_PrepareDeviceForRemovalError_SameLunRetry(t *testing.
 func TestDetachISCSIVolume_UnsafeDetachBypassesError(t *testing.T) {
 	core, mocks := newTestCore(t, WithUnsafeDetach(true))
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
 
 	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
@@ -712,7 +803,7 @@ func TestDetachISCSIVolume_UnsafeDetachBypassesError(t *testing.T) {
 func TestDetachISCSIVolume_LUKSTeardownWithDeviceFound(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
@@ -905,15 +996,186 @@ func TestDetachISCSIVolume_FinalFlushFollowsPrepareDeviceForRemoval(t *testing.T
 			mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
 			if tc.unmappedDevice != "" {
 				mocks.Devices.EXPECT().GetMultipathDeviceUUID(tc.unmappedDevice).Return(staleDMOwnedUUID, nil)
+				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(gomock.Any(), tc.unmappedDevice,
+					gomock.Any(), gomock.Any()).Return(nil)
 			}
-			mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(gomock.Any(), tc.unmappedDevice,
-				gomock.Any(), gomock.Any()).Return(nil)
 			mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
 
 			err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
 			assert.NoError(t, err)
 		})
 	}
+}
+
+// TestDetachISCSIVolume_ForeignRecordedDeviceSkipsFlush covers a stale tracking file whose recorded dm was reused by
+// another LUN. PrepareDeviceForRemoval drops that device without flushing it, so neither the ghost check nor the final
+// flush may act on it, and the tracking file must still be removed.
+func TestDetachISCSIVolume_ForeignRecordedDeviceSkipsFlush(t *testing.T) {
+	core, mocks := newTestCore(t)
+	iscsiMock := withMockedIscsiUtils(t)
+	ti := sampleTrackingInfo(ISCSI)
+	ti.IscsiLunSerial = staleDMLunSerial
+	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "dm-9"}
+
+	mocks.Devices.EXPECT().GetMultipathDeviceBySerial(gomock.Any(), gomock.Any()).Return("dm-9", nil)
+	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
+	mocks.ISCSI.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
+		Return(deviceInfo, nil)
+	mocks.ISCSI.EXPECT().RemoveLUNFromSessions(gomock.Any(), gomock.Any(), gomock.Any())
+	mocks.ISCSI.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, gomock.Any(), nil, false, false).
+		DoAndReturn(func(_ context.Context, di *models.ScsiDeviceInfo, _ *models.VolumePublishInfo,
+			_ []models.VolumePublishInfo, _, _ bool,
+		) (string, error) {
+			di.MultipathDevice = ""
+			di.Devices = []string{}
+			return "", nil
+		})
+	mocks.Devices.EXPECT().GetMultipathDeviceUUID("/dev/dm-9").Return(staleDMOtherVolumeUUID, nil)
+	mocks.ISCSI.EXPECT().RemovePortalsFromSession(gomock.Any(), gomock.Any(), gomock.Any())
+	mocks.ISCSI.EXPECT().Logout(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
+
+	err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
+	assert.NoError(t, err)
+}
+
+// TestDetachISCSIVolume_DiscoveredDeviceUsedForGhostCheckWhenRecordedIsStale covers the case where
+// GetMultipathDeviceBySerial fails transiently so publishInfo.DevicePath remains on a stale foreign dm,
+// while PrepareDeviceForRemoval verifies and flushes the discovered dm. Ghost removal must target the
+// discovered dm rather than the stale recorded dm.
+func TestDetachISCSIVolume_DiscoveredDeviceUsedForGhostCheckWhenRecordedIsStale(t *testing.T) {
+	core, mocks := newTestCore(t)
+	iscsiMock := withMockedIscsiUtils(t)
+	ti := staleDMTrackingInfo(mocks, false) // DevicePath = "/dev/dm-9" (stale recorded)
+	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "dm-27"}
+
+	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
+	mocks.ISCSI.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
+		Return(deviceInfo, nil)
+	mocks.ISCSI.EXPECT().RemoveLUNFromSessions(gomock.Any(), gomock.Any(), gomock.Any())
+	mocks.ISCSI.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, gomock.Any(), nil, false, false).
+		Return("", nil)
+	mocks.Devices.EXPECT().RemoveGhostMultipathDevice(gomock.Any(), "/dev/dm-27", staleDMLunSerial).Return(nil)
+	mocks.ISCSI.EXPECT().RemovePortalsFromSession(gomock.Any(), gomock.Any(), gomock.Any())
+	mocks.ISCSI.EXPECT().Logout(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
+
+	err := core.detachISCSIVolume(context.Background(), "test-volume", ti, false, distlock.NewNoopLock())
+	assert.NoError(t, err)
+}
+
+// TestDetachISCSIVolume_ReusedLUN_DoesNotRemoveOtherVolumeFromSessions verifies that a stale detach
+// whose LUN number has been reused by another live volume on the same portal does not evict the live
+// volume from publishedISCSISessions.
+func TestDetachISCSIVolume_ReusedLUN_DoesNotRemoveOtherVolumeFromSessions(t *testing.T) {
+	origSessions := publishedISCSISessions
+	t.Cleanup(func() { publishedISCSISessions = origSessions })
+
+	core, mocks := newTestCore(t)
+	iscsiMock := withMockedIscsiUtils(t)
+	ti := sampleTrackingInfo(ISCSI)
+	ti.DevicePath = "/dev/dm-9"
+	ti.IscsiLunSerial = staleDMLunSerial
+	ti.IscsiLunNumber = 5
+	ti.IscsiTargetPortal = "192.0.2.1:3260"
+	ti.IscsiPortals = nil
+	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "dm-9"}
+
+	publishedISCSISessions = models.NewISCSISessions()
+	require.NoError(t, publishedISCSISessions.AddPortal(ti.IscsiTargetPortal, models.PortalInfo{
+		ISCSITargetIQN: ti.IscsiTargetIQN,
+	}))
+	require.NoError(t, publishedISCSISessions.AddLUNToPortal(ti.IscsiTargetPortal, models.LUNData{
+		LUN:   5,
+		VolID: "other-live-volume",
+	}))
+
+	mocks.Devices.EXPECT().GetMultipathDeviceBySerial(gomock.Any(), gomock.Any()).Return("", errors.NotFoundError("gone"))
+	iscsiMock.EXPECT().GetISCSIHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return(map[int]int{6: 3})
+	mocks.ISCSI.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
+		Return(deviceInfo, nil)
+	// RemoveLUNFromSessions is NOT expected: portal's LUN 5 belongs to "other-live-volume".
+	mocks.ISCSI.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, gomock.Any(), nil, false, false).
+		DoAndReturn(func(_ context.Context, di *models.ScsiDeviceInfo, _ *models.VolumePublishInfo,
+			_ []models.VolumePublishInfo, _, _ bool,
+		) (string, error) {
+			di.MultipathDevice = ""
+			di.Devices = []string{}
+			return "", nil
+		})
+	mocks.Devices.EXPECT().GetMultipathDeviceUUID(ti.DevicePath).Return(staleDMOtherVolumeUUID, nil)
+	mocks.ISCSI.EXPECT().RemovePortalsFromSession(gomock.Any(), gomock.Any(), gomock.Any())
+	mocks.ISCSI.EXPECT().Logout(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "stale-volume").Return(nil)
+
+	err := core.detachISCSIVolume(context.Background(), "stale-volume", ti, false, distlock.NewNoopLock())
+	assert.NoError(t, err)
+}
+
+func TestPublishInfoForSessionLUNRemoval(t *testing.T) {
+	const (
+		portal1 = "192.0.2.1:3260"
+		portal2 = "192.0.2.2:3260"
+		iqn     = "iqn.1992-08.com.netapp:sn.test:vs.2"
+	)
+
+	newPublishInfo := func(targetPortal string, extraPortals ...string) *models.VolumePublishInfo {
+		return &models.VolumePublishInfo{
+			VolumeAccessInfo: models.VolumeAccessInfo{
+				IscsiAccessInfo: models.IscsiAccessInfo{
+					IscsiTargetIQN:    iqn,
+					IscsiTargetPortal: targetPortal,
+					IscsiPortals:      extraPortals,
+					IscsiLunNumber:    5,
+				},
+			},
+		}
+	}
+
+	t.Run("empty sessions returns original publishInfo", func(t *testing.T) {
+		pi := newPublishInfo(portal1, portal2)
+		got := publishInfoForSessionLUNRemoval(context.Background(), "vol-a", pi, models.NewISCSISessions())
+		assert.Same(t, pi, got)
+	})
+
+	t.Run("same owner keeps original publishInfo", func(t *testing.T) {
+		sessions := models.NewISCSISessions()
+		require.NoError(t, sessions.AddPortal(portal1, models.PortalInfo{ISCSITargetIQN: iqn}))
+		require.NoError(t, sessions.AddLUNToPortal(portal1, models.LUNData{LUN: 5, VolID: "vol-a"}))
+
+		pi := newPublishInfo(portal1)
+		got := publishInfoForSessionLUNRemoval(context.Background(), "vol-a", pi, sessions)
+		assert.Same(t, pi, got)
+	})
+
+	t.Run("all portals owned by another volume returns nil", func(t *testing.T) {
+		sessions := models.NewISCSISessions()
+		for _, p := range []string{portal1, portal2} {
+			require.NoError(t, sessions.AddPortal(p, models.PortalInfo{ISCSITargetIQN: iqn}))
+			require.NoError(t, sessions.AddLUNToPortal(p, models.LUNData{LUN: 5, VolID: "vol-b"}))
+		}
+
+		pi := newPublishInfo(portal1, portal2)
+		got := publishInfoForSessionLUNRemoval(context.Background(), "vol-a", pi, sessions)
+		assert.Nil(t, got)
+	})
+
+	t.Run("mixed portal ownership filters out only the other volume's portal", func(t *testing.T) {
+		sessions := models.NewISCSISessions()
+		require.NoError(t, sessions.AddPortal(portal1, models.PortalInfo{ISCSITargetIQN: iqn}))
+		require.NoError(t, sessions.AddLUNToPortal(portal1, models.LUNData{LUN: 5, VolID: "vol-b"}))
+		require.NoError(t, sessions.AddPortal(portal2, models.PortalInfo{ISCSITargetIQN: iqn}))
+		require.NoError(t, sessions.AddLUNToPortal(portal2, models.LUNData{LUN: 5, VolID: "vol-a"}))
+
+		pi := newPublishInfo(portal1, portal2)
+		got := publishInfoForSessionLUNRemoval(context.Background(), "vol-a", pi, sessions)
+		require.NotNil(t, got)
+		assert.Equal(t, []string{portal2}, allISCSIPortals(got))
+		assert.Equal(t, portal1, pi.IscsiTargetPortal, "original publishInfo must not be mutated")
+	})
 }
 
 func TestMultipathDeviceBelongsToLUN(t *testing.T) {
@@ -956,7 +1218,7 @@ func TestMultipathDeviceBelongsToLUN(t *testing.T) {
 func TestDetachISCSIVolume_NoHostSessionMap_LUKS_LockDeleteFailed(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	ti.IscsiLunSerial = ""
@@ -984,7 +1246,7 @@ func TestDetachISCSIVolume_NoHostSessionMap_LUKS_LockDeleteFailed(t *testing.T) 
 func TestDetachISCSIVolume_LUKS_LockDeleteFailed(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
@@ -1012,7 +1274,7 @@ func TestDetachISCSIVolume_LUKS_LockDeleteFailed(t *testing.T) {
 func TestDetachISCSIVolume_LUKS_LockAcquireConflict(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
@@ -1038,7 +1300,7 @@ func TestDetachISCSIVolume_LUKS_LockAcquireConflict(t *testing.T) {
 func TestDetachISCSIVolume_LUKS_MaxWaitExceeded_ContinuesCleanup(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
@@ -1073,7 +1335,7 @@ func TestDetachISCSIVolume_LUKS_MaxWaitExceeded_ContinuesCleanup(t *testing.T) {
 func TestDetachISCSIVolume_LUKS_PostBlockDeviceRemoval_LockDeleteFailed(t *testing.T) {
 	core, mocks := newTestCore(t)
 	iscsiMock := withMockedIscsiUtils(t)
-	ti := sampleTrackingInfo(ISCSI)
+	ti := solidfireTrackingInfo()
 	ti.LUKSEncryption = "true"
 	ti.DevicePath = "/dev/mapper/mpatha"
 	ti.SharedTarget = true // suppresses logout to keep mock setup tractable

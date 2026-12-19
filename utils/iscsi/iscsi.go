@@ -58,6 +58,12 @@ const (
 	iscsiadmAccessiblePortalTimeout = 15 * time.Second
 	iscsiadmLoginRetryMax           = "1"
 
+	// solidFireIQNPrefix and SolidFireIQNVendor match Element/SolidFire iSCSI target IQNs
+	// (RFC 3721 format: iqn.2010-01.com.solidfire:...). SolidFire never reports a LUN serial,
+	// so detach still removes devices when the serial is empty and the target is SolidFire.
+	solidFireIQNPrefix = "iqn."
+	SolidFireIQNVendor = ".com.solidfire:"
+
 	errTransport        = 4  // ISCSI_ERR_TRANS
 	errTransportTimeout = 8  // ISCSI_ERR_TRANS_TIMEOUT
 	errPDUTimeout       = 11 // ISCSI_ERR_PDU_TIMEOUT
@@ -2509,6 +2515,69 @@ func (client *Client) removeSCSIDevice(ctx context.Context, deviceInfo *models.S
 	return ignoreErrors || skipFlush, nil
 }
 
+// IsSolidFireTargetIQN reports whether iqn names an Element/SolidFire iSCSI target.
+func IsSolidFireTargetIQN(iqn string) bool {
+	lower := strings.ToLower(iqn)
+	return strings.HasPrefix(lower, solidFireIQNPrefix) && strings.Contains(lower, SolidFireIQNVendor)
+}
+
+// SkipRemovalWithoutSerial reports whether iSCSI device removal must be skipped for this volume.
+// Only applies to iSCSI volumes (FCP uses FCPLunSerial and is unaffected). Removal is skipped
+// when the tracking file carries no LUN serial (so a device cannot be confirmed to belong to
+// this volume) AND the target is not SolidFire, which never reports a serial and uses a
+// dedicated target IQN per volume.
+func SkipRemovalWithoutSerial(publishInfo *models.VolumePublishInfo) bool {
+	if publishInfo == nil {
+		return false
+	}
+	if publishInfo.GetStorageProtocol() != models.ISCSI {
+		return false
+	}
+	if publishInfo.IscsiLunSerial != "" {
+		return false
+	}
+	return !IsSolidFireTargetIQN(publishInfo.IscsiTargetIQN)
+}
+
+// retainSCSIDevicesForLUN removes from deviceInfo.Devices every SCSI path whose VPD page 80 serial differs
+// from lunSerial. A path whose serial cannot be read stays in the list. If a path belongs to another LUN and
+// no path remains, the multipath device is cleared so the caller does not flush it.
+func (client *Client) retainSCSIDevicesForLUN(
+	ctx context.Context, deviceInfo *models.ScsiDeviceInfo, lunSerial string,
+) {
+	if lunSerial == "" || deviceInfo == nil || len(deviceInfo.Devices) == 0 {
+		return
+	}
+
+	devicesToRemove := make([]string, 0, len(deviceInfo.Devices))
+	foreign := false
+	for _, name := range deviceInfo.Devices {
+		serial, err := client.devices.GetLunSerial(ctx, client.chrootPathPrefix+"/sys/block/"+name+"/device")
+		if err != nil {
+			Logc(ctx).WithError(err).WithField("device", name).Debug("SCSI path serial check skipped.")
+			devicesToRemove = append(devicesToRemove, name)
+			continue
+		}
+		if serial != lunSerial {
+			foreign = true
+			Logc(ctx).WithFields(LogFields{
+				"device":       name,
+				"lunSerial":    lunSerial,
+				"deviceSerial": serial,
+			}).Debug("SCSI path serial does not match the LUN serial.")
+			continue
+		}
+		devicesToRemove = append(devicesToRemove, name)
+	}
+
+	deviceInfo.Devices = devicesToRemove
+	if foreign && len(devicesToRemove) == 0 && deviceInfo.MultipathDevice != "" {
+		Logc(ctx).WithField("multipathDevice", deviceInfo.MultipathDevice).Debug(
+			"No SCSI path matches the LUN serial; clearing multipath device.")
+		deviceInfo.MultipathDevice = ""
+	}
+}
+
 // PrepareDeviceForRemoval informs Linux that a device will be removed, the function
 // also verifies that device being removed is correct based on published device path,
 // device serial number (if present) or comparing all publications (allPublishInfos) for
@@ -2530,6 +2599,18 @@ func (client *Client) PrepareDeviceForRemoval(
 	}
 	Logc(ctx).WithFields(fields).Debug(">>>> devices.PrepareDeviceForRemoval")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< devices.PrepareDeviceForRemoval")
+
+	// With no LUN serial on a non-SolidFire iSCSI volume we cannot confirm a device belongs to this volume,
+	// so removing it risks tearing down another volume's device once the kernel reuses the LUN number or dm minor.
+	// Skip removal unless the volume is non-iSCSI (e.g. FCP) or targets SolidFire, which never reports a serial.
+	if SkipRemovalWithoutSerial(publishInfo) {
+		if deviceInfo != nil {
+			deviceInfo.MultipathDevice = ""
+			deviceInfo.Devices = []string{}
+		}
+		Logc(ctx).WithFields(fields).Debug("No LUN serial for non-SolidFire iSCSI volume; Skipped SCSI device removal.")
+		return "", nil
+	}
 
 	// CSI Case
 	// We can't verify a multipath device if we couldn't find it in sysfs.
@@ -2553,6 +2634,10 @@ func (client *Client) PrepareDeviceForRemoval(
 			deviceInfo.MultipathDevice = ""
 		}
 	}
+
+	// Drop SCSI paths that belong to a different LUN before anything is deleted. This covers devices
+	// found by LUN number when there is no multipath device, which skips VerifyMultipathDevice above.
+	client.retainSCSIDevicesForLUN(ctx, deviceInfo, publishInfo.IscsiLunSerial)
 
 	var multipathDevice string
 	performDeferredDeviceRemoval, err := client.removeSCSIDevice(ctx, deviceInfo, ignoreErrors, force)

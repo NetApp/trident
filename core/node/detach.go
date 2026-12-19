@@ -428,6 +428,34 @@ func (c *Core) detachISCSIVolume(
 
 	publishInfo := &trackingInfo.VolumePublishInfo
 
+	// With no LUN serial on a non-SolidFire iSCSI target we cannot confirm that the recorded
+	// dm minor, LUKS holder, or LUN number still belongs to this volume. Leave host devices
+	// and iSCSI sessions untouched; only clean up the volume-specific temporary staging mount
+	// point, remove this volume's own entry from publishedISCSISessions, and delete the tracking file.
+	if iscsi.SkipRemovalWithoutSerial(publishInfo) {
+		Logc(ctx).WithFields(LogFields{
+			"volume":     volume,
+			"targetIQN":  publishInfo.IscsiTargetIQN,
+			"devicePath": publishInfo.DevicePath,
+		}).Debug("No LUN serial for non-SolidFire iSCSI volume; skipping device cleanup.")
+
+		stagingTargetPath := publishInfo.GlobalMount
+		if stagingTargetPath != "" {
+			if err := c.mount.UmountAndRemoveTemporaryMountPoint(ctx, stagingTargetPath); err != nil {
+				Logc(ctx).WithFields(LogFields{
+					"volumeId":          volume,
+					"stagingTargetPath": stagingTargetPath,
+				}).WithError(err).Errorf("Failed to remove directory in staging target path.")
+				return fmt.Errorf("failed to remove temporary directory in staging target path %s; %w",
+					stagingTargetPath, err)
+			}
+		}
+		if err := c.removeLUNFromPublishedISCSISessions(ctx, volume, publishInfo); err != nil {
+			return err
+		}
+		return c.nodeHelper.DeleteTrackingInfo(ctx, volume)
+	}
+
 	// Default the device path to the value in the tracking file.
 	devicePath := publishInfo.DevicePath
 
@@ -519,16 +547,9 @@ func (c *Core) detachISCSIVolume(
 		Logc(ctx).Debug("No devices found.")
 	}
 
-	// Acquiring the global self-healing session lock may impact parallelism,
-	// but self-healing session operations are minimal and should complete quickly.
-	// Therefore, a slight performance impact is acceptable to keep the code clean and maintainable.
-	lockContext := "detachISCSIVolume.RemoveLUNFromSessions"
-	if !attemptLock(ctx, lockContext, iSCSISelfHealingSessionLock, sharedLocksNodeLockTimeout) {
-		locks.Unlock(ctx, lockContext, iSCSISelfHealingSessionLock)
-		return errors.MaxWaitExceededError("request waited too long for the lock")
+	if err = c.removeLUNFromPublishedISCSISessions(ctx, volume, publishInfo); err != nil {
+		return err
 	}
-	c.iscsi.RemoveLUNFromSessions(ctx, publishInfo, publishedISCSISessions)
-	locks.Unlock(ctx, lockContext, iSCSISelfHealingSessionLock)
 
 	var luksMapperPath string
 	if convert.ToBool(publishInfo.LUKSEncryption) && publishInfo.DevicePath != "" {
@@ -604,6 +625,10 @@ func (c *Core) detachISCSIVolume(
 		}
 		if unmappedMpathDevice != "" {
 			mpathDevicePath = unmappedMpathDevice
+		} else if prepErr == nil && deviceInfo.MultipathDevice != "" {
+			// PrepareDeviceForRemoval may have verified and flushed the discovered dm rather than the
+			// stale recorded DevicePath; check that device for a ghost map instead of the recorded one.
+			mpathDevicePath = iscsi.DevPrefix + strings.TrimPrefix(deviceInfo.MultipathDevice, iscsi.DevPrefix)
 		}
 
 		// If PrepareDeviceForRemoval succeeded, only flush the device it returned: an empty value means it already
@@ -611,6 +636,15 @@ func (c *Core) detachISCSIVolume(
 		// If it failed (unsafe detach), keep the default since the first flush may not have run.
 		if prepErr == nil && deviceInfo.MultipathDevice != "" {
 			flushDevicePath = unmappedMpathDevice
+		}
+
+		// If PrepareDeviceForRemoval unset deviceInfo.MultipathDevice and the recorded device no longer belongs to
+		// this LUN, its dm minor may have been reused by another volume. Skip the flush and the ghost check for it.
+		// The tracking file is still removed below.
+		if prepErr == nil && deviceInfo.MultipathDevice == "" && publishInfo.IscsiLunSerial != "" &&
+			!c.multipathDeviceBelongsToLUN(ctx, flushDevicePath, publishInfo.IscsiLunSerial) {
+			flushDevicePath = ""
+			mpathDevicePath = ""
 		}
 	}
 
@@ -651,7 +685,7 @@ func (c *Core) detachISCSIVolume(
 		// Acquiring the global self-healing session lock may impact parallelism,
 		// but self-healing session operations are minimal and should complete quickly.
 		// Therefore, a slight performance impact is acceptable to keep the code clean and maintainable.
-		lockContext = "detachISCSIVolume.RemovePortalsFromSession"
+		lockContext := "detachISCSIVolume.RemovePortalsFromSession"
 		if !attemptLock(ctx, lockContext, iSCSISelfHealingSessionLock, sharedLocksNodeLockTimeout) {
 			locks.Unlock(ctx, lockContext, iSCSISelfHealingSessionLock)
 			return errors.MaxWaitExceededError("request waited too long for the lock")
@@ -708,8 +742,8 @@ func (c *Core) detachISCSIVolume(
 		devices.LuksCloseDurations.RemoveDurationTracking(luksMapperPath)
 	}
 
-	// If there is multipath device, flush(remove) mappings.
-	if c.multipathDeviceBelongsToLUN(ctx, flushDevicePath, publishInfo.IscsiLunSerial) {
+	// If there is multipath device, flush(remove) mappings
+	if flushDevicePath != "" && c.multipathDeviceBelongsToLUN(ctx, flushDevicePath, publishInfo.IscsiLunSerial) {
 		if err = c.dev.RemoveMultipathDeviceMappingWithRetries(ctx, flushDevicePath,
 			removeMultipathDeviceMappingRetries, removeMultipathDeviceMappingRetryDelay); err != nil {
 			return err
@@ -895,6 +929,88 @@ func (c *Core) detachNVMeVolume(
 	}
 
 	return nil
+}
+
+// removeLUNFromPublishedISCSISessions removes this volume's LUN entries from publishedISCSISessions
+// under the global self-healing session lock, skipping any portal where the LUN number is owned by
+// another volume.
+func (c *Core) removeLUNFromPublishedISCSISessions(
+	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo,
+) error {
+	// Acquiring the global self-healing session lock may impact parallelism,
+	// but self-healing session operations are minimal and should complete quickly.
+	// Therefore, a slight performance impact is acceptable to keep the code clean and maintainable.
+	lockContext := "detachISCSIVolume.RemoveLUNFromSessions"
+	if !attemptLock(ctx, lockContext, iSCSISelfHealingSessionLock, sharedLocksNodeLockTimeout) {
+		locks.Unlock(ctx, lockContext, iSCSISelfHealingSessionLock)
+		return errors.MaxWaitExceededError("request waited too long for the lock")
+	}
+	if sessionPublishInfo := publishInfoForSessionLUNRemoval(ctx, volume, publishInfo, publishedISCSISessions); sessionPublishInfo != nil {
+		c.iscsi.RemoveLUNFromSessions(ctx, sessionPublishInfo, publishedISCSISessions)
+	}
+	locks.Unlock(ctx, lockContext, iSCSISelfHealingSessionLock)
+	return nil
+}
+
+// publishInfoForSessionLUNRemoval returns a VolumePublishInfo scoped to portals where the recorded
+// LUN number is not currently owned by another volume in sessions. When a stale tracking file's LUN
+// number has been reused by a live volume on the same portal, skipping that portal prevents removing
+// the live volume from iSCSI self-healing tracking. Returns nil if every portal belongs to another volume.
+func publishInfoForSessionLUNRemoval(
+	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo, sessions *models.ISCSISessions,
+) *models.VolumePublishInfo {
+	if publishInfo == nil || sessions == nil || volume == "" {
+		return publishInfo
+	}
+
+	allPortals := allISCSIPortals(publishInfo)
+	if len(allPortals) == 0 {
+		return publishInfo
+	}
+
+	keptPortals := make([]string, 0, len(allPortals))
+	skipped := false
+	for _, portal := range allPortals {
+		if ownerVolID, err := sessions.VolumeIDForPortalAndLUN(portal, publishInfo.IscsiLunNumber); err == nil &&
+			ownerVolID != "" && ownerVolID != volume {
+			skipped = true
+			Logc(ctx).WithFields(LogFields{
+				"volume":      volume,
+				"ownerVolume": ownerVolID,
+				"portal":      portal,
+				"lunID":       publishInfo.IscsiLunNumber,
+			}).Debug("LUN number in published iSCSI sessions belongs to another volume; skipping session removal for portal.")
+			continue
+		}
+		keptPortals = append(keptPortals, portal)
+	}
+
+	if !skipped {
+		return publishInfo
+	}
+	if len(keptPortals) == 0 {
+		return nil
+	}
+
+	filtered := publishInfo.DeepCopy()
+	filtered.IscsiTargetPortal = keptPortals[0]
+	filtered.IscsiPortals = keptPortals[1:]
+	return filtered
+}
+
+func allISCSIPortals(publishInfo *models.VolumePublishInfo) []string {
+	visited := make(map[string]struct{}, len(publishInfo.IscsiPortals)+1)
+	portals := make([]string, 0, len(publishInfo.IscsiPortals)+1)
+	for _, portal := range append([]string{publishInfo.IscsiTargetPortal}, publishInfo.IscsiPortals...) {
+		if portal == "" {
+			continue
+		}
+		if _, ok := visited[portal]; !ok {
+			portals = append(portals, portal)
+			visited[portal] = struct{}{}
+		}
+	}
+	return portals
 }
 
 func (c *Core) trackingFilePath(volume string) string {

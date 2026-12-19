@@ -4,6 +4,8 @@ package devices
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -598,8 +600,30 @@ func TestVerifyMultipathDevice(t *testing.T) {
 				_ = fs.MkdirAll("/sys/block", 0o755)
 				return fs
 			},
-			expectError:    true,
-			expectNotFound: true,
+			expectError: false,
+		},
+		"CompareWithPublishedSerialNumber Unreadable UUID": {
+			publishInfo: &models.VolumePublishInfo{
+				DevicePath: "",
+				VolumeAccessInfo: models.VolumeAccessInfo{
+					IscsiAccessInfo: models.IscsiAccessInfo{
+						IscsiLunSerial: matchingSerial,
+					},
+				},
+			},
+			deviceInfo: &models.ScsiDeviceInfo{
+				MultipathDevice: "/dev/dm-0",
+				DevicePaths:     []string{"/dev/sda"},
+			},
+			getFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				// Serial mismatch forces rediscovery. The UUID file exists, but opening it fails,
+				// so the LUN must not be treated as absent.
+				afero.WriteFile(fs, "/dev/sda/vpd_pg80", append([]byte{0, 128, 0, 12}, []byte("otherSerial1")...), 0o755)
+				afero.WriteFile(fs, "/sys/block/dm-0/dm/uuid", []byte("mpath-unreadable"), 0o644)
+				return uuidReadFailFs{Fs: fs, failPath: "/sys/block/dm-0/dm/uuid"}
+			},
+			expectError: true,
 		},
 		"CompareWithPublishedSerialNumber Fail Getting LUN Serial": {
 			publishInfo: &models.VolumePublishInfo{
@@ -620,8 +644,7 @@ func TestVerifyMultipathDevice(t *testing.T) {
 				_ = fs.MkdirAll("/sys/block", 0o755)
 				return fs
 			},
-			expectError:    true,
-			expectNotFound: true,
+			expectError: false,
 		},
 		"CompareWithAllPublishInfos Happy Path": {
 			publishInfo: &models.VolumePublishInfo{
@@ -736,6 +759,8 @@ func TestVerifyMultipathDevice(t *testing.T) {
 				assert.Error(t, err)
 				if params.expectNotFound {
 					assert.True(t, tridentError.IsNotFoundError(err), "expected NotFoundError, got: %v", err)
+				} else {
+					assert.False(t, tridentError.IsNotFoundError(err), "expected a non-NotFound error, got: %v", err)
 				}
 			} else {
 				assert.NoError(t, err)
@@ -743,6 +768,330 @@ func TestVerifyMultipathDevice(t *testing.T) {
 			assert.Equal(t, params.expectGhost, isGhost)
 		})
 	}
+}
+
+// uuidReadFailFs is a filesystem whose Stat succeeds for failPath but whose Open fails.
+// GetMultipathDeviceUUID then returns a read error rather than "not found".
+type uuidReadFailFs struct {
+	afero.Fs
+	failPath string
+}
+
+func (f uuidReadFailFs) Open(name string) (afero.File, error) {
+	if name == f.failPath {
+		return nil, fmt.Errorf("read %s: input/output error", name)
+	}
+	return f.Fs.Open(name)
+}
+
+func vpdPage80(serial string) []byte {
+	page := make([]byte, 4+len(serial))
+	page[1] = 0x80
+	binary.BigEndian.PutUint16(page[2:4], uint16(len(serial)))
+	copy(page[4:], serial)
+	return page
+}
+
+func writeMultipathFixture(fs afero.Fs, dm, serial string, slaves ...string) {
+	uuid := "mpath-" + hex.EncodeToString([]byte(serial))
+	_ = afero.WriteFile(fs, "/sys/block/"+dm+"/dm/uuid", []byte(uuid), 0o644)
+	for _, slave := range slaves {
+		_ = fs.MkdirAll("/sys/block/"+dm+"/slaves/"+slave, 0o755)
+		_ = afero.WriteFile(fs, "/sys/block/"+slave+"/device/vpd_pg80", vpdPage80(serial), 0o644)
+	}
+}
+
+// TestVerifyMultipathDevice_SerialBeforeDelete covers force-detach of a stale tracking file whose
+// LUN number or dm minor has been reused by a live volume. The live volume's paths must not be selected.
+func TestVerifyMultipathDevice_SerialBeforeDelete(t *testing.T) {
+	const (
+		ownSerial     = "own-lun-serial"
+		foreignSerial = "other-lun-serial"
+	)
+
+	tests := map[string]struct {
+		lunNumber  int32
+		recorded   string
+		discovered string
+		fixture    func(afero.Fs)
+		wantDevice string
+		wantSlaves []string
+		wantGhost  bool
+		wantError  bool
+	}{
+		"recorded dm reused by another LUN": {
+			lunNumber:  5,
+			recorded:   "/dev/dm-23",
+			discovered: "dm-27",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-23", foreignSerial, "sds", "sdt")
+				writeMultipathFixture(fs, "dm-27", foreignSerial, "sdu", "sdv")
+			},
+		},
+		"LUN number reused and discovered dm is another volume": {
+			lunNumber:  1,
+			recorded:   "/dev/dm-21",
+			discovered: "dm-19",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-21", foreignSerial, "sds")
+				writeMultipathFixture(fs, "dm-19", foreignSerial, "sdt")
+			},
+		},
+		"LUN number and dm minor both reused": {
+			lunNumber:  23,
+			recorded:   "/dev/dm-11",
+			discovered: "dm-11",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-11", foreignSerial, "sdl")
+			},
+		},
+		"own LUN absent and recorded dm is gone": {
+			lunNumber:  23,
+			recorded:   "/dev/dm-11",
+			discovered: "dm-30",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-30", foreignSerial, "sdl")
+			},
+		},
+		"LUN 0 omitted from the tracking file": {
+			lunNumber:  0,
+			recorded:   "/dev/dm-5",
+			discovered: "dm-0",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-5", foreignSerial, "sda")
+				writeMultipathFixture(fs, "dm-0", foreignSerial, "sdb")
+			},
+		},
+		"recorded dm still belongs to this LUN": {
+			lunNumber:  5,
+			recorded:   "/dev/dm-30",
+			discovered: "dm-11",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-30", ownSerial, "sda", "sdb")
+				writeMultipathFixture(fs, "dm-11", foreignSerial, "sdl")
+			},
+			wantDevice: "dm-30",
+			wantSlaves: []string{"sda", "sdb"},
+		},
+		"discovered dm belongs to this LUN when the recorded dm does not": {
+			lunNumber:  5,
+			recorded:   "/dev/dm-23",
+			discovered: "dm-27",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-23", foreignSerial, "sds", "sdt")
+				writeMultipathFixture(fs, "dm-27", ownSerial, "sdl")
+			},
+			wantDevice: "dm-27",
+			wantSlaves: []string{"sdl"},
+		},
+		"own LUN present and dm path unchanged": {
+			lunNumber:  7,
+			recorded:   "/dev/dm-22",
+			discovered: "dm-22",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-22", ownSerial, "sdc")
+			},
+			wantDevice: "dm-22",
+			wantSlaves: []string{"sdc"},
+		},
+		"dm uuid matches but each SCSI path belongs to another LUN": {
+			lunNumber:  5,
+			recorded:   "/dev/dm-23",
+			discovered: "dm-23",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-23", ownSerial)
+				_ = fs.MkdirAll("/sys/block/dm-23/slaves/sds", 0o755)
+				_ = afero.WriteFile(fs, "/sys/block/sds/device/vpd_pg80", vpdPage80(foreignSerial), 0o644)
+			},
+		},
+		"unreadable SCSI serial is still removed with its own dm": {
+			lunNumber:  5,
+			recorded:   "/dev/dm-23",
+			discovered: "dm-23",
+			fixture: func(fs afero.Fs) {
+				writeMultipathFixture(fs, "dm-23", ownSerial)
+				_ = fs.MkdirAll("/sys/block/dm-23/slaves/sds", 0o755)
+			},
+			wantDevice: "dm-23",
+			wantSlaves: []string{"sds"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			fs := afero.NewMemMapFs()
+			tc.fixture(fs)
+			deviceClient := NewDetailed(nil, fs, nil)
+			deviceInfo := &models.ScsiDeviceInfo{
+				MultipathDevice: tc.discovered,
+				Devices:         []string{"sds", "sdt"},
+			}
+			publishInfo := &models.VolumePublishInfo{
+				DevicePath: tc.recorded,
+				VolumeAccessInfo: models.VolumeAccessInfo{
+					IscsiAccessInfo: models.IscsiAccessInfo{
+						IscsiLunNumber: tc.lunNumber,
+						IscsiLunSerial: ownSerial,
+					},
+				},
+			}
+
+			isGhost, err := deviceClient.VerifyMultipathDevice(context.Background(), publishInfo, nil, deviceInfo)
+			if tc.wantError {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.wantGhost, isGhost)
+			assert.Equal(t, tc.wantDevice, deviceInfo.MultipathDevice)
+			assert.ElementsMatch(t, tc.wantSlaves, deviceInfo.Devices)
+		})
+	}
+}
+
+// TestMultipathDeviceMatchesSerial covers the dm UUID check that decides whether a recorded or discovered
+// multipath device may be removed for this LUN.
+func TestMultipathDeviceMatchesSerial(t *testing.T) {
+	const (
+		ownSerial     = "own-lun-serial"
+		foreignSerial = "other-lun-serial"
+	)
+
+	tests := map[string]struct {
+		device string
+		serial string
+		getFs  func() afero.Fs
+		want   bool
+	}{
+		"empty serial cannot be checked": {
+			device: "/dev/dm-1",
+			serial: "",
+			getFs:  afero.NewMemMapFs,
+			want:   true,
+		},
+		"path is not a dm device": {
+			device: "/dev/sda",
+			serial: ownSerial,
+			getFs:  afero.NewMemMapFs,
+			want:   false,
+		},
+		"dm device no longer exists": {
+			device: "/dev/dm-1",
+			serial: ownSerial,
+			getFs:  afero.NewMemMapFs,
+			want:   false,
+		},
+		"uuid contains the LUN serial": {
+			device: "/dev/dm-1",
+			serial: ownSerial,
+			getFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				writeMultipathFixture(fs, "dm-1", ownSerial)
+				return fs
+			},
+			want: true,
+		},
+		"uuid belongs to another LUN": {
+			device: "/dev/dm-1",
+			serial: ownSerial,
+			getFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				writeMultipathFixture(fs, "dm-1", foreignSerial)
+				return fs
+			},
+			want: false,
+		},
+		"uuid is not an mpath uuid": {
+			device: "/dev/dm-1",
+			serial: ownSerial,
+			getFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				_ = afero.WriteFile(fs, "/sys/block/dm-1/dm/uuid",
+					[]byte("part1-"+hex.EncodeToString([]byte(ownSerial))), 0o644)
+				return fs
+			},
+			want: false,
+		},
+		"uuid read error is treated as a match": {
+			device: "/dev/dm-1",
+			serial: ownSerial,
+			getFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				writeMultipathFixture(fs, "dm-1", ownSerial)
+				return uuidReadFailFs{Fs: fs, failPath: "/sys/block/dm-1/dm/uuid"}
+			},
+			want: true,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			deviceClient := NewDetailed(nil, tc.getFs(), nil)
+			assert.Equal(t, tc.want, deviceClient.multipathDeviceMatchesSerial(context.Background(), tc.device, tc.serial))
+		})
+	}
+}
+
+func TestGetMultipathDeviceUUID(t *testing.T) {
+	t.Run("returns trimmed UUID when present", func(t *testing.T) {
+		fs := afero.NewMemMapFs()
+		_ = afero.WriteFile(fs, "/sys/block/dm-1/dm/uuid", []byte("mpath-3600a0980\n"), 0o644)
+
+		client := NewDetailed(nil, fs, nil)
+		uuid, err := client.GetMultipathDeviceUUID("/dev/dm-1")
+		assert.NoError(t, err)
+		assert.Equal(t, "mpath-3600a0980", uuid)
+	})
+
+	t.Run("returns NotFoundError when UUID file does not exist", func(t *testing.T) {
+		client := NewDetailed(nil, afero.NewMemMapFs(), nil)
+		_, err := client.GetMultipathDeviceUUID("/dev/dm-1")
+		assert.Error(t, err)
+		assert.True(t, tridentError.IsNotFoundError(err))
+	})
+
+	t.Run("preserves non-ENOENT error instead of collapsing to NotFoundError", func(t *testing.T) {
+		fs := uuidReadFailFs{Fs: afero.NewMemMapFs(), failPath: "/sys/block/dm-1/dm/uuid"}
+		client := NewDetailed(nil, fs, nil)
+		_, err := client.GetMultipathDeviceUUID("/dev/dm-1")
+		assert.Error(t, err)
+		assert.False(t, tridentError.IsNotFoundError(err))
+	})
+}
+
+// TestVerifyMultipathDevice_MissingSerialMapSkipsRemoval covers a tracking file with no devicePath whose
+// LUN serial is no longer present on the node. The disks found by LUN number belong to another volume and
+// must not be removed, and the missing map is not an error so the caller can delete the tracking file.
+func TestVerifyMultipathDevice_MissingSerialMapSkipsRemoval(t *testing.T) {
+	const (
+		ownSerial     = "818f0+/L8rMP"
+		foreignSerial = "other-lun-serial"
+	)
+
+	fs := afero.NewMemMapFs()
+	writeMultipathFixture(fs, "dm-27", foreignSerial, "sds", "sdt")
+	_ = afero.WriteFile(fs, "/sys/class/scsi_device/2:0:0:5/device/vpd_pg80", vpdPage80(foreignSerial), 0o644)
+
+	deviceClient := NewDetailed(nil, fs, nil)
+	deviceInfo := &models.ScsiDeviceInfo{
+		MultipathDevice: "dm-27",
+		Devices:         []string{"sds", "sdt"},
+		DevicePaths:     []string{"/sys/class/scsi_device/2:0:0:5/device"},
+	}
+	publishInfo := &models.VolumePublishInfo{
+		VolumeAccessInfo: models.VolumeAccessInfo{
+			IscsiAccessInfo: models.IscsiAccessInfo{
+				IscsiLunNumber: 5,
+				IscsiLunSerial: ownSerial,
+			},
+		},
+	}
+
+	isGhost, err := deviceClient.VerifyMultipathDevice(context.Background(), publishInfo, nil, deviceInfo)
+	assert.NoError(t, err)
+	assert.False(t, isGhost)
+	assert.Empty(t, deviceInfo.MultipathDevice)
+	assert.Empty(t, deviceInfo.Devices)
 }
 
 func TestRemoveDevice(t *testing.T) {
