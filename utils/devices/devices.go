@@ -403,12 +403,16 @@ func (c *Client) FindDevicesForMultipathDevice(ctx context.Context, device strin
 
 // compareWithPublishedDevicePath verifies that published path matches the discovered device path.
 // This function also checks if the discovered multipath device is a ghost device.
+// When the tracking file carries an iSCSI LUN serial, a dm minor or SCSI path is used only if that
+// serial matches. LUN numbers and dm minors are reused, so the recorded dm or the devices at the
+// recorded LUN number may now belong to a live volume.
 func (c *Client) compareWithPublishedDevicePath(
 	ctx context.Context, publishInfo *models.VolumePublishInfo, deviceInfo *models.ScsiDeviceInfo,
 ) (bool, error) {
 	isProbablyGhostDevice := false
 	discoverMpath := strings.TrimPrefix(deviceInfo.MultipathDevice, DevPrefix)
 	publishedMpath := strings.TrimPrefix(publishInfo.DevicePath, DevPrefix)
+	lunSerial := publishInfo.IscsiLunSerial
 
 	if discoverMpath != publishedMpath {
 		Logc(ctx).WithFields(LogFields{
@@ -417,18 +421,62 @@ func (c *Client) compareWithPublishedDevicePath(
 			"discoveredMultipathDevice": discoverMpath,
 		}).Debug("Discovered multipath device path differs from recorded device path.")
 
-		// Reassign this to what we know it should be.
-		deviceInfo.MultipathDevice = strings.TrimPrefix(publishedMpath, DevPrefix)
+		switch {
+		case c.multipathDeviceMatchesSerial(ctx, publishedMpath, lunSerial):
+			// The recorded dm still belongs to this LUN (or the LUN has no serial to check).
+			deviceInfo.MultipathDevice = publishedMpath
+			deviceInfo.Devices = []string{}
+		case c.multipathDeviceMatchesSerial(ctx, discoverMpath, lunSerial):
+			Logc(ctx).WithFields(LogFields{
+				"lunID":                     publishInfo.IscsiLunNumber,
+				"recordedMultipathDevice":   publishedMpath,
+				"discoveredMultipathDevice": discoverMpath,
+			}).Debug("Recorded multipath device belongs to another LUN; keeping the discovered device.")
+			deviceInfo.MultipathDevice = discoverMpath
+		default:
+			// Neither map is this LUN. Leave both alone; the caller removes only the tracking file.
+			Logc(ctx).WithFields(LogFields{
+				"lunID":                     publishInfo.IscsiLunNumber,
+				"recordedMultipathDevice":   publishedMpath,
+				"discoveredMultipathDevice": discoverMpath,
+			}).Debug("Neither multipath device belongs to this LUN.")
+			deviceInfo.MultipathDevice = ""
+			deviceInfo.Devices = []string{}
+			return false, nil
+		}
+	} else if !c.multipathDeviceMatchesSerial(ctx, discoverMpath, lunSerial) {
+		// The LUN number and the dm minor were both reused by one live volume, so the paths match
+		// and the mismatch above never fires.
+		Logc(ctx).WithFields(LogFields{
+			"lunID":           publishInfo.IscsiLunNumber,
+			"multipathDevice": discoverMpath,
+		}).Debug("Multipath device UUID does not contain the LUN serial.")
+		deviceInfo.MultipathDevice = ""
 		deviceInfo.Devices = []string{}
+		return false, nil
 	}
 
 	devices, err := c.GetMultipathDeviceDisks(ctx, deviceInfo.MultipathDevice)
 	if err != nil {
 		return false, fmt.Errorf("failed to verify paths for '%v': %w", deviceInfo.MultipathDevice, err)
 	}
-	deviceInfo.Devices = devices
-
-	isProbablyGhostDevice = len(devices) == 0
+	// With no LUN serial there is nothing to verify, so filterDevicesByLUNSerial returns every device and all of
+	// them are removed. For iSCSI this path is reached with an empty serial only for SolidFire (which never
+	// reports one; other serial-less iSCSI volumes are skipped earlier in PrepareDeviceForRemoval). FCP also
+	// calls VerifyMultipathDevice with an empty IscsiLunSerial and preserves its historical behavior here.
+	devicesToRemove := c.filterDevicesByLUNSerial(ctx, devices, lunSerial)
+	if lunSerial != "" && len(devices) > 0 && len(devicesToRemove) == 0 {
+		Logc(ctx).WithFields(LogFields{
+			"lunID":           publishInfo.IscsiLunNumber,
+			"multipathDevice": deviceInfo.MultipathDevice,
+			"devices":         devices,
+		}).Debug("All SCSI paths belong to another LUN.")
+		deviceInfo.MultipathDevice = ""
+		deviceInfo.Devices = []string{}
+		return false, nil
+	}
+	deviceInfo.Devices = devicesToRemove
+	isProbablyGhostDevice = len(devicesToRemove) == 0
 	if isProbablyGhostDevice {
 		Logc(ctx).WithFields(LogFields{
 			"lunID":           publishInfo.IscsiLunNumber,
@@ -443,6 +491,72 @@ func (c *Client) compareWithPublishedDevicePath(
 	}
 
 	return isProbablyGhostDevice, nil
+}
+
+// multipathDeviceMatchesSerial reports whether multipathDevice is the mpath map for lunSerial.
+// An empty serial cannot be checked and is treated as a match, preserving the historical
+// devicePath comparison. A missing device is not a match. Any other UUID read error is treated
+// as a match so a transient sysfs failure does not skip cleanup of the volume's own device.
+func (c *Client) multipathDeviceMatchesSerial(ctx context.Context, multipathDevice, lunSerial string) bool {
+	if lunSerial == "" {
+		return true
+	}
+	device := strings.TrimPrefix(multipathDevice, DevPrefix)
+	if !strings.HasPrefix(device, "dm-") {
+		return false
+	}
+
+	deviceUUID, err := c.GetMultipathDeviceUUID(device)
+	if err != nil {
+		if errors.IsNotFoundError(err) {
+			Logc(ctx).WithField("multipathDevice", device).Debug("Multipath device UUID not found.")
+			return false
+		}
+		Logc(ctx).WithField("multipathDevice", device).WithError(err).Warn(
+			"Could not read multipath device UUID; assuming it belongs to the LUN.")
+		return true
+	}
+
+	expectedSerialHex := hex.EncodeToString([]byte(lunSerial))
+	if strings.HasPrefix(deviceUUID, "mpath-") && strings.Contains(deviceUUID, expectedSerialHex) {
+		return true
+	}
+	Logc(ctx).WithFields(LogFields{
+		"multipathDevice": device,
+		"deviceUUID":      deviceUUID,
+	}).Debug("Multipath device serial does not match the tracking file.")
+	return false
+}
+
+// filterDevicesByLUNSerial returns the SCSI devices that may belong to this LUN. A device is dropped only
+// when its VPD page 80 serial is readable and differs from lunSerial. Devices whose serial cannot be read
+// are kept. An empty lunSerial keeps every device.
+func (c *Client) filterDevicesByLUNSerial(
+	ctx context.Context, deviceNames []string, lunSerial string,
+) []string {
+	if lunSerial == "" {
+		return deviceNames
+	}
+
+	matched := make([]string, 0, len(deviceNames))
+	for _, name := range deviceNames {
+		serial, err := c.GetLunSerial(ctx, c.chrootPathPrefix+"/sys/block/"+name+"/device")
+		if err != nil {
+			Logc(ctx).WithError(err).WithField("device", name).Debug("SCSI path serial check skipped.")
+			matched = append(matched, name)
+			continue
+		}
+		if serial != lunSerial {
+			Logc(ctx).WithFields(LogFields{
+				"device":       name,
+				"lunSerial":    lunSerial,
+				"deviceSerial": serial,
+			}).Debug("SCSI path serial does not match the LUN serial.")
+			continue
+		}
+		matched = append(matched, name)
+	}
+	return matched
 }
 
 // compareWithPublishedSerialNumber verifies that device serial number matches the discovered LUNs
@@ -486,6 +600,18 @@ func (c *Client) compareWithPublishedSerialNumber(
 		lunSerialHex := hex.EncodeToString([]byte(publishInfo.IscsiLunSerial))
 		multipathDevice, err := c.GetMultipathDeviceBySerial(ctx, lunSerialHex)
 		if err != nil {
+			// The LUN's own map is already gone. Devices was cleared above, so returning success
+			// deletes nothing and lets the caller remove the tracking file. A sysfs read failure
+			// is not "not found" and still fails the unstage.
+			if errors.IsNotFoundError(err) {
+				Logc(ctx).WithFields(LogFields{
+					"lunID":     publishInfo.IscsiLunNumber,
+					"lunSerial": publishInfo.IscsiLunSerial,
+				}).Debug("No multipath device found for LUN serial.")
+				deviceInfo.MultipathDevice = ""
+				deviceInfo.Devices = []string{}
+				return false, nil
+			}
 			return false, fmt.Errorf("failed to verify multipath device for serial '%v'; %w",
 				publishInfo.IscsiLunSerial, err)
 		}
@@ -775,7 +901,9 @@ func (c *Client) GetMultipathDeviceDisks(
 	return devices, nil
 }
 
-// GetMultipathDeviceBySerial find DM device whose UUID /sys/block/dmX/dm/uuid contains serial in hex format.
+// GetMultipathDeviceBySerial finds the DM device whose /sys/block/dmX/dm/uuid contains serial in hex format.
+// A missing UUID file is skipped. If a UUID cannot be read and no map matches, that read error is returned
+// so the caller does not treat the LUN as absent.
 func (c *Client) GetMultipathDeviceBySerial(ctx context.Context, hexSerial string) (string, error) {
 	sysPath := c.chrootPathPrefix + "/sys/block/"
 
@@ -785,6 +913,7 @@ func (c *Client) GetMultipathDeviceBySerial(ctx context.Context, hexSerial strin
 		return "", fmt.Errorf("failed to find multipath device by serial; unable to read '%s'", sysPath)
 	}
 
+	var uuidReadErr error
 	for _, blockDir := range blockDirs {
 		dmDeviceName := blockDir.Name()
 		if !strings.HasPrefix(dmDeviceName, "dm-") {
@@ -797,6 +926,11 @@ func (c *Client) GetMultipathDeviceBySerial(ctx context.Context, hexSerial strin
 				"UUID":            hexSerial,
 				"multipathDevice": dmDeviceName,
 			}).WithError(err).Error("Failed to get UUID of multipath device.")
+			// A missing UUID means this map is already gone. Any other read error means the scan
+			// cannot prove the LUN is absent. Keep looking, and return the read error if nothing matches.
+			if uuidReadErr == nil && !errors.IsNotFoundError(err) {
+				uuidReadErr = err
+			}
 			continue
 		}
 
@@ -819,6 +953,10 @@ func (c *Client) GetMultipathDeviceBySerial(ctx context.Context, hexSerial strin
 		}
 	}
 
+	if uuidReadErr != nil {
+		return "", fmt.Errorf("read multipath device UUID for serial '%s': %w", hexSerial, uuidReadErr)
+	}
+
 	return "", errors.NotFoundError("no multipath device found")
 }
 
@@ -828,13 +966,11 @@ func (c *Client) GetMultipathDeviceUUID(multipathDevicePath string) (string, err
 
 	deviceUUIDPath := c.chrootPathPrefix + fmt.Sprintf("/sys/block/%s/dm/uuid", multipathDevice)
 
-	exists, err := PathExists(c.osFs, deviceUUIDPath)
-	if !exists || err != nil {
-		return "", errors.NotFoundError("multipath device '%s' UUID not found", multipathDevice)
-	}
-
 	UUID, err := c.osFs.ReadFile(deviceUUIDPath)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return "", errors.NotFoundError("multipath device '%s' UUID not found", multipathDevice)
+		}
 		return "", err
 	}
 

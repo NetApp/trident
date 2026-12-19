@@ -2070,6 +2070,38 @@ func TestGetMultipathDeviceBySerial(t *testing.T) {
 			hexSerial:      hexSerial,
 			expectedDevice: "dm-1",
 		},
+		"NotFoundWhenUUIDFileMissingAndNoOtherMatch": {
+			setupFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				// The map is gone: the dm directory exists and its UUID file does not.
+				fs.MkdirAll("/sys/block/dm-0/dm", 0o755)
+				return fs
+			},
+			hexSerial:      hexSerial,
+			expectNotFound: true,
+		},
+		"ErrorWhenUUIDReadFailsAndNoMatch": {
+			setupFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				// The file is present, so this is a read error and not "UUID not found".
+				afero.WriteFile(fs, "/sys/block/dm-0/dm/uuid", []byte("mpath-unreadable"), 0o644)
+				afero.WriteFile(fs, "/sys/block/dm-1/dm/uuid", []byte("mpath-wrongDevice"), 0o644)
+				return uuidReadFailFs{Fs: fs, failPath: "/sys/block/dm-0/dm/uuid"}
+			},
+			hexSerial:   hexSerial,
+			expectError: true,
+		},
+		"ReturnsMatchWhenAnotherUUIDReadFails": {
+			setupFs: func() afero.Fs {
+				fs := afero.NewMemMapFs()
+				afero.WriteFile(fs, "/sys/block/dm-0/dm/uuid", []byte("mpath-unreadable"), 0o644)
+				afero.WriteFile(fs, "/sys/block/dm-1/dm/uuid",
+					[]byte("mpath-"+hexSerial), 0o644)
+				return uuidReadFailFs{Fs: fs, failPath: "/sys/block/dm-0/dm/uuid"}
+			},
+			hexSerial:      hexSerial,
+			expectedDevice: "dm-1",
+		},
 	}
 
 	for name, tc := range tests {
