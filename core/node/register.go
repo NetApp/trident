@@ -18,7 +18,6 @@ import (
 	. "github.com/netapp/trident/logging"
 	"github.com/netapp/trident/pkg/host/storage"
 	"github.com/netapp/trident/utils/errors"
-	"github.com/netapp/trident/utils/fcp"
 	legacyiscsi "github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/models"
 	"github.com/netapp/trident/utils/osutils"
@@ -142,11 +141,6 @@ func (c *Core) buildNodeInfo(ctx context.Context, warnDiscovery bool) (*models.N
 		Logc(ctx).WithField("IP Addresses", ips).Debug("Discovered IP addresses.")
 	}
 
-	var hostWWPNMap map[string][]string
-	if hostWWPNMap, err = fcp.GetFCPInitiatorTargetMap(ctx); err != nil {
-		logDiscoveryIssue(ctx, err, "Problem getting FCP host node port name association.", warnDiscovery)
-	}
-
 	// Discover active protocol services on the host.
 	var services, unknownServices []string
 	nfsActive, err := c.osutils.NFSActiveOnHost(ctx)
@@ -185,16 +179,24 @@ func (c *Core) buildNodeInfo(ctx context.Context, warnDiscovery bool) (*models.N
 	}
 
 	node := &models.Node{
-		Name:        c.hostName,
-		IQN:         iscsiWWN,
-		HostWWPNMap: hostWWPNMap,
-		IPs:         ips,
-		NodePrep:    nil,
-		HostInfo:    &hostInfo,
-		Deleted:     false,
+		Name:     c.hostName,
+		IQN:      iscsiWWN,
+		IPs:      ips,
+		NodePrep: nil,
+		HostInfo: &hostInfo,
+		Deleted:  false,
 		// If the node is already known to the Trident controller's persistence layer,
 		// that state will be used instead. Otherwise, node state defaults to clean.
 		PublicationState: models.NodeClean,
+	}
+
+	// FCP is not a listed service. Its initiator port map is registered whenever the host has FC ports.
+	if err = c.fcpDriver.Register(ctx, node); err != nil {
+		if errors.Is(err, storage.ErrTransportNotLoaded) {
+			logDiscoveryIssue(ctx, err, "FCP is not active on this host.", warnDiscovery)
+		} else {
+			logDiscoveryIssue(ctx, err, "Problem getting FCP host node port name association.", warnDiscovery)
+		}
 	}
 
 	// NVMe uses a new pattern to register a service with a node.

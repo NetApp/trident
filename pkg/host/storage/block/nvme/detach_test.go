@@ -60,19 +60,17 @@ func (n *liveNVMe) DeviceByUUID(_ context.Context, nqn, nsUUID string) (*nvme.De
 	return nvme.NewDeviceForTest(nqn, nsUUID, "nvme0n1"), nil
 }
 
-type closeCall struct {
-	uuid  string
-	force bool
-}
-
 type detachLUKS struct {
 	luks.Service
-	closes   []closeCall
+	closes   []string
 	vols     []luks.VolumeInfo
 	closeErr error
-	// softCloseErr fails only the closes that are not forced.
-	softCloseErr error
-	mapper       *luks.Device
+	// stackCloseErr fails only the closes in the stack teardown.
+	stackCloseErr error
+	// finalCloseErr fails only the final close, which follows a DeviceByUUID lookup.
+	finalCloseErr error
+	mapper        *luks.Device
+	final         bool
 }
 
 func (l *detachLUKS) DeviceByInternalID(context.Context, string) (*luks.Device, error) {
@@ -83,17 +81,26 @@ func (l *detachLUKS) DeviceByInternalID(context.Context, string) (*luks.Device, 
 }
 
 func (l *detachLUKS) DeviceByUUID(context.Context, string) (*luks.Device, error) {
+	l.final = true
 	if l.mapper == nil {
 		return nil, tridenterrors.NotFoundError("no mapper")
 	}
 	return l.mapper, nil
 }
 
-func (l *detachLUKS) EnsureClose(_ context.Context, volInfo luks.VolumeInfo, uuid string, force bool) error {
-	l.closes = append(l.closes, closeCall{uuid, force})
+func (l *detachLUKS) EnsureClose(_ context.Context, volInfo luks.VolumeInfo, uuid string) error {
+	l.closes = append(l.closes, uuid)
 	l.vols = append(l.vols, volInfo)
-	if !force && l.softCloseErr != nil {
-		return l.softCloseErr
+	final := l.final
+	l.final = false
+	if final {
+		if l.finalCloseErr != nil {
+			return l.finalCloseErr
+		}
+		return l.closeErr
+	}
+	if l.stackCloseErr != nil {
+		return l.stackCloseErr
 	}
 	return l.closeErr
 }
@@ -115,6 +122,28 @@ func detachState() *models.VolumeAttachState {
 	return state
 }
 
+func TestDetach_InvalidInputs(t *testing.T) {
+	state := &models.VolumeAttachState{}
+	spec := &models.VolumeDetachSpec{}
+	tests := map[string]struct {
+		volumeID string
+		state    *models.VolumeAttachState
+		spec     *models.VolumeDetachSpec
+		wantErr  string
+	}{
+		"empty volume ID": {"", state, spec, "cannot detach NVMe volume with no volume ID"},
+		"nil state":       {"pvc-1", nil, spec, "cannot detach NVMe volume pvc-1 with no attachment state"},
+		"nil spec":        {"pvc-1", state, nil, "cannot detach NVMe volume pvc-1 with no specification"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := newDriver().Detach(context.Background(), tt.volumeID, tt.state, tt.spec)
+
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestDetach_PublishedSessions(t *testing.T) {
 	ctx := context.Background()
 
@@ -128,7 +157,7 @@ func TestDetach_PublishedSessions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, d.sessionStore.SessionExists("nqn.sub"))
 		assert.Equal(t, []string{"nqn.sub"}, n.disconnects)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 		assert.Equal(t, []nvme.FlushOptions{{IgnoreErrors: true}}, n.flushOpts)
 	})
 
@@ -172,7 +201,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 		err := d.Detach(context.Background(), "pvc-1", state, &models.VolumeDetachSpec{InternalID: "trident_pvc_1"})
 
 		require.NoError(t, err)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 		assert.Equal(t, models.BlockDeviceStack{
 			{ID: "CRYPT-LUKS2-x", Type: models.BlockDeviceCrypt, Name: "luks-trident_pvc_1", Base: "ns-1"},
 		}, state.BlockAttachInfo.Devices)
@@ -189,7 +218,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 		err := d.Detach(context.Background(), "pvc-1", state, &models.VolumeDetachSpec{InternalID: "trident_pvc_1"})
 
 		require.NoError(t, err)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 	})
 
 	t.Run("closes an unrecorded mapper on a live namespace", func(t *testing.T) {
@@ -205,7 +234,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 		err := d.Detach(context.Background(), "pvc-1", state, &models.VolumeDetachSpec{InternalID: "trident_pvc_1"})
 
 		require.NoError(t, err)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 	})
 
 	t.Run("no mapper is looked up without an internal ID", func(t *testing.T) {
@@ -215,7 +244,7 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 
 		require.NoError(t, d.Detach(context.Background(), "pvc-1", legacyState(), &models.VolumeDetachSpec{}))
 
-		assert.Equal(t, []closeCall{{"", false}}, l.closes)
+		assert.Equal(t, []string{""}, l.closes)
 	})
 
 	t.Run("a host read failure fails the detach", func(t *testing.T) {
@@ -233,21 +262,20 @@ func TestDetach_ResolvesLegacyState(t *testing.T) {
 func TestDetach_RechecksSubsystemAfterRemovingOpenMapper(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("a mapper still open at the first check is closed and the subsystem checked again", func(t *testing.T) {
+	t.Run("a mapper still open at phase 4 is closed and the subsystem checked again", func(t *testing.T) {
 		n := &detachNVMe{}
 		l := &detachLUKS{
-			mapper:       luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
-			softCloseErr: context.DeadlineExceeded,
+			mapper: luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
 		}
 		d := newDriver(withNVMe(n), withLUKS(l), withFilesystem(detachFS{}))
 
 		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
 
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}, {"CRYPT-LUKS2-x", true}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 		assert.Len(t, n.disconnects, 2, "once before and once after the mapper is removed")
 	})
 
-	t.Run("no open mapper means no second check", func(t *testing.T) {
+	t.Run("no open mapper at phase 4 means no second check", func(t *testing.T) {
 		n := &detachNVMe{}
 		d := newDriver(withNVMe(n), withLUKS(&detachLUKS{}), withFilesystem(detachFS{}))
 
@@ -256,11 +284,11 @@ func TestDetach_RechecksSubsystemAfterRemovingOpenMapper(t *testing.T) {
 		assert.Len(t, n.disconnects, 1)
 	})
 
-	t.Run("a mapper that cannot be closed means no second check", func(t *testing.T) {
+	t.Run("a mapper that cannot be closed at phase 4 means no second check", func(t *testing.T) {
 		n := &detachNVMe{}
 		l := &detachLUKS{
-			mapper:   luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
-			closeErr: context.DeadlineExceeded,
+			mapper:        luks.NewDeviceForTest("dm-0", "luks-trident_pvc_1", "CRYPT-LUKS2-x"),
+			finalCloseErr: context.DeadlineExceeded,
 		}
 		d := newDriver(withNVMe(n), withLUKS(l), withFilesystem(detachFS{}))
 
@@ -275,45 +303,125 @@ func TestDetach_ForceStillWaitsForLUKSClose(t *testing.T) {
 	d := newDriver(withNVMe(n), withLUKS(l), withFilesystem(detachFS{}))
 
 	require.NoError(t, d.Detach(context.Background(), "pvc-1", detachState(), &models.VolumeDetachSpec{Force: true}))
-	assert.Equal(t, closeCall{"CRYPT-LUKS2-x", false}, l.closes[0])
+	assert.Equal(t, "CRYPT-LUKS2-x", l.closes[0])
 	assert.Equal(t, []nvme.FlushOptions{{Force: true}}, n.flushOpts)
+}
+
+func TestDetach_FlushFailure(t *testing.T) {
+	ctx := context.Background()
+	flushErr := nvme.NewFlushError("io error", nil)
+	n := &detachNVMe{flushErr: flushErr}
+	d := newDriver(withNVMe(n), withLUKS(&detachLUKS{}), withFilesystem(detachFS{}))
+
+	err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
+	assert.ErrorIs(t, err, flushErr)
+	assert.Empty(t, n.disconnects)
 }
 
 func TestDetach_FlushFailureWindow(t *testing.T) {
 	ctx := context.Background()
-	n := &detachNVMe{flushErr: nvme.NewFlushError("io error", nil)}
-	d := newDriver(withNVMe(n), withLUKS(&detachLUKS{}), withFilesystem(detachFS{}))
+	flushErr := nvme.NewFlushError("io error", nil)
+	newRig := func(err error) (*detachNVMe, *Driver) {
+		n := &detachNVMe{flushErr: err}
+		return n, newDriver(withNVMe(n), withLUKS(&detachLUKS{}), withFilesystem(detachFS{}))
+	}
 
-	err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
-	assert.EqualError(t, err, "failed to flush NVMe device; io error")
-	require.Contains(t, d.nvmeFlushFailedAt, "ns-1", "the first failure starts the window")
-	assert.Empty(t, n.disconnects)
+	t.Run("first failure starts the window and later failures keep it", func(t *testing.T) {
+		_, d := newRig(flushErr)
+		require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), flushErr)
+		first, ok := d.flushFailedAt["ns-1"]
+		require.True(t, ok)
+		require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), flushErr)
+		assert.Equal(t, first, d.flushFailedAt["ns-1"])
+	})
 
-	d.nvmeFlushFailedAt["ns-1"] = time.Now().Add(-flushMaxWait - time.Second)
-	require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}),
-		"past the window the detach goes on")
-	assert.NotContains(t, d.nvmeFlushFailedAt, "ns-1")
-	assert.Len(t, n.disconnects, 1)
+	t.Run("expired window continues and clears the window", func(t *testing.T) {
+		n, d := newRig(flushErr)
+		d.flushFailedAt["ns-1"] = time.Now().Add(-flushMaxWait - time.Second)
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+		assert.NotEmpty(t, n.disconnects)
+		assert.NotContains(t, d.flushFailedAt, "ns-1")
+	})
+
+	t.Run("a successful flush clears the window", func(t *testing.T) {
+		_, d := newRig(nil)
+		d.flushFailedAt["ns-1"] = time.Now()
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+		assert.NotContains(t, d.flushFailedAt, "ns-1")
+	})
+
+	t.Run("errors other than a flush error do not start the window", func(t *testing.T) {
+		for _, err := range []error{errors.New("injected"), context.DeadlineExceeded} {
+			_, d := newRig(err)
+			require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), err)
+			assert.NotContains(t, d.flushFailedAt, "ns-1")
+		}
+	})
 }
 
 func TestDetach_LUKSCloseFailureWindow(t *testing.T) {
 	ctx := context.Background()
 	closeErr := errors.New("busy")
+
+	t.Run("first failure starts the window and later failures keep it", func(t *testing.T) {
+		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(&detachLUKS{stackCloseErr: closeErr}), withFilesystem(detachFS{}))
+		require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), closeErr)
+		first, ok := d.luksCloseFailedAt["pvc-1"]
+		require.True(t, ok)
+		require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), closeErr)
+		assert.Equal(t, first, d.luksCloseFailedAt["pvc-1"])
+	})
+
+	t.Run("expired window continues and the final close clears it", func(t *testing.T) {
+		n := &detachNVMe{}
+		d := newDriver(withNVMe(n), withLUKS(&detachLUKS{stackCloseErr: closeErr}), withFilesystem(detachFS{}))
+		d.luksCloseFailedAt["pvc-1"] = time.Now().Add(-luksCloseMaxWait - time.Second)
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+		assert.NotEmpty(t, n.flushOpts)
+		assert.NotContains(t, d.luksCloseFailedAt, "pvc-1")
+	})
+
+	t.Run("a failed final close still clears the window", func(t *testing.T) {
+		l := &detachLUKS{closeErr: closeErr}
+		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
+		d.luksCloseFailedAt["pvc-1"] = time.Now().Add(-luksCloseMaxWait - time.Second)
+
+		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
+		assert.NotContains(t, d.luksCloseFailedAt, "pvc-1")
+	})
+
+	t.Run("a lease error on the final close keeps the window", func(t *testing.T) {
+		l := &detachLUKS{stackCloseErr: closeErr, finalCloseErr: distlock.ErrLockDeleteFailed}
+		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
+		d.luksCloseFailedAt["pvc-1"] = time.Now().Add(-luksCloseMaxWait - time.Second)
+
+		require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), distlock.ErrLockDeleteFailed)
+		assert.Contains(t, d.luksCloseFailedAt, "pvc-1")
+	})
+
+	t.Run("context and lease errors do not start the window", func(t *testing.T) {
+		for _, err := range []error{
+			context.DeadlineExceeded, context.Canceled, distlock.ErrLockAcquireConflict, distlock.ErrLockDeleteFailed,
+		} {
+			d := newDriver(withNVMe(&detachNVMe{}), withLUKS(&detachLUKS{stackCloseErr: err}), withFilesystem(detachFS{}))
+			require.ErrorIs(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}), err)
+			assert.NotContains(t, d.luksCloseFailedAt, "pvc-1")
+		}
+	})
+}
+
+func TestDetach_LUKSCloseFailure(t *testing.T) {
+	ctx := context.Background()
+	closeErr := errors.New("busy")
 	n := &detachNVMe{}
-	// softCloseErr fails only the first close; the deferred forced close succeeds, as EnsureClose
-	// does under force for a busy mapper.
-	d := newDriver(withNVMe(n), withLUKS(&detachLUKS{softCloseErr: closeErr}), withFilesystem(detachFS{}))
+	d := newDriver(withNVMe(n), withLUKS(&detachLUKS{stackCloseErr: closeErr}), withFilesystem(detachFS{}))
 
 	err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 	assert.Same(t, closeErr, err)
-	require.Contains(t, d.luksCloseFailedAt, "pvc-1", "the first failure starts the window")
 	assert.Empty(t, n.flushOpts)
-
-	d.luksCloseFailedAt["pvc-1"] = time.Now().Add(-luksCloseMaxWait - time.Second)
-	require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}),
-		"past the window the detach goes on")
-	assert.Len(t, n.flushOpts, 1)
-	assert.NotContains(t, d.luksCloseFailedAt, "pvc-1", "a finished detach clears the window")
 }
 
 type expandMountFS struct {
@@ -351,7 +459,7 @@ func TestDetach_RemovesExpandMount(t *testing.T) {
 }
 
 func TestRemoveMapper(t *testing.T) {
-	t.Run("force closes the crypt layer", func(t *testing.T) {
+	t.Run("closes the crypt layer", func(t *testing.T) {
 		l := &detachLUKS{}
 		d := newDriver(withLUKS(l))
 
@@ -359,7 +467,7 @@ func TestRemoveMapper(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.False(t, closed)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", true}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x"}, l.closes)
 	})
 
 	t.Run("no crypt layer", func(t *testing.T) {
@@ -391,7 +499,7 @@ func TestRemoveMapper(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("a critical-section failure fails the detach", func(t *testing.T) {
+	t.Run("a critical-section failure is returned", func(t *testing.T) {
 		csErr := fmt.Errorf("%w: %w", distlock.ErrCriticalSectionFailed, errors.New("cryptsetup failed"))
 		d := newDriver(withLUKS(&detachLUKS{closeErr: csErr}))
 
@@ -429,10 +537,9 @@ func TestDetach_LeaseErrorOnFirstCloseFailsDetach(t *testing.T) {
 			err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 
 			assert.ErrorIs(t, err, tc.leaseErr)
-			assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+			assert.Equal(t, []string{"CRYPT-LUKS2-x"}, l.closes)
 			assert.Empty(t, n.flushOpts)
 			assert.Empty(t, n.disconnects)
-			assert.Empty(t, d.luksCloseFailedAt)
 		})
 	}
 }
@@ -440,7 +547,7 @@ func TestDetach_LeaseErrorOnFirstCloseFailsDetach(t *testing.T) {
 // Both LUKS closes in a detach carry the volume's access mode, so the LUKS service locks only shared volumes.
 func TestDetach_PassesAccessModeToLUKSClose(t *testing.T) {
 	ctx := context.Background()
-	n, l := &detachNVMe{}, &detachLUKS{softCloseErr: context.DeadlineExceeded}
+	n, l := &detachNVMe{}, &detachLUKS{}
 	d := newDriver(withNVMe(n), withLUKS(l), withFilesystem(detachFS{}))
 	d.Store(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
 	state := detachState()
@@ -453,49 +560,44 @@ func TestDetach_PassesAccessModeToLUKSClose(t *testing.T) {
 	assert.Equal(t, luks.VolumeInfo{Name: "pvc-1", UUID: "trident_pvc_1", Access: config.ReadWriteMany}, l.vols[1])
 }
 
-// The close window is keyed by volume, so volumes with no resolved crypt layer do not share one entry and a
-// successful detach clears only its own.
-func TestDetach_CloseWindowIsPerVolume(t *testing.T) {
+func TestDetach_EmptyCryptUUIDStillFailsSoftClose(t *testing.T) {
 	ctx := context.Background()
+	closeErr := errors.New("busy")
 	noCrypt := func() *models.VolumeAttachState {
 		state := detachState()
 		state.BlockAttachInfo.Devices = state.BlockAttachInfo.Devices[:1]
 		return state
 	}
-	newVolumeDriver := func(l *detachLUKS) *Driver {
+
+	t.Run("IsLUKS without crypt UUID fails soft close", func(t *testing.T) {
 		n := &detachNVMe{deviceErr: tridenterrors.NotFoundError("gone")}
-		d := newDriver(withNVMe(n), withLUKS(l), withFilesystem(detachFS{}))
+		d := newDriver(withNVMe(n), withLUKS(&detachLUKS{closeErr: closeErr}), withFilesystem(detachFS{}))
 		d.Store(ctx, "pvc-1", trackingInfo("nqn.sub", "ns-1", "1.1.1.1"))
-		return d
-	}
 
-	t.Run("a failure starts the window for its own volume only", func(t *testing.T) {
-		d := newVolumeDriver(&detachLUKS{closeErr: errors.New("busy")})
-
-		require.Error(t, d.Detach(ctx, "pvc-1", noCrypt(), &models.VolumeDetachSpec{}))
-
-		assert.Contains(t, d.luksCloseFailedAt, "pvc-1")
-		assert.NotContains(t, d.luksCloseFailedAt, "")
+		err := d.Detach(ctx, "pvc-1", noCrypt(), &models.VolumeDetachSpec{})
+		assert.Same(t, closeErr, err)
+		assert.Empty(t, n.flushOpts)
 	})
 
-	t.Run("a successful detach clears its window and leaves another volume's", func(t *testing.T) {
-		d := newVolumeDriver(&detachLUKS{})
-		d.luksCloseFailedAt["pvc-1"] = time.Now()
-		d.luksCloseFailedAt["pvc-2"] = time.Now()
+	t.Run("crypt layer with empty ID fails soft close", func(t *testing.T) {
+		state := detachState()
+		state.BlockAttachInfo.Devices = models.BlockDeviceStack{
+			{ID: "ns-1", Type: models.BlockDeviceDisk},
+			{ID: "", Type: models.BlockDeviceCrypt, Base: "ns-1"},
+		}
+		n := &detachNVMe{deviceErr: tridenterrors.NotFoundError("gone")}
+		d := newDriver(withNVMe(n), withLUKS(&detachLUKS{closeErr: closeErr}), withFilesystem(detachFS{}))
 
-		require.NoError(t, d.Detach(ctx, "pvc-1", noCrypt(), &models.VolumeDetachSpec{}))
-
-		assert.NotContains(t, d.luksCloseFailedAt, "pvc-1")
-		assert.Contains(t, d.luksCloseFailedAt, "pvc-2")
+		err := d.Detach(ctx, "pvc-1", state, &models.VolumeDetachSpec{})
+		assert.Same(t, closeErr, err)
+		assert.Empty(t, n.flushOpts)
 	})
 }
 
-// A normal detach closes the mapper once. The deferred second close, which would resolve the mapper and touch the
-// lease again, runs only when the first close was deferred past the wait.
-func TestDetach_ClosesMapperOnceUnlessDeferred(t *testing.T) {
+func TestDetach_ClosesMapperTwice(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("a mapper that closed is not closed again", func(t *testing.T) {
+	t.Run("successful close is followed by a phase-4 close", func(t *testing.T) {
 		l := &detachLUKS{}
 		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
 		state := detachState()
@@ -503,47 +605,36 @@ func TestDetach_ClosesMapperOnceUnlessDeferred(t *testing.T) {
 
 		require.NoError(t, d.Detach(ctx, "pvc-1", state, &models.VolumeDetachSpec{}))
 
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 	})
 
-	t.Run("a close that fails inside the wait fails the detach before any second close", func(t *testing.T) {
+	t.Run("a close failure fails the detach before the phase-4 close", func(t *testing.T) {
 		l := &detachLUKS{closeErr: errors.New("busy")}
 		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
 
 		require.Error(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
 
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x"}, l.closes)
 	})
 
-	t.Run("a close deferred past the wait is forced once more, which releases the lease", func(t *testing.T) {
-		l := &detachLUKS{softCloseErr: errors.New("busy")}
-		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
-		d.luksCloseFailedAt["pvc-1"] = time.Now().Add(-luksCloseMaxWait - time.Second)
-
-		require.NoError(t, d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{}))
-
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}, {"CRYPT-LUKS2-x", true}}, l.closes)
-		assert.NotContains(t, d.luksCloseFailedAt, "pvc-1")
-	})
-
-	t.Run("a deferred close whose lease cannot be deleted fails the detach", func(t *testing.T) {
-		l := &detachLUKS{softCloseErr: context.DeadlineExceeded, closeErr: errLeaseDeleteFailed}
+	t.Run("phase-4 close whose lease cannot be deleted fails the detach", func(t *testing.T) {
+		l := &detachLUKS{finalCloseErr: errLeaseDeleteFailed}
 		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
 
 		err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 
 		assert.ErrorIs(t, err, distlock.ErrLockDeleteFailed)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}, {"CRYPT-LUKS2-x", true}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 	})
 
-	t.Run("a deferred close whose critical section fails fails the detach", func(t *testing.T) {
+	t.Run("phase-4 close whose critical section fails fails detach", func(t *testing.T) {
 		csErr := fmt.Errorf("%w: %w", distlock.ErrCriticalSectionFailed, errors.New("cryptsetup failed"))
-		l := &detachLUKS{softCloseErr: context.DeadlineExceeded, closeErr: csErr}
+		l := &detachLUKS{finalCloseErr: csErr}
 		d := newDriver(withNVMe(&detachNVMe{}), withLUKS(l), withFilesystem(detachFS{}))
 
 		err := d.Detach(ctx, "pvc-1", detachState(), &models.VolumeDetachSpec{})
 
 		assert.ErrorIs(t, err, distlock.ErrCriticalSectionFailed)
-		assert.Equal(t, []closeCall{{"CRYPT-LUKS2-x", false}, {"CRYPT-LUKS2-x", true}}, l.closes)
+		assert.Equal(t, []string{"CRYPT-LUKS2-x", "CRYPT-LUKS2-x"}, l.closes)
 	})
 }

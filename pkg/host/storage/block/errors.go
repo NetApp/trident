@@ -1,6 +1,6 @@
 // Copyright 2026 NetApp, Inc. All Rights Reserved.
 
-package nvme
+package block
 
 import (
 	"errors"
@@ -17,7 +17,9 @@ type LUKSPassphraseError struct {
 
 // NewLUKSPassphraseError wraps err as a *LUKSPassphraseError, for callers that fake the Driver, such as the
 // core's tests.
-func NewLUKSPassphraseError(err error) *LUKSPassphraseError { return &LUKSPassphraseError{err: err} }
+func NewLUKSPassphraseError(err error) *LUKSPassphraseError {
+	return &LUKSPassphraseError{err: err}
+}
 
 func (e *LUKSPassphraseError) Error() string { return e.err.Error() }
 func (e *LUKSPassphraseError) Unwrap() error { return e.err }
@@ -28,8 +30,8 @@ func IsLUKSPassphraseError(err error) bool {
 	return errors.As(err, &target)
 }
 
-// isLeaseError reports whether err is a failure to acquire or release the volume's LUKS lease, as opposed to a
+// IsLUKSLockError reports whether err is a failure to acquire or release the volume's LUKS lease, as opposed to a
 // failure of the LUKS operation run under it.
-func isLeaseError(err error) bool {
+func IsLUKSLockError(err error) bool {
 	return errors.Is(err, distlock.ErrLockAcquireConflict) || errors.Is(err, distlock.ErrLockDeleteFailed)
 }

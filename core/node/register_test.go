@@ -102,6 +102,7 @@ func TestBuildNodeInfo_UsesRediscoveredIPAddresses(t *testing.T) {
 	mocks.OsUtils.EXPECT().GetHostSystemInfo(gomock.Any()).Return(&models.HostSystem{}, nil).AnyTimes()
 	mocks.OsUtils.EXPECT().NFSActiveOnHost(gomock.Any()).Return(true, nil).AnyTimes()
 	mocks.ISCSI.EXPECT().ISCSIActiveOnHost(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	mocks.FCPDriver.EXPECT().Register(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	mocks.NVMeHost.preChecks = func(context.Context) error { return storage.ErrTransportNotLoaded }
 	gomock.InOrder(
 		mocks.OsUtils.EXPECT().GetIPAddresses(gomock.Any()).Return(nil, errors.New("interrupted")),
@@ -361,6 +362,7 @@ func TestBuildNodeInfoReusesHostOS(t *testing.T) {
 	mocks.ISCSI.EXPECT().ISCSIActiveOnHost(gomock.Any(), models.HostSystem{OS: ubuntu}).Return(true, nil).Times(2)
 	mocks.OsUtils.EXPECT().GetIPAddresses(gomock.Any()).Return([]string{"192.0.2.10"}, nil).AnyTimes()
 	mocks.OsUtils.EXPECT().NFSActiveOnHost(gomock.Any()).Return(false, nil).AnyTimes()
+	mocks.FCPDriver.EXPECT().Register(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	mocks.NVMeHost.preChecks = func(context.Context) error { return storage.ErrTransportNotLoaded }
 
 	node, _ := core.buildNodeInfo(ctx, false)
@@ -506,6 +508,7 @@ func TestBuildNodeInfo_DiscoveryProblemsAreReportedNotFatal(t *testing.T) {
 			mocks.OsUtils.EXPECT().GetIPAddresses(ctx).Return(tt.ips, tt.ipErr).Times(1)
 			mocks.OsUtils.EXPECT().NFSActiveOnHost(ctx).Return(false, nil).Times(1)
 			mocks.ISCSI.EXPECT().ISCSIActiveOnHost(ctx, models.HostSystem{}).Return(false, tt.iscsiErr).Times(1)
+			mocks.FCPDriver.EXPECT().Register(ctx, gomock.Any()).Return(nil).Times(1)
 			mocks.NVMeHost.preChecks = func(context.Context) error {
 				if tt.nvmeActive {
 					return nil

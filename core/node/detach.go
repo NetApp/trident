@@ -18,7 +18,6 @@ import (
 	"github.com/netapp/trident/pkg/convert"
 	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/pkg/locks/distlock"
-	"github.com/netapp/trident/utils"
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/devices/luks"
 	"github.com/netapp/trident/utils/errors"
@@ -27,7 +26,6 @@ import (
 )
 
 const (
-	fcpNodeUnstageMaxDuration   = 15 * time.Second
 	iSCSINodeUnstageMaxDuration = 15 * time.Second
 
 	// removeMultipathDeviceMappingRetries/Delay bound how long we retry tearing down
@@ -37,7 +35,6 @@ const (
 )
 
 var (
-	fcpUtils   = utils.FcpUtils
 	iscsiUtils = iscsi.IscsiUtils
 
 	duringIscsiLogout = fiji.Register("duringIscsiLogout", "node_core")
@@ -125,7 +122,11 @@ func (c *Core) detach(ctx context.Context, volumeID string, force bool) error {
 	case SMB:
 		return c.detachSMBVolume(ctx, volumeID, trackingInfo)
 	case FCP:
-		return c.detachFCPVolumeRetry(ctx, volumeID, publishInfo, force)
+		spec := &models.VolumeDetachSpec{Force: force, IgnoreFlushErrors: c.unsafeDetach, InternalID: publishInfo.InternalID}
+		if err = c.fcpDriver.Detach(ctx, volumeID, trackingInfo.AttachState(), spec); err != nil {
+			return orchestratorError(err)
+		}
+		return c.nodeHelper.DeleteTrackingInfo(ctx, volumeID)
 	case ISCSI:
 		locker, err := c.nodeHelper.LockFor(ctx, volumeID, publishInfo)
 		if err != nil {
@@ -133,9 +134,7 @@ func (c *Core) detach(ctx context.Context, volumeID string, force bool) error {
 		}
 		return c.detachISCSIVolumeRetry(ctx, volumeID, trackingInfo, force, locker)
 	case NVMe:
-		// NVMe stage never mounts at the staging path; the driver only removes a leftover temporary expand mount.
 		spec := &models.VolumeDetachSpec{Force: force, IgnoreFlushErrors: c.unsafeDetach, InternalID: publishInfo.InternalID}
-		// A failed detach keeps the tracking info, so kubelet retries NodeUnstageVolume.
 		if err = c.nvmeDriver.Detach(ctx, volumeID, trackingInfo.AttachState(), spec); err != nil {
 			return orchestratorError(err)
 		}
@@ -188,185 +187,6 @@ func (c *Core) detachSMBVolume(ctx context.Context, volume string, trackingInfo 
 	}
 
 	return err
-}
-
-func (c *Core) detachFCPVolumeRetry(
-	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo, force bool,
-) error {
-	Logc(ctx).Debug(">>>> detachFCPVolumeRetry")
-	defer Logc(ctx).Debug("<<<< detachFCPVolumeRetry")
-
-	// Acquired once here rather than per detachFCPVolume retry attempt below.
-	release, err := c.acquireLimiter(ctx, detachFCPVolumeKey)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	detachFCPVolumeNotify := func(err error, duration time.Duration) {
-		Logc(ctx).WithField("increment", duration).Debug("Failed to unstage the volume, retrying.")
-	}
-
-	detachFCPVolumeAttempt := func() error {
-		return c.detachFCPVolume(ctx, volume, publishInfo, force)
-	}
-
-	detachFCPVolumeBackoff := backoff.NewExponentialBackOff()
-	detachFCPVolumeBackoff.InitialInterval = 1 * time.Second
-	detachFCPVolumeBackoff.Multiplier = 1.414 // approx sqrt(2)
-	detachFCPVolumeBackoff.RandomizationFactor = 0.1
-	detachFCPVolumeBackoff.MaxElapsedTime = fcpNodeUnstageMaxDuration
-
-	if err := backoff.RetryNotify(detachFCPVolumeAttempt, detachFCPVolumeBackoff, detachFCPVolumeNotify); err != nil {
-		Logc(ctx).Error("failed to unstage volume")
-		return err
-	}
-	return nil
-}
-
-func (c *Core) detachFCPVolume(
-	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo, force bool,
-) error {
-	hostSessionMap := fcpUtils.GetFCPHostSessionMapForTarget(ctx, publishInfo.FCTargetWWNN)
-	paths := fcpUtils.GetSysfsBlockDirsForLUN(int(publishInfo.FCPLunNumber), hostSessionMap)
-	deviceNames, err := fcpUtils.GetDevicesForLUN(paths)
-	if err != nil {
-		return fmt.Errorf("could not get devices for LUN: %v", err)
-	}
-	if len(deviceNames) == 0 {
-		// If we are in this block it likely means we have errored or had a pod restart
-		// before the tracking file has been removed. We need to ensure the device was removed and remove the
-		// tracking file, without going through the rest of the detach process.
-		if convert.ToBool(publishInfo.LUKSEncryption) {
-			var luksMapperPath string
-			fields := LogFields{"device": publishInfo.DevicePath}
-			// Set device path to dm device to correctly verify legacy volumes.
-			if luks.IsLegacyDevicePath(publishInfo.DevicePath) {
-				luksMapperPath = publishInfo.DevicePath
-				dmPath, dmErr := luks.GetDmDevicePathFromLUKSLegacyPath(ctx, c.cmd, publishInfo.DevicePath)
-				if dmErr != nil {
-					Logc(ctx).WithFields(fields).WithError(dmErr).Warn(
-						"Could not determine dm device path from legacy LUKS device path. " +
-							"Continuing with device removal.")
-				} else {
-					publishInfo.DevicePath = dmPath
-				}
-			} else {
-				luksMapperPath, err = c.dev.GetLUKSDeviceForMultipathDevice(publishInfo.DevicePath)
-				if err != nil {
-					if !errors.IsNotFoundError(err) {
-						Logc(ctx).WithFields(fields).WithError(err).Warn(
-							"Could not determine LUKS device path from multipath device. " +
-								"Continuing with device removal.")
-					}
-					Logc(ctx).WithFields(fields).Info("No LUKS device path found from multipath device.")
-				}
-			}
-			if err = c.dev.EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, luksMapperPath); err != nil {
-				Logc(ctx).WithError(err).Debug("Unable to remove LUKS device. Continuing with tracking file removal.")
-			}
-		}
-		if err = c.dev.RemoveMultipathDeviceMappingWithRetries(ctx, publishInfo.DevicePath,
-			removeMultipathDeviceMappingRetries, removeMultipathDeviceMappingRetryDelay); err != nil {
-			Logc(ctx).Warn("Unable to remove multipath device. Continuing with tracking file removal.")
-		}
-		if err = c.nodeHelper.DeleteTrackingInfo(ctx, volume); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	deviceInfo, err := c.fcp.GetDeviceInfoForLUN(ctx, hostSessionMap, int(publishInfo.FCPLunNumber),
-		publishInfo.FCTargetWWNN, false)
-	if err != nil {
-		return fmt.Errorf("could not get device info: %v", err)
-	}
-	if deviceInfo == nil {
-		Logc(ctx).Debug("Could not find devices, nothing to do.")
-		return nil
-	}
-
-	var luksMapperPath string
-	if convert.ToBool(publishInfo.LUKSEncryption) && deviceInfo.MultipathDevice != "" {
-		fields := LogFields{
-			"luksDevicePath":  publishInfo.DevicePath,
-			"lunID":           publishInfo.FCPLunNumber,
-			"multipathDevice": deviceInfo.MultipathDevice,
-		}
-
-		luksMapperPath, err = c.dev.GetLUKSDeviceForMultipathDevice(deviceInfo.MultipathDevice)
-		if err != nil {
-			if !errors.IsNotFoundError(err) {
-				Logc(ctx).WithFields(fields).WithError(err).Error("Failed to get LUKS device path from multipath device.")
-				return err
-			}
-			Logc(ctx).WithFields(fields).Info("No LUKS device path found from multipath device.")
-		}
-
-		if luksMapperPath != "" {
-			fields["mapperPath"] = luksMapperPath
-			if err = c.dev.EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, luksMapperPath); err != nil {
-				if !errors.IsMaxWaitExceededError(err) {
-					Logc(ctx).WithFields(fields).WithError(err).Error("Failed to close LUKS device.")
-					return err
-				}
-				Logc(ctx).WithFields(fields).WithError(err).
-					Debug("LUKS close wait time exceeded continuing with device removal.")
-			}
-		}
-
-		if luks.IsLegacyDevicePath(publishInfo.DevicePath) {
-			publishInfo.DevicePath = deviceInfo.MultipathDevice
-		}
-	}
-
-	// Delete the device from the host.
-	unmappedMpathDevice, err := c.fcp.PrepareDeviceForRemoval(ctx, deviceInfo, publishInfo, nil, c.unsafeDetach, force)
-	if err != nil {
-		if errors.IsFCPSameLunNumberError(err) {
-			// There is a need to pass all the publish infos this time
-			unmappedMpathDevice, err = c.fcp.PrepareDeviceForRemoval(ctx, deviceInfo, publishInfo,
-				c.readAllTrackingFiles(ctx), c.unsafeDetach, force)
-		}
-		if err != nil && !c.unsafeDetach {
-			return err
-		}
-	}
-
-	stagingTargetPath := publishInfo.GlobalMount
-
-	// Ensure that the temporary mount point created during a filesystem expand operation is removed.
-	if err = c.mount.UmountAndRemoveTemporaryMountPoint(ctx, stagingTargetPath); err != nil {
-		Logc(ctx).WithFields(LogFields{
-			"volumeId":          volume,
-			"stagingTargetPath": stagingTargetPath,
-		}).WithError(err).Errorf("Failed to remove directory in staging target path.")
-		return fmt.Errorf("failed to remove temporary directory in staging target path %s; %w", stagingTargetPath, err)
-	}
-
-	// If the LUKS device still exists, it means the device was unable to be closed prior to removing the block
-	// device. This can happen if the LUN was deleted or offline. It should be removable by this point.
-	// It needs to be removed prior to removing the 'unmappedMpathDevice' device below.
-	if luksMapperPath != "" {
-		if err = c.dev.EnsureLUKSDeviceClosed(ctx, luksMapperPath); err != nil {
-			Logc(ctx).WithFields(LogFields{
-				"devicePath": luksMapperPath,
-			}).WithError(err).Warning("Unable to remove LUKS mapper device.")
-		}
-		devices.LuksCloseDurations.RemoveDurationTracking(luksMapperPath)
-	}
-
-	// If there is multipath device, flush(remove) mappings
-	if err = c.dev.RemoveMultipathDeviceMappingWithRetries(ctx, unmappedMpathDevice,
-		removeMultipathDeviceMappingRetries, removeMultipathDeviceMappingRetryDelay); err != nil {
-		return err
-	}
-
-	if err = c.nodeHelper.DeleteTrackingInfo(ctx, volume); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 func (c *Core) detachISCSIVolumeRetry(

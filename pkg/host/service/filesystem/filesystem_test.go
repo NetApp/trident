@@ -90,6 +90,34 @@ func newFakeAdapter(sizes ...uint64) *fakeAdapter {
 	return &fakeAdapter{mounted: map[string]bool{}, sizes: sizes}
 }
 
+func TestValidateType(t *testing.T) {
+	for _, fsType := range []Type{Raw, Ext3, Ext4, Xfs} {
+		got, err := ValidateType(fsType)
+		require.NoError(t, err, fsType)
+		assert.Equal(t, fsType, got)
+	}
+	got, err := ValidateType("")
+	assert.Equal(t, Type(""), got)
+	assert.EqualError(t, err, "filesystem type is empty")
+	got, err = ValidateType("zfs")
+	assert.Equal(t, Type(""), got)
+	assert.EqualError(t, err, "unsupported filesystem type 'zfs'")
+
+	// Master VerifyFilesystemSupport returns the lowercased type for later Raw/Ext* compares.
+	for _, tc := range []struct {
+		in, want Type
+	}{
+		{"EXT4", Ext4},
+		{"XFS", Xfs},
+		{"RAW", Raw},
+		{"Ext3", Ext3},
+	} {
+		got, err = ValidateType(tc.in)
+		require.NoError(t, err, tc.in)
+		assert.Equal(t, tc.want, got)
+	}
+}
+
 func TestEnsureExpand(t *testing.T) {
 	ctx := context.Background()
 
@@ -128,11 +156,25 @@ func TestEnsureExpand(t *testing.T) {
 		assert.Empty(t, f.calls)
 	})
 
+	t.Run("uppercase RAW is treated as raw", func(t *testing.T) {
+		f := newFakeAdapter()
+		s := New(f)
+
+		before, after, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", "RAW")
+
+		require.NoError(t, err)
+		assert.Zero(t, before)
+		assert.Zero(t, after)
+		assert.Empty(t, f.calls, "must not mount or resize a raw volume")
+	})
+
 	t.Run("rejects missing inputs", func(t *testing.T) {
 		s := New(newFakeAdapter())
 
 		_, _, err := s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", "")
 		assert.ErrorContains(t, err, "filesystem type is empty")
+		_, _, err = s.EnsureExpand(ctx, nvmeSource, testStagingPath, "", "zfs")
+		assert.EqualError(t, err, "unsupported filesystem type 'zfs'; cannot expand filesystem")
 		_, _, err = s.EnsureExpand(ctx, Source{}, testStagingPath, "", Xfs)
 		assert.ErrorContains(t, err, "device path and staging path are required")
 		_, _, err = s.EnsureExpand(ctx, nvmeSource, "", "", Xfs)

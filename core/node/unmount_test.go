@@ -119,6 +119,15 @@ func TestUnmountVolume_DispatchesByProtocol(t *testing.T) {
 
 		assert.NoError(t, core.unmountVolume(context.Background(), "vol1", "/target", NVMe))
 	})
+	t.Run("FCP uses the driver", func(t *testing.T) {
+		core, mocks := newTestCore(t)
+		mocks.OsUtils.EXPECT().IsLikelyDir("/target").Return(true, nil)
+		mocks.FCPDriver.EXPECT().Unmount(gomock.Any(), "vol1", gomock.Any()).Return(nil)
+		mocks.OsUtils.EXPECT().DeleteResourceAtPath(gomock.Any(), "/target").Return(nil)
+		mocks.NodeHelper.EXPECT().RemovePublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+		assert.NoError(t, core.unmountVolume(context.Background(), "vol1", "/target", FCP))
+	})
 	t.Run("other protocols use the generic path", func(t *testing.T) {
 		core, mocks := newTestCore(t)
 		mocks.OsUtils.EXPECT().IsLikelyDir("/target").Return(true, nil)
@@ -126,7 +135,7 @@ func TestUnmountVolume_DispatchesByProtocol(t *testing.T) {
 		mocks.OsUtils.EXPECT().DeleteResourceAtPath(gomock.Any(), "/target").Return(nil)
 		mocks.NodeHelper.EXPECT().RemovePublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
 
-		assert.NoError(t, core.unmountVolume(context.Background(), "vol1", "/target", FCP))
+		assert.NoError(t, core.unmountVolume(context.Background(), "vol1", "/target", ISCSI))
 	})
 }
 

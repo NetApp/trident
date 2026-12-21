@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"strings"
 
 	. "github.com/netapp/trident/logging"
 	"github.com/netapp/trident/pkg/host/adapter/filesystem"
@@ -32,6 +33,20 @@ const (
 	Ext3 = models.FilesystemExt3
 	Xfs  = models.FilesystemXFS
 )
+
+// ValidateType lowercases fsType and returns it when it is a supported filesystem type, matching master
+// VerifyFilesystemSupport. Callers must use the returned value for later Raw/Ext* comparisons.
+func ValidateType(fsType Type) (Type, error) {
+	normalized := Type(strings.ToLower(string(fsType)))
+	switch normalized {
+	case Raw, Ext3, Ext4, Xfs:
+		return normalized, nil
+	case "":
+		return "", fmt.Errorf("filesystem type is empty")
+	default:
+		return "", fmt.Errorf("unsupported filesystem type '%s'", fsType)
+	}
+}
 
 // Source is a file to mount.
 type Source struct {
@@ -188,12 +203,13 @@ func (s *service) EnsureExpand(
 	Logc(ctx).WithFields(fields).Debug(">>>> filesystem.EnsureExpand")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< filesystem.EnsureExpand")
 
+	fsType, err = ValidateType(fsType)
+	if err != nil {
+		return 0, 0, fmt.Errorf("%w; cannot expand filesystem", err)
+	}
 	if fsType == Raw {
 		Logc(ctx).Debug("Raw block volume; skipping filesystem expansion.")
 		return 0, 0, nil
-	}
-	if fsType == "" {
-		return 0, 0, fmt.Errorf("filesystem type is empty; cannot expand filesystem")
 	}
 	if devicePath == "" || stagingPath == "" {
 		return 0, 0, fmt.Errorf("device path and staging path are required for filesystem expansion")

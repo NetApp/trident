@@ -25,12 +25,25 @@ import (
 func (d *Driver) Mount(
 	ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeMountSpec,
 ) error {
+	if volumeID == "" {
+		return errors.New("cannot mount NVMe volume with no volume ID")
+	}
+	if state == nil {
+		return fmt.Errorf("cannot mount NVMe volume %s with no attachment state", volumeID)
+	}
+	if spec == nil {
+		return fmt.Errorf("cannot mount NVMe volume %s with no specification", volumeID)
+	}
 	nqn := state.NVMeSubsystemNQN
 	nsUUID := state.NVMeNamespaceUUID
 	deviceStack := state.Devices
 	targetPath := spec.MountPoint // MountPoint is the publish target path (location in a pod).
 	filesystemType := state.Filesystem
 	mountOptions := spec.MountOptions
+	if targetPath == "" {
+		return fmt.Errorf("target path is required for mounting NVMe volume")
+	}
+
 	fields := LogFields{
 		"volumeID":       volumeID,
 		"subsystem":      nqn,
@@ -41,12 +54,6 @@ func (d *Driver) Mount(
 		"filesystemType": filesystemType,
 	}
 	Logc(ctx).WithFields(fields).Info("Mounting NVMe volume.")
-
-	// Phase 0: Validate.
-	if targetPath == "" {
-		Logc(ctx).WithFields(fields).Error("Cannot mount NVMe volume with unspecified target path.")
-		return fmt.Errorf("target path is required for mounting NVMe volume")
-	}
 
 	release, err := d.acquireLimiter(ctx, mountKey)
 	if err != nil {
@@ -59,6 +66,10 @@ func (d *Driver) Mount(
 	if !d.nvme.HasLivePath(ctx, nqn) {
 		Logc(ctx).WithFields(fields).Warn("NVMe subsystem has no live path; mount may fail.")
 	}
+	if err := d.reconcileDeviceStack(ctx, state, spec.InternalID); err != nil {
+		return err
+	}
+	deviceStack = state.Devices
 
 	// Phase 1: Find the top-most device from the stored namespace identity.
 	// A missing namespace means no healthy path exists. Reject the mount rather than mount a dead device.
@@ -70,7 +81,7 @@ func (d *Driver) Mount(
 		return mountError(filesystemType, "failed to discover NVMe device for namespace %s; %v", nsUUID, err)
 	}
 
-	source, err := d.topDevicePath(ctx, nvmeDev, state, spec.InternalID)
+	source, err := d.resolveMountSource(ctx, nvmeDev, state, spec.InternalID)
 	if err != nil {
 		if errors.IsNotFoundError(err) {
 			return mountError(filesystemType, "LUKS device for namespace %s is not open; refusing to mount", nsUUID)
@@ -83,7 +94,7 @@ func (d *Driver) Mount(
 	// When secrets are set, fail the publish on every EnsurePassphrase error: on RWX a failure under the
 	// lease can leave the Lease on this host.
 	if state.Encryption.IsLUKS() && len(spec.Secrets) > 0 {
-		volInfo := luksVolume(volumeID, spec.InternalID, state.ProvisionerAccessMode)
+		volInfo := luks.MakeVolumeInfo(volumeID, spec.InternalID, state.ProvisionerAccessMode)
 		secInfo := luks.ExtractSecrets(spec.Secrets)
 		if err := d.luks.EnsurePassphrase(ctx, nvmeDev.Path(), volInfo, secInfo); err != nil {
 			Logc(ctx).WithError(err).Error("Failed to ensure current LUKS passphrase.")
@@ -106,13 +117,16 @@ func (d *Driver) Mount(
 	return nil
 }
 
-// topDevicePath returns the device to mount: this volume's LUKS mapper when it is encrypted, otherwise the
+// resolveMountSource returns a mount source: this volume's LUKS mapper when it is encrypted, otherwise the
 // namespace, even if another device sits on top of it. The mapper is found by the dm UUID in the tracked stack,
 // or by the internal-ID mapper name for a tracking file that has no stack.
-func (d *Driver) topDevicePath(
+func (d *Driver) resolveMountSource(
 	ctx context.Context, nvmeDev *nvme.Device, state *models.VolumeAttachState, internalID string,
 ) (filesystem.Source, error) {
 	if !state.Encryption.IsLUKS() {
+		if nvmeDev == nil {
+			return filesystem.Source{}, errors.New("cannot resolve top device path; supplied block device is nil")
+		}
 		return filesystem.Source{Path: nvmeDev.Path(), ID: nvmeDev.SourceID()}, nil
 	}
 
@@ -126,6 +140,7 @@ func (d *Driver) topDevicePath(
 	if err != nil {
 		return filesystem.Source{}, err
 	}
+
 	// The mapper is mounted by its device node (/dev/dm-N), not its /dev/mapper symlink: mountinfo records a raw
 	// bind mount under the resolved node, so only the node lets a retried mount find the existing one.
 	return filesystem.Source{Path: luksDev.Path(), ID: luksDev.SourceID()}, nil

@@ -299,6 +299,13 @@ func TestDriver_heal(t *testing.T) {
 func TestDriver_StartStop(t *testing.T) {
 	ctx := context.Background()
 
+	t.Run("a nil config is rejected", func(t *testing.T) {
+		d := newTestDriver(&fakeNVMe{})
+
+		assert.EqualError(t, d.Start(ctx, nil), "cannot start NVMe self-healing with no configuration")
+		assert.Nil(t, d.stopHeal)
+	})
+
 	t.Run("does not start when the interval is not positive", func(t *testing.T) {
 		d := newTestDriver(&fakeNVMe{})
 
@@ -384,6 +391,15 @@ func TestDriver_Register(t *testing.T) {
 
 	assert.Equal(t, 1, d.sessionStore.GetNamespaceCountForSession(testNQN1))
 	assert.Equal(t, []string{"1.1.1.1"}, d.sessionStore.Info[testNQN1].NVMeTargetIPs)
+}
+
+func TestDriver_StoreInvalidInputs(t *testing.T) {
+	d := newTestDriver(&fakeNVMe{})
+
+	assert.NotPanics(t, func() { d.Store(context.Background(), "vol1", nil) })
+	d.Store(context.Background(), "", trackingInfo(testNQN1, "ns1", "1.1.1.1"))
+
+	assert.Empty(t, d.sessionStore.Info)
 }
 
 func trackingInfo(nqn, nsUUID string, targetIPs ...string) *models.VolumeTrackingInfo {

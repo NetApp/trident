@@ -37,6 +37,7 @@ import (
 	"github.com/netapp/trident/pkg/collection"
 	"github.com/netapp/trident/pkg/convert"
 	hoststorage "github.com/netapp/trident/pkg/host/storage"
+	hostfcp "github.com/netapp/trident/pkg/host/storage/block/fcp"
 	hostnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
 	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/storage"
@@ -50,7 +51,6 @@ import (
 	"github.com/netapp/trident/utils/devices/luks"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/models"
@@ -85,10 +85,10 @@ type ConcurrentTridentOrchestrator struct {
 
 	iscsi iscsi.ISCSI
 	fs    filesystem.Filesystem
-	fcp   fcp.FCP
 	mount mount.Mount
 	osFs  afero.Fs
 	nvme  hoststorage.Protocol
+	fcp   hoststorage.Protocol
 
 	// bgTasks tracks detached goroutines (e.g. the asynchronous volume-publication
 	// sync started during bootstrap) so they can be cancelled and awaited rather
@@ -111,11 +111,6 @@ func NewConcurrentTridentOrchestrator(client persistentstore.Client) (Orchestrat
 		return nil, err
 	}
 
-	fcpClient, err := fcp.New()
-	if err != nil {
-		return nil, err
-	}
-
 	// Initialize global VP sync rate limiter if not already initialized
 	if vpSyncRateLimiter == nil {
 		vpSyncRateLimiter = rate.NewLimiter(vpUpdateRateLimit, vpUpdateBurst)
@@ -124,12 +119,6 @@ func NewConcurrentTridentOrchestrator(client persistentstore.Client) (Orchestrat
 	return &ConcurrentTridentOrchestrator{
 		frontends:                 make(map[string]frontend.Plugin),
 		storeClient:               client,
-		iscsi:                     iscsiClient,
-		fcp:                       fcpClient,
-		mount:                     mountClient,
-		fs:                        filesystem.New(mountClient),
-		osFs:                      afero.NewOsFs(),
-		nvme:                      hostnvme.NewStandalone(config.ContextDocker),
 		bootstrapped:              false,
 		bootstrapError:            errors.NotReadyError(),
 		bootstrapCond:             sync.NewCond(&sync.Mutex{}),
@@ -140,6 +129,12 @@ func NewConcurrentTridentOrchestrator(client persistentstore.Client) (Orchestrat
 		lastNodeRegistrationMutex: &sync.RWMutex{},
 		lastNodeRegistrationTime:  time.Now(),
 		nodeAccessReconcilePeriod: NodeAccessReconcilePeriod,
+		nvme:                      hostnvme.NewStandalone(config.CurrentDriverContext),
+		fcp:                       hostfcp.NewStandalone(config.CurrentDriverContext),
+		iscsi:                     iscsiClient,
+		mount:                     mountClient,
+		fs:                        filesystem.New(mountClient),
+		osFs:                      afero.NewOsFs(),
 	}, nil
 }
 

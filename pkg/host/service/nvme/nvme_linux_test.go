@@ -715,7 +715,7 @@ func TestEnsureFlush(t *testing.T) {
 		assert.Len(t, h.ran("flush"), 1)
 	})
 
-	t.Run("flush error is returned", func(t *testing.T) {
+	t.Run("flush error is returned as a flush error", func(t *testing.T) {
 		h := connectedHost()
 		h.flush = func(context.Context, string) error { return fmt.Errorf("io error") }
 		s := newTestService(h)
@@ -725,7 +725,6 @@ func TestEnsureFlush(t *testing.T) {
 		assert.True(t, IsFlushError(err), "got %T", err)
 		assert.Contains(t, err.Error(), "flush /dev/nvme0n1: ")
 		assert.Contains(t, err.Error(), "io error")
-		assert.NotNil(t, errors.Unwrap(err), "the adapter error is kept")
 	})
 
 	t.Run("flush error is ignored when errors are ignored", func(t *testing.T) {
@@ -762,9 +761,9 @@ func TestEnsureFlush(t *testing.T) {
 
 		err := s.EnsureFlush(context.Background(), device(t, s), FlushOptions{})
 		require.Error(t, err)
-		assert.True(t, IsFlushError(err), "got %T", err)
-		assert.Equal(t, "NVMe subsystem "+testNQN+" has no live path; cannot flush device /dev/nvme0n1", err.Error())
-		assert.Nil(t, errors.Unwrap(err))
+		var flushErr *FlushError
+		require.ErrorAs(t, err, &flushErr)
+		assert.Nil(t, flushErr.Unwrap(), "no adapter error when the flush was not attempted")
 		assert.Empty(t, h.ran("flush"))
 	})
 

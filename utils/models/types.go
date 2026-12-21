@@ -602,6 +602,25 @@ type VolumeAttachSpec struct {
 	Secrets          map[string]string // Secrets are the secrets to use for the volume. e.g. "password", "key", etc.
 }
 
+// NewAttachSpec builds the spec to attach the volume described by publishInfo. internalID names the LUKS mapper,
+// and mountPoint is where the device is globally mounted; it is empty when the volume is only formatted.
+func NewAttachSpec(
+	publishInfo *VolumePublishInfo, internalID, mountPoint string, secrets map[string]string,
+) *VolumeAttachSpec {
+	spec := &VolumeAttachSpec{
+		VolumeAccessInfo: publishInfo.VolumeAccessInfo,
+		InternalID:       internalID,
+		MountPoint:       mountPoint,
+		Filesystem:       publishInfo.FilesystemType,
+		VolumeMode:       publishInfo.VolumeMode,
+		Secrets:          secrets,
+	}
+	if publishInfo.UseLUKS() {
+		spec.Encryption = EncryptionLUKS
+	}
+	return spec
+}
+
 // VolumeDetachSpec is a runtime currency from frontends to detach an attached volume.
 //
 // It should not be persisted.

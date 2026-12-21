@@ -467,6 +467,7 @@ func TestReadAllTrackingFiles(t *testing.T) {
 func TestOrchestratorError(t *testing.T) {
 	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
 	deleteFailed := fmt.Errorf("%w: lease vol-1", distlock.ErrLockDeleteFailed)
+	critical := fmt.Errorf("%w: %w", distlock.ErrCriticalSectionFailed, stderrors.New("cryptsetup failed"))
 	other := stderrors.New("cryptsetup failed")
 
 	err := orchestratorError(conflict)
@@ -477,6 +478,27 @@ func TestOrchestratorError(t *testing.T) {
 	assert.True(t, errors.IsInternalError(err))
 	assert.ErrorIs(t, err, distlock.ErrLockDeleteFailed)
 
+	err = orchestratorError(critical)
+	assert.False(t, errors.IsVolumeStateError(err), "CS failures pass through like master")
+	assert.ErrorIs(t, err, distlock.ErrCriticalSectionFailed)
+	assert.Same(t, critical, err)
+
+	passphrase := fmt.Errorf("%w: %w", distlock.ErrCriticalSectionFailed,
+		errors.IncorrectLUKSPassphraseError("wrong passphrase"))
+	err = orchestratorError(passphrase)
+	assert.True(t, errors.IsIncorrectLUKSPassphraseError(err))
+	assert.False(t, errors.IsVolumeStateError(err))
+
 	assert.Same(t, other, orchestratorError(other))
 	assert.NoError(t, orchestratorError(nil))
+
+	critical = fmt.Errorf("%w: %w", distlock.ErrCriticalSectionFailed, stderrors.New("cryptsetup failed"))
+	conflict = fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	err = orchestratorError(critical)
+	assert.False(t, errors.IsInternalError(err), "CS failures pass through like master")
+	assert.ErrorIs(t, err, distlock.ErrCriticalSectionFailed)
+
+	err = orchestratorError(conflict)
+	assert.True(t, errors.IsVolumeStateError(err))
+	assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
 }

@@ -24,7 +24,6 @@ import (
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/errors"
 	execCmd "github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/mount"
@@ -48,7 +47,6 @@ type StorageProtocolClients struct {
 	ISCSI   iscsi.ISCSI
 	Mount   mount.Mount
 	FS      filesystem.Filesystem
-	FCP     fcp.FCP
 	Devices devices.Devices
 	Command execCmd.Command
 	OsUtils osutils.Utils

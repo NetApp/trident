@@ -254,6 +254,8 @@ func orchestratorError(lockErr error) error {
 	case errors.Is(lockErr, distlock.ErrLockDeleteFailed):
 		return fmt.Errorf("%w: %w", errors.InternalError("lock could not be deleted"), lockErr)
 	default:
+		// Critical-section failures (and any other typed inner error) pass through unchanged,
+		// matching master: e.g. bad passphrase stays InvalidArgument, not Aborted.
 		return lockErr
 	}
 }

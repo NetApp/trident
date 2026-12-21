@@ -16,7 +16,6 @@ import (
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	legacyiscsi "github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/limiter"
@@ -114,7 +113,6 @@ type Core struct {
 	stopNodePublicationLoop chan bool
 
 	// Host protocol utils
-	fcp     fcp.FCP
 	cmd     exec.Command
 	dev     devices.Devices
 	iscsi   legacyiscsi.ISCSI
@@ -122,100 +120,32 @@ type Core struct {
 	mount   mount.Mount
 	osutils osutils.Utils
 
-	// nvmeDriver is the NVMe host storage protocol. It is required.
+	// Host storage.Protocol drivers
 	nvmeDriver storage.Protocol
+	fcpDriver  storage.Protocol
 }
 
 type Option func(*Core)
 
-func WithFCP(f fcp.FCP) Option {
-	return func(core *Core) {
-		core.fcp = f
-	}
+func WithLegacyISCSI(i legacyiscsi.ISCSI) Option     { return func(c *Core) { c.iscsi = i } }
+func WithCommand(cmd exec.Command) Option            { return func(c *Core) { c.cmd = cmd } }
+func WithDevices(d devices.Devices) Option           { return func(c *Core) { c.dev = d } }
+func WithFilesystem(f filesystem.Filesystem) Option  { return func(c *Core) { c.fs = f } }
+func WithMount(m mount.Mount) Option                 { return func(c *Core) { c.mount = m } }
+func WithOsUtils(o osutils.Utils) Option             { return func(c *Core) { c.osutils = o } }
+func WithNodeHelper(h nodehelpers.NodeHelper) Option { return func(c *Core) { c.nodeHelper = h } }
+func WithHostName(hostName string) Option            { return func(c *Core) { c.hostName = hostName } }
+func WithUnsafeDetach(unsafe bool) Option            { return func(c *Core) { c.unsafeDetach = unsafe } }
+func WithAESKey(aesKey []byte) Option                { return func(c *Core) { c.aesKey = aesKey } }
+func WithController(ctrl Controller) Option          { return func(c *Core) { c.controller = ctrl } }
+func WithNVMeSelfHealingInterval(i time.Duration) Option {
+	return func(c *Core) { c.nvmeSelfHealingInterval = i }
 }
-
-func WithLegacyISCSI(i legacyiscsi.ISCSI) Option {
-	return func(core *Core) {
-		core.iscsi = i
-	}
+func WithISCSISelfHealingInterval(i time.Duration) Option {
+	return func(c *Core) { c.iSCSISelfHealingInterval = i }
 }
-
-func WithCommand(cmd exec.Command) Option {
-	return func(core *Core) {
-		core.cmd = cmd
-	}
-}
-
-func WithDevices(d devices.Devices) Option {
-	return func(core *Core) {
-		core.dev = d
-	}
-}
-
-func WithFilesystem(f filesystem.Filesystem) Option {
-	return func(core *Core) {
-		core.fs = f
-	}
-}
-
-func WithMount(m mount.Mount) Option {
-	return func(core *Core) {
-		core.mount = m
-	}
-}
-
-func WithOsUtils(o osutils.Utils) Option {
-	return func(core *Core) {
-		core.osutils = o
-	}
-}
-
-func WithNodeHelper(h nodehelpers.NodeHelper) Option {
-	return func(core *Core) {
-		core.nodeHelper = h
-	}
-}
-
-func WithHostName(hostName string) Option {
-	return func(core *Core) {
-		core.hostName = hostName
-	}
-}
-
-func WithUnsafeDetach(unsafe bool) Option {
-	return func(core *Core) {
-		core.unsafeDetach = unsafe
-	}
-}
-
-func WithAESKey(aesKey []byte) Option {
-	return func(core *Core) {
-		core.aesKey = aesKey
-	}
-}
-
-func WithNVMeSelfHealingInterval(interval time.Duration) Option {
-	return func(core *Core) {
-		core.nvmeSelfHealingInterval = interval
-	}
-}
-
-func WithISCSISelfHealingInterval(interval time.Duration) Option {
-	return func(core *Core) {
-		core.iSCSISelfHealingInterval = interval
-	}
-}
-
-func WithISCSISelfHealingWaitTime(wait time.Duration) Option {
-	return func(core *Core) {
-		core.iSCSISelfHealingWaitTime = wait
-	}
-}
-
-func WithController(controller Controller) Option {
-	return func(core *Core) {
-		core.controller = controller
-	}
+func WithISCSISelfHealingWaitTime(d time.Duration) Option {
+	return func(c *Core) { c.iSCSISelfHealingWaitTime = d }
 }
 
 // LogSetter aligns the node's local logging with the controller's after registration.
@@ -227,17 +157,8 @@ type LogSetter interface {
 	SetLogLayers(ctx context.Context, layers string) error
 }
 
-func WithLogSetter(applier LogSetter) Option {
-	return func(core *Core) {
-		core.logSettings = applier
-	}
-}
-
-func WithEnableForceDetach(enable bool) Option {
-	return func(core *Core) {
-		core.enableForceDetach = enable
-	}
-}
+func WithLogSetter(a LogSetter) Option    { return func(core *Core) { core.logSettings = a } }
+func WithEnableForceDetach(e bool) Option { return func(core *Core) { core.enableForceDetach = e } }
 
 // SetController finishes wiring the Core's Controller after construction. This exists because
 // the Controller adapter typically wraps a specific frontend's REST client and node registration
@@ -247,13 +168,17 @@ func (c *Core) SetController(controller Controller) {
 	c.controller = controller
 }
 
-// NewCore panics if the NVMe protocol is nil.
-func NewCore(nvmeDriver storage.Protocol, opts ...Option) *Core {
-	if nvmeDriver == nil {
-		panic("failed to construct node core: nil NVMe protocol")
+// NewCore panics if the NVMe or FCP protocol driver is nil.
+func NewCore(nvme storage.Protocol, fcp storage.Protocol, opts ...Option) *Core {
+	switch {
+	case nvme == nil:
+		panic("failed to construct node core: nil NVMe protocol driver")
+	case fcp == nil:
+		panic("failed to construct node core: nil FCP protocol driver")
 	}
 	core := &Core{
-		nvmeDriver:  nvmeDriver,
+		nvmeDriver:  nvme,
+		fcpDriver:   fcp,
 		volumeLocks: locks.NewGCNamedMutex(),
 		readyChan:   make(chan struct{}),
 		readyOnce:   sync.Once{},
@@ -316,9 +241,7 @@ func (c *Core) Activate() error {
 	if c.volumeLocks == nil {
 		c.volumeLocks = locks.NewGCNamedMutex()
 	}
-
 	ctx := context.Background()
-
 	if c.protocolLimiters == nil {
 		if err := c.initializeLimiters(ctx); err != nil {
 			return err
@@ -332,7 +255,6 @@ func (c *Core) Activate() error {
 	c.startSelfHealing(ctx)
 	c.startPublicationReconciliation(ctx)
 	c.startNodeInfoRefresh()
-
 	return nil
 }
 
@@ -341,7 +263,6 @@ func (c *Core) Deactivate() error {
 	c.stopNodeInfoRefresh()
 	c.stopPublicationReconciliation(ctx)
 	c.stopSelfHealing(ctx)
-
 	return nil
 }
 

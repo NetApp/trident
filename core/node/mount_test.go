@@ -177,7 +177,7 @@ func TestMount_DispatchesToProtocol(t *testing.T) {
 			name:     "FCP",
 			protocol: FCP,
 			setup: func(mocks *testMocks) {
-				mocks.Mount.EXPECT().MountDevice(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Eq(false)).Return(nil)
+				mocks.FCPDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(nil)
 				mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 			},
 		},
@@ -400,57 +400,6 @@ func TestMountSMBVolume_AddPublishedPathError_Propagates(t *testing.T) {
 	assert.Contains(t, err.Error(), "write failed")
 }
 
-// TestMountFCPVolume_LUKS_LegacyDevicePath_ErrorsResolvingUnderlyingDevice covers the legacy
-// LUKS device-path branch (luks.NewDeviceFromMappingPath): resolving the underlying device
-// backing a legacy "/dev/mapper/luks-*" path is expected to fail in this unit-test environment
-// (unsupported on darwin/windows; on linux the mocked Command returns an error), and that
-// failure must propagate out of mountFCPVolume without ever reaching mountDeviceAtTargetPath.
-func TestMountFCPVolume_LUKS_LegacyDevicePath_ErrorsResolvingUnderlyingDevice(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-	publishInfo.LUKSEncryption = "true"
-	publishInfo.DevicePath = "/dev/mapper/luks-test-volume"
-
-	// Only exercised on linux; harmless if never called (darwin/windows).
-	mocks.Command.EXPECT().
-		ExecuteWithTimeoutAndInput(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return([]byte{}, errors.New("cryptsetup status failed")).
-		AnyTimes()
-
-	err := core.mountFCPVolume(context.Background(), "vol1", "/target", publishInfo, nil)
-	require.Error(t, err)
-}
-
-func TestMountFCPVolume_LUKS_NonLegacyDevicePath_MountsMappedDevice(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-	publishInfo.LUKSEncryption = "true"
-	publishInfo.InternalID = "pvc-test"
-	// Non-legacy (multipath) device path, and no secrets so ensureLUKSVolumePassphrase
-	// short-circuits before ever touching CheckPassphrase/RotatePassphrase.
-	publishInfo.DevicePath = "/dev/mapper/mpatha"
-
-	expectedMappedPath := "/dev/mapper/luks-pvc-test"
-	mocks.Mount.EXPECT().MountDevice(gomock.Any(), expectedMappedPath, "/target", gomock.Any(), gomock.Eq(false)).Return(nil)
-	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
-
-	err := core.mountFCPVolume(context.Background(), "vol1", "/target", publishInfo, nil)
-	assert.NoError(t, err)
-}
-
-func TestMountFCPVolume_NonLUKS_MountsRawDevicePath(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-	publishInfo.LUKSEncryption = "false"
-	publishInfo.DevicePath = "/dev/sdz"
-
-	mocks.Mount.EXPECT().MountDevice(gomock.Any(), "/dev/sdz", "/target", gomock.Any(), gomock.Eq(false)).Return(nil)
-	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
-
-	err := core.mountFCPVolume(context.Background(), "vol1", "/target", publishInfo, nil)
-	assert.NoError(t, err)
-}
-
 func nvmeMountTrackingInfo() *models.VolumeTrackingInfo {
 	trackingInfo := sampleTrackingInfo(NVMe)
 	trackingInfo.InternalID = "pvc-nvme"
@@ -487,6 +436,42 @@ func TestMountNVMeVolume_LeaseConflictIsRetriable(t *testing.T) {
 	mocks.NVMeDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(conflict)
 
 	err := mountNVMe(core, mocks, trackingInfo, nil)
+	assert.True(t, errors.IsVolumeStateError(err))
+}
+
+func fcpMountTrackingInfo() *models.VolumeTrackingInfo {
+	trackingInfo := sampleTrackingInfo(FCP)
+	trackingInfo.InternalID = "pvc-fcp"
+	trackingInfo.MountOptions = "rw"
+	return trackingInfo
+}
+
+func TestMountFCPVolume_MountsThroughDriverAndTracksPublishedPath(t *testing.T) {
+	core, mocks := newTestCore(t)
+	trackingInfo := fcpMountTrackingInfo()
+	trackingInfo.LUKSEncryption = "true"
+	secrets := map[string]string{"luks-passphrase": "secret"}
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.FCPDriver.EXPECT().Mount(
+		gomock.Any(), "vol1", trackingInfo.AttachState(),
+		&models.VolumeMountSpec{MountPoint: "/target", MountOptions: "rw", InternalID: "pvc-fcp", Secrets: secrets},
+	).Return(nil)
+	mocks.NodeHelper.EXPECT().AddPublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+	err := core.Mount(context.Background(), "vol1", testMountReq("/target", false, secrets))
+	assert.NoError(t, err)
+}
+
+func TestMountFCPVolume_LeaseConflictIsRetriable(t *testing.T) {
+	core, mocks := newTestCore(t)
+	trackingInfo := sampleTrackingInfo(FCP)
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "vol1").Return(trackingInfo, nil)
+	mocks.FCPDriver.EXPECT().Mount(gomock.Any(), "vol1", gomock.Any(), gomock.Any()).Return(conflict)
+
+	err := core.Mount(context.Background(), "vol1", testMountReq("/target", false, nil))
 	assert.True(t, errors.IsVolumeStateError(err))
 }
 
@@ -762,12 +747,6 @@ func TestMountProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T) 
 			name: "SMB", key: mountSMBVolumeKey, protocol: SMB,
 			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
 				return core.mountSMBVolume(ctx, "vol1", "/target", publishInfo)
-			},
-		},
-		{
-			name: "FCP", key: mountFCPVolumeKey, protocol: FCP,
-			mount: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
-				return core.mountFCPVolume(ctx, "vol1", "/target", publishInfo, nil)
 			},
 		},
 		{

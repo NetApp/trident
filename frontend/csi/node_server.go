@@ -24,7 +24,6 @@ import (
 	"github.com/netapp/trident/pkg/convert"
 	"github.com/netapp/trident/pkg/locks"
 	sa "github.com/netapp/trident/storage_attribute"
-	"github.com/netapp/trident/utils"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
@@ -49,7 +48,6 @@ var (
 	topologyLabels     map[string]string
 	topologyLabelsLock sync.RWMutex
 	iscsiUtils         = iscsi.IscsiUtils
-	fcpUtils           = utils.FcpUtils
 
 	// makeTopologyLabelsBackoff supplies the retry policy for topology label lookups. Tests replace it
 	// with a zero-interval policy so retry behavior is asserted by attempt count, not elapsed time.

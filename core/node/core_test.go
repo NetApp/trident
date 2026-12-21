@@ -79,6 +79,7 @@ type fakeNVMeHost struct {
 type testMocks struct {
 	ISCSI      *mock_iscsi.MockISCSI
 	FCP        *mock_fcp.MockFCP
+	FCPDriver  *mock_storage.MockProtocol
 	NVMeDriver *mock_storage.MockProtocol
 	NVMeHost   *fakeNVMeHost
 	Devices    *mock_devices.MockDevices
@@ -98,6 +99,7 @@ func newTestMocks(t *testing.T) *testMocks {
 	mocks := &testMocks{
 		ISCSI:      mock_iscsi.NewMockISCSI(ctrl),
 		FCP:        mock_fcp.NewMockFCP(ctrl),
+		FCPDriver:  mock_storage.NewMockProtocol(ctrl),
 		NVMeDriver: mock_storage.NewMockProtocol(ctrl),
 		NVMeHost:   &fakeNVMeHost{},
 		Devices:    mock_devices.NewMockDevices(ctrl),
@@ -141,6 +143,7 @@ func expectNodeInfoDiscovery(mocks *testMocks) {
 	mocks.OsUtils.EXPECT().GetIPAddresses(gomock.Any()).Return([]string{"192.0.2.10"}, nil).AnyTimes()
 	mocks.OsUtils.EXPECT().NFSActiveOnHost(gomock.Any()).Return(false, nil).AnyTimes()
 	mocks.ISCSI.EXPECT().ISCSIActiveOnHost(gomock.Any(), gomock.Any()).Return(false, nil).AnyTimes()
+	mocks.FCPDriver.EXPECT().Register(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	if mocks.NVMeHost.preChecks == nil {
 		mocks.NVMeHost.preChecks = func(context.Context) error { return storage.ErrTransportNotLoaded }
 	}
@@ -166,7 +169,6 @@ func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testM
 
 	opts := []Option{
 		WithLegacyISCSI(mocks.ISCSI),
-		WithFCP(mocks.FCP),
 		WithDevices(mocks.Devices),
 		WithFilesystem(mocks.Filesystem),
 		WithMount(mocks.Mount),
@@ -178,7 +180,7 @@ func newUnbootstrappedTestCore(t *testing.T, extraOpts ...Option) (*Core, *testM
 	}
 	opts = append(opts, extraOpts...)
 
-	core := NewCore(mocks.NVMeDriver, opts...)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver, opts...)
 	t.Cleanup(core.stopNodeInfoRefresh)
 	return core, mocks
 }
@@ -257,7 +259,7 @@ func sampleTrackingInfo(protocol models.StorageProtocol) *models.VolumeTrackingI
 
 func TestNewCore_Defaults(t *testing.T) {
 	mocks := newTestMocks(t)
-	core := NewCore(mocks.NVMeDriver)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver)
 
 	require.NotNil(t, core)
 	assert.NotNil(t, core.volumeLocks)
@@ -265,37 +267,23 @@ func TestNewCore_Defaults(t *testing.T) {
 	assert.NotNil(t, publishedISCSISessions, "NewCore must initialize the package-level published session maps")
 	assert.NotNil(t, currentISCSISessions)
 	assert.Equal(t, mocks.NVMeDriver, core.nvmeDriver)
+	assert.Equal(t, mocks.FCPDriver, core.fcpDriver)
 }
 
 func TestNewCore_NilNVMeDriverPanics(t *testing.T) {
-	assert.Panics(t, func() { NewCore(nil) })
+	assert.Panics(t, func() { NewCore(nil, newTestMocks(t).FCPDriver) })
+}
+
+func TestNewCore_NilFCPDriverPanics(t *testing.T) {
+	assert.Panics(t, func() { NewCore(newTestMocks(t).NVMeDriver, nil) })
 }
 
 func TestNewCore_OptionsApply(t *testing.T) {
 	mocks := newTestMocks(t)
 
-	core := NewCore(
-		mocks.NVMeDriver,
-		WithLegacyISCSI(mocks.ISCSI),
-		WithFCP(mocks.FCP),
-		WithDevices(mocks.Devices),
-		WithFilesystem(mocks.Filesystem),
-		WithMount(mocks.Mount),
-		WithOsUtils(mocks.OsUtils),
-		WithCommand(mocks.Command),
-		WithNodeHelper(mocks.NodeHelper),
-		WithController(mocks.Controller),
-		WithHostName("my-node"),
-		WithUnsafeDetach(true),
-		WithAESKey([]byte("0123456789abcdef")),
-		WithNVMeSelfHealingInterval(5*time.Second),
-		WithISCSISelfHealingInterval(6*time.Second),
-		WithISCSISelfHealingWaitTime(7*time.Second),
-		WithEnableForceDetach(true),
-	)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver, WithLegacyISCSI(mocks.ISCSI), WithDevices(mocks.Devices), WithFilesystem(mocks.Filesystem), WithMount(mocks.Mount), WithOsUtils(mocks.OsUtils), WithCommand(mocks.Command), WithNodeHelper(mocks.NodeHelper), WithController(mocks.Controller), WithHostName("my-node"), WithUnsafeDetach(true), WithAESKey([]byte("0123456789abcdef")), WithNVMeSelfHealingInterval(5*time.Second), WithISCSISelfHealingInterval(6*time.Second), WithISCSISelfHealingWaitTime(7*time.Second), WithEnableForceDetach(true))
 
 	assert.Equal(t, mocks.ISCSI, core.iscsi)
-	assert.Equal(t, mocks.FCP, core.fcp)
 	assert.Equal(t, mocks.Devices, core.dev)
 	assert.Equal(t, mocks.Filesystem, core.fs)
 	assert.Equal(t, mocks.Mount, core.mount)
@@ -314,7 +302,7 @@ func TestNewCore_OptionsApply(t *testing.T) {
 
 func TestCore_SetController(t *testing.T) {
 	mocks := newTestMocks(t)
-	core := NewCore(mocks.NVMeDriver)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver)
 
 	core.SetController(mocks.Controller)
 
@@ -322,7 +310,8 @@ func TestCore_SetController(t *testing.T) {
 }
 
 func TestCore_GetNameAndVersion(t *testing.T) {
-	core := NewCore(newTestMocks(t).NVMeDriver)
+	mocks := newTestMocks(t)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver)
 
 	assert.Equal(t, "TridentNodeOrchestrator", core.GetName())
 	assert.NotEmpty(t, core.Version())

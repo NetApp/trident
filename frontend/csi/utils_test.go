@@ -13,7 +13,6 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/netapp/trident/config"
-	"github.com/netapp/trident/mocks/mock_utils/mock_fcp"
 	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	sa "github.com/netapp/trident/storage_attribute"
 	"github.com/netapp/trident/utils/errors"
@@ -850,28 +849,9 @@ func TestGetVolumeProtocolFromPublishInfo_NVMeFCPAndConflicts(t *testing.T) {
 	}
 }
 
-// TestPerformProtocolSpecificReconciliation_BlockSANTypes pins that FCP tracking info is reconciled
-// through the FCP utils with their result and error propagated, and that block tracking info with a
-// SAN type other than iSCSI or FCP is treated as not needing reconciliation.
+// TestPerformProtocolSpecificReconciliation_BlockSANTypes pins block SAN reconcile policy:
+// NVMe falls through as not present; FCP is always kept (false-gone would leak the device stack).
 func TestPerformProtocolSpecificReconciliation_BlockSANTypes(t *testing.T) {
-	origFcpUtils := fcpUtils
-	t.Cleanup(func() { fcpUtils = origFcpUtils })
-	mockCtrl := gomock.NewController(t)
-	mockFcpUtils := mock_fcp.NewMockFcpReconcileUtils(mockCtrl)
-	fcpUtils = mockFcpUtils
-
-	fcpTrackInfo := func() *models.VolumeTrackingInfo {
-		trackInfo := &models.VolumeTrackingInfo{}
-		trackInfo.VolumePublishInfo.FCTargetWWNN = "wwnn.test"
-		trackInfo.SANType = sa.FCP
-		return trackInfo
-	}
-	expectFCPReconcile := func(res bool, err error) func(*models.VolumeTrackingInfo) {
-		return func(trackInfo *models.VolumeTrackingInfo) {
-			mockFcpUtils.EXPECT().ReconcileFCPVolumeInfo(gomock.Any(), trackInfo).Return(res, err).Times(1)
-		}
-	}
-
 	testCases := []struct {
 		name      string
 		trackInfo func() *models.VolumeTrackingInfo
@@ -879,29 +859,6 @@ func TestPerformProtocolSpecificReconciliation_BlockSANTypes(t *testing.T) {
 		expected  bool
 		assertErr assert.ErrorAssertionFunc
 	}{
-		{
-			name:      "FCP volume present",
-			trackInfo: fcpTrackInfo,
-			setupMock: expectFCPReconcile(true, nil),
-			expected:  true,
-			assertErr: assert.NoError,
-		},
-		{
-			name:      "FCP volume absent",
-			trackInfo: fcpTrackInfo,
-			setupMock: expectFCPReconcile(false, nil),
-			expected:  false,
-			assertErr: assert.NoError,
-		},
-		{
-			name:      "FCP reconcile error",
-			trackInfo: fcpTrackInfo,
-			setupMock: expectFCPReconcile(true, errors.New("error")),
-			expected:  false,
-			assertErr: func(t assert.TestingT, err error, msgAndArgs ...any) bool {
-				return assert.ErrorContains(t, err, "unable to reconcile FCP volume info", msgAndArgs...)
-			},
-		},
 		{
 			name: "NVMe needs no reconciliation",
 			trackInfo: func() *models.VolumeTrackingInfo {
@@ -911,6 +868,17 @@ func TestPerformProtocolSpecificReconciliation_BlockSANTypes(t *testing.T) {
 				return trackInfo
 			},
 			expected:  false,
+			assertErr: assert.NoError,
+		},
+		{
+			name: "FCP tracking is always kept",
+			trackInfo: func() *models.VolumeTrackingInfo {
+				trackInfo := &models.VolumeTrackingInfo{}
+				trackInfo.VolumePublishInfo.FCTargetWWNN = "20:00:00:a0:98:00:00:01"
+				trackInfo.SANType = sa.FCP
+				return trackInfo
+			},
+			expected:  true,
 			assertErr: assert.NoError,
 		},
 	}

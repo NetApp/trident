@@ -2,7 +2,9 @@
 
 package nvme
 
-import "errors"
+import (
+	"errors"
+)
 
 // ErrTransportNotLoaded is returned by PreChecks when nvme-cli works but the NVMe/TCP transport is not loaded:
 // NVMe is not active on the host, which is not a discovery failure.

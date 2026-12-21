@@ -46,17 +46,23 @@ import (
 	persistentstore "github.com/netapp/trident/persistent_store"
 	adaptblock "github.com/netapp/trident/pkg/host/adapter/block"
 	adaptcrypt "github.com/netapp/trident/pkg/host/adapter/cryptsetup"
+	adaptfcp "github.com/netapp/trident/pkg/host/adapter/fcp"
 	adaptfile "github.com/netapp/trident/pkg/host/adapter/filesystem"
+	adaptmpath "github.com/netapp/trident/pkg/host/adapter/multipath"
 	adaptnvme "github.com/netapp/trident/pkg/host/adapter/nvme"
+	adaptscsi "github.com/netapp/trident/pkg/host/adapter/scsi"
 	svcblock "github.com/netapp/trident/pkg/host/service/block"
+	svcfcp "github.com/netapp/trident/pkg/host/service/fcp"
 	svcfile "github.com/netapp/trident/pkg/host/service/filesystem"
 	svcluks "github.com/netapp/trident/pkg/host/service/luks"
+	svcmpath "github.com/netapp/trident/pkg/host/service/mpath"
 	svcnvme "github.com/netapp/trident/pkg/host/service/nvme"
+	svcscsi "github.com/netapp/trident/pkg/host/service/scsi"
+	protfcp "github.com/netapp/trident/pkg/host/storage/block/fcp"
 	protnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/errors"
 	execCmd "github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/mount"
@@ -340,16 +346,10 @@ func newStorageProtocolClients() (csi.StorageProtocolClients, error) {
 		return csi.StorageProtocolClients{}, err
 	}
 
-	fcpClient, err := fcp.New()
-	if err != nil {
-		return csi.StorageProtocolClients{}, err
-	}
-
 	return csi.StorageProtocolClients{
 		ISCSI:   iscsiClient,
 		Mount:   mountClient,
 		FS:      filesystem.New(mountClient),
-		FCP:     fcpClient,
 		Devices: devices.New(),
 		Command: execCmd.NewCommand(),
 		OsUtils: osutils.New(),
@@ -359,7 +359,10 @@ func newStorageProtocolClients() (csi.StorageProtocolClients, error) {
 // HostAdapters is a carrier for initialized host adapters.
 type HostAdapters struct {
 	nvme  adaptnvme.Adapter
+	fcp   adaptfcp.Adapter
 	block adaptblock.Adapter
+	scsi  adaptscsi.Adapter
+	mpath adaptmpath.Adapter
 	files adaptfile.Adapter
 	crypt adaptcrypt.Adapter
 }
@@ -367,16 +370,22 @@ type HostAdapters struct {
 func NewHostAdapters(chrt string, fs afero.Fs, cmd execCmd.Command) HostAdapters {
 	return HostAdapters{
 		nvme:  adaptnvme.New(fs, cmd, adaptnvme.WithChrootPrefix(chrt)),
+		fcp:   adaptfcp.New(fs, adaptfcp.WithChrootPrefix(chrt)),
 		block: adaptblock.New(fs, cmd, adaptblock.WithChrootPrefix(chrt)),
-		files: adaptfile.New(fs, cmd),
+		scsi:  adaptscsi.New(fs, adaptscsi.WithChrootPrefix(chrt)),
+		mpath: adaptmpath.New(cmd),
 		crypt: adaptcrypt.New(cmd),
+		files: adaptfile.New(fs, cmd),
 	}
 }
 
 // HostServices is a carrier for initialized host services.
 type HostServices struct {
 	nvme  svcnvme.Service
+	fcp   svcfcp.Service
 	block svcblock.Service
+	mpath svcmpath.Service
+	scsi  svcscsi.Service
 	files svcfile.Service
 	luks  svcluks.Service
 }
@@ -387,14 +396,18 @@ func NewHostServices(
 	luksHelper := svcluks.NewHelper(controllerAPI, nodeHelper)
 	return HostServices{
 		nvme:  svcnvme.New(adapters.nvme, adapters.block),
+		fcp:   svcfcp.New(adapters.fcp),
 		block: svcblock.New(adapters.block),
-		files: svcfile.New(adapters.files),
+		scsi:  svcscsi.New(adapters.scsi, adapters.block),
+		mpath: svcmpath.New(adapters.mpath, adapters.block),
 		luks:  svcluks.New(adapters.crypt, adapters.block, luksHelper),
+		files: svcfile.New(adapters.files),
 	}
 }
 
 type HostProtocols struct {
 	nvme *protnvme.Driver
+	fcp  *protfcp.Driver
 }
 
 func NewHostProtocols(services HostServices) HostProtocols {
@@ -405,6 +418,15 @@ func NewHostProtocols(services HostServices) HostProtocols {
 			services.luks,
 			services.files,
 			protnvme.WithDriverContext(config.CurrentDriverContext),
+		),
+		fcp: protfcp.New(
+			services.fcp,
+			services.block,
+			services.scsi,
+			services.mpath,
+			services.luks,
+			services.files,
+			protfcp.WithDriverContext(config.CurrentDriverContext),
 		),
 	}
 }
@@ -678,7 +700,7 @@ func main() {
 			services := NewHostServices(adapters, controllerClient, nodeHelper)
 			protocols := NewHostProtocols(services)
 			nodeCore = nodecore.NewCore(
-				protocols.nvme,
+				protocols.nvme, protocols.fcp,
 				nodecore.WithController(nodecore.NewController(controllerClient, restClient)),
 				nodecore.WithNodeHelper(nodeHelper),
 				nodecore.WithHostName(*csiNodeName),
@@ -688,7 +710,6 @@ func main() {
 				nodecore.WithISCSISelfHealingWaitTime(*iSCSISelfHealingWaitTime),
 				nodecore.WithNVMeSelfHealingInterval(*nvmeSelfHealingInterval),
 				nodecore.WithLegacyISCSI(hostProtocolClients.ISCSI),
-				nodecore.WithFCP(hostProtocolClients.FCP),
 				nodecore.WithMount(hostProtocolClients.Mount),
 				nodecore.WithFilesystem(hostProtocolClients.FS),
 				nodecore.WithDevices(hostProtocolClients.Devices),

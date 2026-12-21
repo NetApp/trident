@@ -21,7 +21,6 @@ import (
 
 const (
 	AttachISCSIVolumeTimeoutShort = 20 * time.Second
-	AttachFCPVolumeTimeoutShort   = 20 * time.Second
 )
 
 var (
@@ -117,11 +116,9 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 			}).WithError(fileErr).Error("Could not write tracking file.")
 
 			// If an attachment error exists, then we should capture that failure along with a write file error.
-			if err != nil && protocol == NVMe {
-				// Keep the lease error's type so the CO sees a retriable status.
+			// Wrap with %w so typed attach errors (e.g. lease → VolumeStateError) survive for the CO.
+			if err != nil {
 				err = fmt.Errorf("attachment failed: %w; could not write tracking file: %v", err, fileErr)
-			} else if err != nil {
-				err = fmt.Errorf("attachment failed: %v; could not write tracking file: %v", err, fileErr)
 			} else {
 				err = fmt.Errorf("could not write tracking file: %v", fileErr)
 			}
@@ -135,8 +132,7 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 	case SMB:
 		err = c.attachSMBVolume(ctx, volumeID, publishInfo)
 	case NVMe:
-		// NVMe stage never mounts at the staging path: publish mounts the device at each target path.
-		spec := hostnvme.NewAttachSpec(publishInfo, publishInfo.InternalID, "", req.Secrets)
+		spec := models.NewAttachSpec(publishInfo, publishInfo.InternalID, "", req.Secrets)
 		attachState, err = c.nvmeDriver.Attach(ctx, volumeID, spec)
 		err = orchestratorError(err)
 	case ISCSI:
@@ -146,7 +142,9 @@ func (c *Core) Attach(ctx context.Context, volumeID string, req AttachRequest) (
 		}
 		err = c.attachISCSIVolume(ctx, volumeID, publishInfo, req.Secrets, locker)
 	case FCP:
-		err = c.attachFCPVolume(ctx, volumeID, publishInfo, req.Secrets)
+		spec := models.NewAttachSpec(publishInfo, publishInfo.InternalID, "", req.Secrets)
+		attachState, err = c.fcpDriver.Attach(ctx, volumeID, spec)
+		err = orchestratorError(err)
 	default:
 		err = errors.UnsupportedError("unknown storage protocol")
 	}
@@ -314,91 +312,6 @@ func (c *Core) ensureAttachISCSIVolume(
 			// Bail out no matter what as we've now tried with updated credentials
 			return mpathSize, err
 		}
-	}
-
-	return mpathSize, nil
-}
-
-func (c *Core) attachFCPVolume(
-	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo, secrets map[string]string,
-) (err error) {
-	Logc(ctx).Debug(">>>> attachFCPVolume")
-	defer Logc(ctx).Debug("<<<< attachFCPVolume")
-
-	release, err := c.acquireLimiter(ctx, attachFCPVolumeKey)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	var mpathSize int64
-	// Attach the volume to the node
-	mpathSize, err = c.ensureAttachFCPVolume(ctx, publishInfo, AttachFCPVolumeTimeoutShort)
-	if err != nil {
-		return err
-	}
-
-	// The passphrase name is updated only for a new volume that has never had it set.
-	if err = c.recordInitialLUKSPassphraseName(ctx, volume, publishInfo, secrets); err != nil {
-		return err
-	}
-
-	// Cryptsetup format if necessary and map to host
-	luksFormatted, safeToFsFormat, err := luks.EnsureCryptsetupFormattedAndMappedOnHost(
-		ctx, publishInfo.InternalID, publishInfo, secrets, c.cmd, c.dev,
-	)
-	if err != nil {
-		return err
-	}
-
-	// Format and mount if necessary
-	if err = c.fcp.EnsureVolumeFormattedAndMounted(
-		ctx, publishInfo.InternalID, "", publishInfo, luksFormatted, safeToFsFormat,
-	); err != nil {
-		return err
-	}
-
-	if convert.ToBool(publishInfo.LUKSEncryption) {
-		if err = betweenAttachAndLUKSPassphrase.Inject(); err != nil {
-			return err
-		}
-		luksDevice := luks.NewDevice(publishInfo.DevicePath, publishInfo.InternalID, c.cmd, c.dev)
-
-		err = ensureLUKSVolumePassphrase(ctx, luksDevice, volume, secrets, c.controller)
-		if err != nil {
-			return fmt.Errorf("could not set LUKS volume passphrase; %w", err)
-		}
-	}
-
-	if mpathSize > 0 {
-		Logc(ctx).Warn("Multipath device size may not be correct, performing gratuitous resize.")
-		err = c.expandFCPVolume(ctx, volume, publishInfo, mpathSize, "", secrets)
-		if err != nil {
-			Logc(ctx).WithFields(LogFields{
-				"volumeID":        volume,
-				"multipathSize":   mpathSize,
-				"multipathDevice": publishInfo.DevicePath,
-			}).WithError(err).Warn("Attempt to perform gratuitous resize failed.")
-		}
-	}
-
-	return nil
-}
-
-// ensureAttachFCPVolume attempts to attach the volume to the local host
-// with a retry logic based on the publish information passed in.
-func (c *Core) ensureAttachFCPVolume(
-	ctx context.Context, publishInfo *models.VolumePublishInfo, attachTimeout time.Duration,
-) (int64, error) {
-	var err error
-	var mpathSize int64
-
-	Logc(ctx).Debug(">>>> ensureAttachFCPVolume")
-	defer Logc(ctx).Debug("<<<< ensureAttachFCPVolume")
-
-	// Perform the login/rescan/discovery/(optionally)format, mount & get the device back in the publish info
-	if mpathSize, err = c.fcp.AttachVolumeRetry(ctx, publishInfo, attachTimeout); err != nil {
-		return mpathSize, err
 	}
 
 	return mpathSize, nil

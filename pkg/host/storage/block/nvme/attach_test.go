@@ -5,6 +5,7 @@ package nvme
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,9 +16,15 @@ import (
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
+	hostblock "github.com/netapp/trident/pkg/host/storage/block"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
+)
+
+var (
+	errLeaseConflict     = fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	errLeaseDeleteFailed = fmt.Errorf("%w: lease vol-1", distlock.ErrLockDeleteFailed)
 )
 
 type staleLUKS struct {
@@ -33,7 +40,7 @@ func (l *staleLUKS) DeviceByInternalID(context.Context, string) (*luks.Device, e
 	return l.mapper, l.err
 }
 
-func (l *staleLUKS) EnsureClose(_ context.Context, volInfo luks.VolumeInfo, dmUUID string, _ bool) error {
+func (l *staleLUKS) EnsureClose(_ context.Context, volInfo luks.VolumeInfo, dmUUID string) error {
 	l.closed, l.closeVol = dmUUID, volInfo
 	return l.closeErr
 }
@@ -148,6 +155,25 @@ func (n *failingConnectNVMe) Disconnect(_ context.Context, nqn string) error {
 	return nil
 }
 
+func TestAttach_InvalidInputs(t *testing.T) {
+	tests := map[string]struct {
+		volumeID string
+		spec     *models.VolumeAttachSpec
+		wantErr  string
+	}{
+		"empty volume ID": {"", &models.VolumeAttachSpec{}, "cannot attach NVMe volume with no volume ID"},
+		"nil spec":        {"pvc-1", nil, "cannot attach NVMe volume pvc-1 with no specification"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			state, err := newDriver().Attach(context.Background(), tt.volumeID, tt.spec)
+
+			assert.EqualError(t, err, tt.wantErr)
+			assert.Nil(t, state)
+		})
+	}
+}
+
 func TestAttach_FailedAttachByDriverContext(t *testing.T) {
 	spec := &models.VolumeAttachSpec{}
 	spec.NVMeSubsystemNQN = "nqn.sub"
@@ -212,7 +238,7 @@ func TestEnsureAttachedPassphrase(t *testing.T) {
 
 		err := d.ensureAttachedPassphrase(context.Background(), "/dev/nvme0n1", "pvc-1", spec)
 
-		assert.True(t, IsLUKSPassphraseError(err))
+		assert.True(t, hostblock.IsLUKSPassphraseError(err))
 		assert.ErrorIs(t, err, rotateErr)
 		assert.EqualError(t, err, "could not set LUKS volume passphrase; no working passphrase provided")
 	})
@@ -222,7 +248,7 @@ func TestEnsureAttachedPassphrase(t *testing.T) {
 
 		err := d.ensureAttachedPassphrase(context.Background(), "/dev/nvme0n1", "pvc-1", spec)
 
-		assert.True(t, IsLUKSPassphraseError(err))
+		assert.True(t, hostblock.IsLUKSPassphraseError(err))
 		assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
 		assert.EqualError(t, err, "could not set LUKS volume passphrase; lock held by another host: held by node-b")
 	})

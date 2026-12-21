@@ -33,6 +33,7 @@ import (
 	"github.com/netapp/trident/pkg/collection"
 	"github.com/netapp/trident/pkg/convert"
 	hoststorage "github.com/netapp/trident/pkg/host/storage"
+	hostfcp "github.com/netapp/trident/pkg/host/storage/block/fcp"
 	hostnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
 	"github.com/netapp/trident/storage"
 	"github.com/netapp/trident/storage/factory"
@@ -45,7 +46,6 @@ import (
 	"github.com/netapp/trident/utils/devices/luks"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/models"
@@ -79,7 +79,7 @@ type TridentOrchestrator struct {
 	uuid                     string
 	iscsi                    iscsi.ISCSI
 	fs                       filesystem.Filesystem
-	fcp                      fcp.FCP
+	fcp                      hoststorage.Protocol
 	mount                    mount.Mount
 	nvme                     hoststorage.Protocol
 
@@ -102,11 +102,6 @@ func NewTridentOrchestrator(client persistentstore.Client) (*TridentOrchestrator
 		return nil, err
 	}
 
-	fcpClent, err := fcp.New()
-	if err != nil {
-		return nil, err
-	}
-
 	vpSyncRateLimiter = rate.NewLimiter(vpUpdateRateLimit, vpUpdateBurst)
 
 	return &TridentOrchestrator{
@@ -124,11 +119,11 @@ func NewTridentOrchestrator(client persistentstore.Client) (*TridentOrchestrator
 		storeClient:        client,
 		bootstrapped:       false,
 		bootstrapError:     errors.NotReadyError(),
+		nvme:               hostnvme.NewStandalone(config.CurrentDriverContext),
+		fcp:                hostfcp.NewStandalone(config.CurrentDriverContext),
 		iscsi:              iscsiClient,
-		fcp:                fcpClent,
 		mount:              mountClient,
 		fs:                 filesystem.New(mountClient),
-		nvme:               hostnvme.NewStandalone(config.CurrentDriverContext),
 	}, nil
 }
 

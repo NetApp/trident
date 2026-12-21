@@ -19,6 +19,12 @@ import (
 func (d *Driver) Graft(
 	ctx context.Context, state *models.VolumeAttachState, req *models.GraftAttachmentRequest,
 ) (*models.VolumeAttachState, error) {
+	if state == nil {
+		return nil, errors.New("cannot graft NVMe volume with no attachment state")
+	}
+	if req == nil {
+		return nil, errors.New("cannot graft NVMe volume with no request")
+	}
 	nqn := state.NVMeSubsystemNQN
 	nsUUID := state.NVMeNamespaceUUID
 	targetIPs := req.NVMeTargetIPs
@@ -87,6 +93,12 @@ func (d *Driver) Graft(
 // subsystem or namespace is a terminal reconciliation error. The caller owns the tracking file. Prune is only
 // called from CSI prune handlers, so it always updates the published session unconditionally.
 func (d *Driver) Prune(ctx context.Context, state *models.VolumeAttachState, req *models.PruneAttachmentRequest) error {
+	if state == nil {
+		return errors.New("cannot prune NVMe volume with no attachment state")
+	}
+	if req == nil {
+		return errors.New("cannot prune NVMe volume with no request")
+	}
 	nqn := state.NVMeSubsystemNQN
 	targetIPs := req.NVMeTargetIPs
 	fields := LogFields{

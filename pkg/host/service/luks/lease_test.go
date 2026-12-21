@@ -53,10 +53,10 @@ func TestLease_StickyAcrossHosts(t *testing.T) {
 		a := hostService(cs, "node-a", &cryptBlock{}, &deviceCrypt{closeErr: errors.New("boom")})
 		b := hostService(cs, "node-b", &cryptBlock{}, &deviceCrypt{})
 
-		require.ErrorIs(t, a.EnsureClose(ctx, testVolume, mapperUUID, true), distlock.ErrCriticalSectionFailed)
+		require.ErrorIs(t, a.EnsureClose(ctx, testVolume, mapperUUID), distlock.ErrCriticalSectionFailed)
 		assert.Equal(t, "node-a", leaseHolder(t, cs))
 
-		assert.ErrorIs(t, b.EnsureClose(ctx, testVolume, mapperUUID, true), distlock.ErrLockAcquireConflict)
+		assert.ErrorIs(t, b.EnsureClose(ctx, testVolume, mapperUUID), distlock.ErrLockAcquireConflict)
 	})
 
 	t.Run("the holder re-enters, succeeds and releases the lease", func(t *testing.T) {
@@ -64,27 +64,27 @@ func TestLease_StickyAcrossHosts(t *testing.T) {
 		crypt := &deviceCrypt{closeErr: errors.New("boom")}
 		a := hostService(cs, "node-a", &cryptBlock{}, crypt)
 		b := hostService(cs, "node-b", &cryptBlock{}, &deviceCrypt{})
-		require.Error(t, a.EnsureClose(ctx, testVolume, mapperUUID, true))
+		require.Error(t, a.EnsureClose(ctx, testVolume, mapperUUID))
 
 		crypt.closeErr = nil
-		require.NoError(t, a.EnsureClose(ctx, testVolume, mapperUUID, true))
+		require.NoError(t, a.EnsureClose(ctx, testVolume, mapperUUID))
 
 		leases, err := cs.CoordinationV1().Leases(leaseNamespace).List(ctx, metav1.ListOptions{})
 		require.NoError(t, err)
 		assert.Empty(t, leases.Items)
-		assert.NoError(t, b.EnsureClose(ctx, testVolume, mapperUUID, true))
+		assert.NoError(t, b.EnsureClose(ctx, testVolume, mapperUUID))
 	})
 
 	t.Run("a close that finds the device gone clears the holder's lease", func(t *testing.T) {
 		cs := fake.NewSimpleClientset()
 		a := hostService(cs, "node-a", &cryptBlock{}, &deviceCrypt{closeErr: errors.New("boom")})
-		require.Error(t, a.EnsureClose(ctx, testVolume, mapperUUID, true))
+		require.Error(t, a.EnsureClose(ctx, testVolume, mapperUUID))
 		gone := hostService(cs, "node-a", &resolveBlock{}, &deviceCrypt{})
 		b := hostService(cs, "node-b", &cryptBlock{}, &deviceCrypt{})
 
-		require.NoError(t, gone.EnsureClose(ctx, testVolume, mapperUUID, true))
+		require.NoError(t, gone.EnsureClose(ctx, testVolume, mapperUUID))
 
-		assert.NoError(t, b.EnsureClose(ctx, testVolume, mapperUUID, true))
+		assert.NoError(t, b.EnsureClose(ctx, testVolume, mapperUUID))
 	})
 
 	t.Run("invalid input takes no lease, a failed EnsureDevice leaves one", func(t *testing.T) {

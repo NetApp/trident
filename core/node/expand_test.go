@@ -139,11 +139,18 @@ func TestExpand_ProtocolFCP_Delegates(t *testing.T) {
 	trackingInfo := sampleTrackingInfo(FCP)
 	trackingInfo.VolumePublishInfo.FilesystemType = filesystem.Raw
 	trackingInfo.VolumePublishInfo.DevicePath = ""
+	trackingInfo.MountOptions = "-o discard"
 	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "test-vol").Return(trackingInfo, nil)
-	mocks.FCP.EXPECT().IsAlreadyAttached(gomock.Any(), 0, trackingInfo.VolumePublishInfo.FCTargetWWNN).Return(true)
-	mocks.FCP.EXPECT().RescanDevices(gomock.Any(), trackingInfo.VolumePublishInfo.FCTargetWWNN, int32(0), int64(2048)).Return(nil)
+	secrets := map[string]string{"luks-passphrase-name": "A", "luks-passphrase": "secretA"}
+	mocks.FCPDriver.EXPECT().Expand(gomock.Any(), "test-vol", gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, state *models.VolumeAttachState, spec *models.VolumeExpandSpec) error {
+			assert.Equal(t, trackingInfo.FCTargetWWNN, state.FCTargetWWNN)
+			assert.Equal(t, &models.VolumeExpandSpec{SizeBytes: 2048, Secrets: secrets}, spec)
+			assert.Equal(t, "-o discard", state.MountOptions, "the temporary resize mount uses the publish mount options")
+			return nil
+		})
 
-	err := core.Expand(context.Background(), "test-vol", ExpandRequest{MountPath: trackingInfo.GlobalMount, RequiredBytes: 2048, Secrets: nil})
+	err := core.Expand(context.Background(), "test-vol", ExpandRequest{MountPath: trackingInfo.GlobalMount, RequiredBytes: 2048, Secrets: secrets})
 	assert.NoError(t, err)
 }
 
@@ -272,41 +279,6 @@ func TestExpandISCSIVolume_SelfHealingGate(t *testing.T) {
 	}
 }
 
-func TestExpandFCPVolume_NotAttached(t *testing.T) {
-	core, mocks := newTestCore(t)
-	pi := samplePublishInfo(FCP)
-	mocks.FCP.EXPECT().IsAlreadyAttached(gomock.Any(), int(pi.FCPLunNumber), pi.FCTargetWWNN).Return(false)
-
-	err := core.expandFCPVolume(context.Background(), "test-vol", pi, 1024, "", nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not attached")
-}
-
-func TestExpandFCPVolume_RescanErrorPropagates(t *testing.T) {
-	core, mocks := newTestCore(t)
-	pi := samplePublishInfo(FCP)
-	pi.FilesystemType = filesystem.Raw
-	pi.DevicePath = ""
-	mocks.FCP.EXPECT().IsAlreadyAttached(gomock.Any(), int(pi.FCPLunNumber), pi.FCTargetWWNN).Return(true)
-	mocks.FCP.EXPECT().RescanDevices(gomock.Any(), pi.FCTargetWWNN, pi.FCPLunNumber, int64(1024)).Return(errors.New("rescan failed"))
-
-	err := core.expandFCPVolume(context.Background(), "test-vol", pi, 1024, "", nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "rescan failed")
-}
-
-func TestExpandFCPVolume_Success(t *testing.T) {
-	core, mocks := newTestCore(t)
-	pi := samplePublishInfo(FCP)
-	pi.FilesystemType = filesystem.Raw
-	pi.DevicePath = ""
-	mocks.FCP.EXPECT().IsAlreadyAttached(gomock.Any(), int(pi.FCPLunNumber), pi.FCTargetWWNN).Return(true)
-	mocks.FCP.EXPECT().RescanDevices(gomock.Any(), pi.FCTargetWWNN, pi.FCPLunNumber, int64(1024)).Return(nil)
-
-	err := core.expandFCPVolume(context.Background(), "test-vol", pi, 1024, "", nil)
-	assert.NoError(t, err)
-}
-
 // sampleNVMeTrackingInfo returns a tracking file whose device stack is recorded, so the attach state resolves
 // without discovery.
 func sampleNVMeTrackingInfo() *models.VolumeTrackingInfo {
@@ -335,26 +307,17 @@ func expandNVMe(
 	})
 }
 
-func TestExpandNVMeVolume_UnsupportedFilesystemFailsBeforeDriver(t *testing.T) {
-	core, mocks := newTestCore(t)
-	trackingInfo := sampleNVMeTrackingInfo()
-	trackingInfo.FilesystemType = "unsupported-fs"
-
-	err := expandNVMe(core, mocks, trackingInfo, 1024, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unsupported fileSystemType option")
-}
-
 func TestExpandNVMeVolume_PassesRequestToDriver(t *testing.T) {
 	core, mocks := newTestCore(t)
 	trackingInfo := sampleNVMeTrackingInfo()
-	trackingInfo.FilesystemType = "XFS"
+	trackingInfo.FilesystemType = filesystem.Xfs
 	trackingInfo.MountOptions = "-o discard"
 	secrets := map[string]string{"k": "v"}
 
 	mocks.NVMeDriver.EXPECT().Expand(gomock.Any(), "test-vol", gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, _ string, state *models.VolumeAttachState, spec *models.VolumeExpandSpec) error {
-			assert.Equal(t, filesystem.Xfs, state.Filesystem, "the verified filesystem type is used")
+			// Core passes FilesystemType through to the driver unmodified; the driver owns validation.
+			assert.Equal(t, trackingInfo.FilesystemType, state.Filesystem)
 			assert.Equal(t, trackingInfo.GlobalMount, state.GlobalMount)
 			assert.Equal(t, trackingInfo.NVMeNamespaceUUID, state.NVMeNamespaceUUID)
 			assert.Equal(t, models.BlockDeviceStack{{ID: trackingInfo.NVMeNamespaceUUID, Type: models.BlockDeviceDisk}},
@@ -397,6 +360,32 @@ func TestExpandNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
 			mocks.NVMeDriver.EXPECT().Expand(gomock.Any(), "test-vol", gomock.Any(), gomock.Any()).Return(tc.err)
 
 			err := expandNVMe(core, mocks, sampleNVMeTrackingInfo(), 1024, nil)
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
+func TestExpandFCPVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			trackingInfo := sampleTrackingInfo(FCP)
+			mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "test-vol").Return(trackingInfo, nil)
+			mocks.FCPDriver.EXPECT().Expand(gomock.Any(), "test-vol", gomock.Any(), gomock.Any()).Return(tc.err)
+
+			err := core.Expand(context.Background(), "test-vol", ExpandRequest{
+				MountPath: trackingInfo.GlobalMount, RequiredBytes: 1024,
+			})
 
 			assert.True(t, tc.check(err))
 		})
@@ -781,12 +770,6 @@ func TestExpandProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 				return core.expandISCSIVolume(ctx, "test-vol", publishInfo, 1024, "", nil)
 			},
 		},
-		{
-			name: "FCP", protocol: FCP,
-			expand: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
-				return core.expandFCPVolume(ctx, "test-vol", publishInfo, 1024, "", nil)
-			},
-		},
 	}
 
 	for _, tt := range tests {
@@ -800,20 +783,6 @@ func TestExpandProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 			assert.ErrorIs(t, err, admissionErr, "the limiter's admission error must be returned unchanged")
 		})
 	}
-}
-
-// TestExpandFCPVolume_BaselineErrorStopsBeforeRescan pins that an FCP expand whose pre-expand size
-// baseline cannot be captured fails before rescanning the LUN.
-func TestExpandFCPVolume_BaselineErrorStopsBeforeRescan(t *testing.T) {
-	ctx := context.Background()
-	core, mocks := newTestCore(t)
-	pi := samplePublishInfo(FCP)
-	pi.FilesystemType = "unsupported-fs"
-	mocks.FCP.EXPECT().IsAlreadyAttached(ctx, int(pi.FCPLunNumber), pi.FCTargetWWNN).Return(true).Times(1)
-
-	err := core.expandFCPVolume(ctx, "test-vol", pi, 1024, "", nil)
-
-	assert.ErrorContains(t, err, "unsupported fileSystemType option", "the baseline error must be returned")
 }
 
 // TestCapturePreExpandSizeBaseline_MountCheckErrorPropagates pins that a failed mount check of the

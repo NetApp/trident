@@ -14,14 +14,15 @@ import (
 )
 
 func TestInitializeLimiters_CreatesOneLimiterPerWorkflowAndProtocol(t *testing.T) {
-	core := NewCore(newTestMocks(t).NVMeDriver)
+	mocks := newTestMocks(t)
+	core := NewCore(mocks.NVMeDriver, mocks.FCPDriver)
 
 	require.NoError(t, core.initializeLimiters(context.Background()))
 
 	expectedLimiters := []string{
-		attachNFSVolumeKey, attachSMBVolumeKey, attachISCSIVolumeKey, attachFCPVolumeKey,
-		detachNFSVolumeKey, detachSMBVolumeKey, detachISCSIVolumeKey, detachFCPVolumeKey,
-		mountNFSVolumeKey, mountSMBVolumeKey, mountISCSIVolumeKey, mountFCPVolumeKey,
+		attachNFSVolumeKey, attachSMBVolumeKey, attachISCSIVolumeKey,
+		detachNFSVolumeKey, detachSMBVolumeKey, detachISCSIVolumeKey,
+		mountNFSVolumeKey, mountSMBVolumeKey, mountISCSIVolumeKey,
 		unmountVolumeKey, expandVolumeKey,
 		graftISCSIAttachmentKey, pruneISCSIAttachmentKey,
 	}

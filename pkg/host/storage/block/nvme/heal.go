@@ -33,6 +33,9 @@ const (
 // The loop outlives ctx: it keeps ctx's values (log fields) but not its cancellation, and runs until Stop.
 // Calling Start again replaces the running loop.
 func (d *Driver) Start(parentCtx context.Context, cfg *storage.HealConfig) error {
+	if cfg == nil {
+		return errors.New("cannot start NVMe self-healing with no configuration")
+	}
 	if d.driverContext != config.ContextCSI {
 		Logc(parentCtx).WithField("driverContext", d.driverContext).Info("NVMe self-healing is not compatible with this context.")
 		return nil
@@ -98,6 +101,10 @@ func (d *Driver) Stop() {
 // Store records a volume that is already attached as published, so that self-healing keeps its paths up.
 // The caller registers each volume from its tracking file once, before Start.
 func (d *Driver) Store(ctx context.Context, volumeID string, info *models.VolumeTrackingInfo) {
+	if volumeID == "" || info == nil {
+		Logc(ctx).WithField("volumeID", volumeID).Warn("Cannot record NVMe session with no volume ID or tracking info.")
+		return
+	}
 	Logc(ctx).WithFields(LogFields{
 		"volumeID":  volumeID,
 		"subsystem": info.NVMeSubsystemNQN,

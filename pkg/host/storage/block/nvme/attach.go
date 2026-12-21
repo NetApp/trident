@@ -13,13 +13,13 @@ import (
 	"github.com/netapp/trident/pkg/host/service/block"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/luks"
+	hostblock "github.com/netapp/trident/pkg/host/storage/block"
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
 
 var (
-	// BetweenAttachAndLUKSPassphrase is exported because the node core's iSCSI and FCP attach fire the same
-	// fault point, and a fault name can be registered only once per process.
+	// BetweenAttachAndLUKSPassphrase is registered here so core iSCSI can alias it; one Register per process.
 	BetweenAttachAndLUKSPassphrase fiji.Injector = fiji.Register("betweenAttachAndLUKSPassphrase", "node_core")
 	afterFormatBeforeFileSystem    fiji.Injector = fiji.Register("afterFormatBeforeFileSystem", "nvme")
 )
@@ -52,9 +52,22 @@ func NewAttachSpec(
 func (d *Driver) Attach(
 	ctx context.Context, volumeID string, spec *models.VolumeAttachSpec,
 ) (state *models.VolumeAttachState, retErr error) {
+	if volumeID == "" {
+		return nil, errors.New("cannot attach NVMe volume with no volume ID")
+	}
+	if spec == nil {
+		return nil, fmt.Errorf("cannot attach NVMe volume %s with no specification", volumeID)
+	}
 	subNQN := spec.NVMeSubsystemNQN
 	nsUUID := spec.NVMeNamespaceUUID
 	targetIPs := spec.NVMeTargetIPs
+	// Fail fast on a missing subsystem NQN or namespace UUID instead of waiting for the connection timeout.
+	// No target IPs is allowed: nothing is connected and the namespace must already be visible.
+	if subNQN == "" || nsUUID == "" {
+		return nil, tridenterrors.InvalidInputError(
+			"NVMe subsystem NQN and namespace UUID are required; got NQN '%s', namespace '%s'", subNQN, nsUUID)
+	}
+
 	fields := LogFields{
 		"volumeID":  volumeID,
 		"subsystem": subNQN,
@@ -63,13 +76,6 @@ func (d *Driver) Attach(
 	}
 	Logc(ctx).WithFields(fields).Info("Attaching NVMe volume.")
 
-	// Fail fast on a missing subsystem NQN or namespace UUID instead of waiting for the connection timeout.
-	// No target IPs is allowed: nothing is connected and the namespace must already be visible.
-	if subNQN == "" || nsUUID == "" {
-		return nil, tridenterrors.InvalidInputError(
-			"NVMe subsystem NQN and namespace UUID are required; got NQN '%s', namespace '%s'", subNQN, nsUUID)
-	}
-
 	// State is accumulated progressively; it is returned even on error so
 	// the caller knows what was created on the node and can clean up.
 	state = &models.VolumeAttachState{}
@@ -77,6 +83,10 @@ func (d *Driver) Attach(
 	state.Filesystem = spec.Filesystem
 	state.Encryption = spec.Encryption
 	state.GlobalMount = spec.MountPoint
+
+	if spec.Encryption.IsLUKS() && spec.Secrets == nil {
+		return state, fmt.Errorf("LUKS secrets are required for LUKS encryption")
+	}
 
 	release, err := d.acquireLimiter(ctx, attachKey)
 	if err != nil {
@@ -92,10 +102,6 @@ func (d *Driver) Attach(
 		if err := d.luks.PreChecks(ctx); err != nil {
 			return state, fmt.Errorf("LUKS preflight failed: %w", err)
 		}
-
-		if spec.Secrets == nil {
-			return state, fmt.Errorf("LUKS secrets are required for LUKS encryption")
-		}
 	}
 
 	d.waitLock.RLock()
@@ -110,7 +116,7 @@ func (d *Driver) Attach(
 		// and disconnected unless the error is a LUKS passphrase failure; in that case the volume is
 		// formatted and in use, so self-healing keeps its paths up and detach handles teardown.
 		defer func() {
-			if added && retErr != nil && !IsLUKSPassphraseError(retErr) {
+			if added && retErr != nil && !hostblock.IsLUKSPassphraseError(retErr) {
 				d.unpublishAfterAttachError(ctx, state)
 			}
 		}()
@@ -135,7 +141,6 @@ func (d *Driver) Attach(
 	state.BlockAttachInfo.Devices = append(state.BlockAttachInfo.Devices, models.BlockDeviceInfo{
 		ID:   nvmeDev.ID(),
 		Type: nvmeDev.Type(),
-		Name: nvmeDev.Name(),
 	})
 
 	// Use the top-most device in the stack for any filesystem and mount operations.
@@ -163,18 +168,14 @@ func (d *Driver) Attach(
 		// The mapper is named from the internalID; the passphrase name is recorded against volumeID.
 		// EnsureDevice owns the full lifecycle:
 		// check formatted → check empty → record passphrase name → format → open → resolve device.
-		volInfo := luksVolume(volumeID, spec.InternalID, spec.ProvisionerAccessMode)
+		volInfo := luks.MakeVolumeInfo(volumeID, spec.InternalID, spec.ProvisionerAccessMode)
 		if err := d.closeStaleMapper(ctx, volInfo, nvmeDev.Name()); err != nil {
 			return state, fmt.Errorf("could not map LUKS volume on host; %w", err)
 		}
 
-		luksDev, err = d.luks.EnsureDevice(
-			ctx,
-			rawDevicePath,
-			volInfo,
-			luks.ExtractSecrets(spec.Secrets),
-			luks.DefaultEnsureDeviceOptions(),
-		)
+		secInfo := luks.ExtractSecrets(spec.Secrets)
+		defOpts := luks.DefaultEnsureDeviceOptions()
+		luksDev, err = d.luks.EnsureDevice(ctx, rawDevicePath, volInfo, secInfo, defOpts)
 		if err != nil {
 			return state, fmt.Errorf("could not map LUKS volume on host; %w", err)
 		}
@@ -294,14 +295,14 @@ func (d *Driver) closeStaleMapper(ctx context.Context, volInfo luks.VolumeInfo, 
 		"mapper": mapper.MapperName(),
 		"device": nsName,
 	}).WithError(err).Info("Removing stale LUKS mapping.")
-	if err := d.luks.EnsureClose(ctx, volInfo, mapper.ID(), false); err != nil {
+	if err := d.luks.EnsureClose(ctx, volInfo, mapper.ID()); err != nil {
 		return fmt.Errorf("could not remove LUKS mapping '%s' for device '%s'; %w", mapper.MapperName(), nsName, err)
 	}
 	return nil
 }
 
 // ensureAttachedPassphrase verifies or rotates the LUKS passphrase once the volume is attached.
-// Any failure is returned as a *LUKSPassphraseError.
+// Any failure is returned as a *hostblock.LUKSPassphraseError.
 func (d *Driver) ensureAttachedPassphrase(
 	ctx context.Context, rawPath string, volumeID string, spec *models.VolumeAttachSpec,
 ) error {
@@ -309,16 +310,16 @@ func (d *Driver) ensureAttachedPassphrase(
 		return nil
 	}
 	if err := BetweenAttachAndLUKSPassphrase.Inject(); err != nil {
-		return &LUKSPassphraseError{err: err}
+		return hostblock.NewLUKSPassphraseError(err)
 	}
 
 	if err := d.luks.EnsurePassphrase(
 		ctx,
 		rawPath,
-		luksVolume(volumeID, spec.InternalID, spec.ProvisionerAccessMode),
+		luks.MakeVolumeInfo(volumeID, spec.InternalID, spec.ProvisionerAccessMode),
 		luks.ExtractSecrets(spec.Secrets),
 	); err != nil {
-		return &LUKSPassphraseError{err: fmt.Errorf("could not set LUKS volume passphrase; %w", err)}
+		return hostblock.NewLUKSPassphraseError(fmt.Errorf("could not set LUKS volume passphrase; %w", err))
 	}
 
 	return nil

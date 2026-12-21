@@ -343,12 +343,6 @@ func readSizeBytes(afs afero.Fs, path string) (uint64, error) {
 	return sectors * 512, nil
 }
 
-// Flush flushes outstanding I/O for a block device.
-// Equivalent to: blockdev --flushbufs <devicePath>
-//
-// The devicePath must be a /dev/ path (e.g. /dev/sda, /dev/dm-0).
-// This should be called before removing a device to drain the
-// kernel's buffer cache and avoid data loss.
 // RemoveByDMUUID removes the dm-* device whose dm/uuid matches dmUUID via
 // dmsetup remove -u <dmUUID>. The kernel atomically rejects the ioctl if the
 // UUID no longer matches the dm minor, so this is safe against minor reuse.
@@ -372,6 +366,12 @@ func (a *adapter) RemoveByDMUUID(ctx context.Context, dmUUID string, force bool)
 	return nil
 }
 
+// Flush flushes outstanding I/O for a block device.
+// Equivalent to: blockdev --flushbufs <devicePath>
+//
+// The devicePath must be a /dev/ path (e.g. /dev/sda, /dev/dm-0).
+// This should be called before removing a device to drain the
+// kernel's buffer cache and avoid data loss.
 func (a *adapter) Flush(ctx context.Context, devicePath string) error {
 	Logc(ctx).WithField("devicePath", devicePath).Trace(">>>> block_linux.Flush")
 	defer Logc(ctx).WithField("devicePath", devicePath).Trace("<<<< block_linux.Flush")

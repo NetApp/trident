@@ -14,16 +14,17 @@ import (
 
 	"go.uber.org/mock/gomock"
 
+	"github.com/netapp/trident/config"
 	"github.com/netapp/trident/core/cache"
 	"github.com/netapp/trident/frontend"
 	mock_mount "github.com/netapp/trident/mocks/mock_utils/mock_mount"
 	persistentstore "github.com/netapp/trident/persistent_store"
+	hostfcp "github.com/netapp/trident/pkg/host/storage/block/fcp"
 	"github.com/netapp/trident/storage"
 	storageclass "github.com/netapp/trident/storage_class"
 	"github.com/netapp/trident/utils/devices"
 	"github.com/netapp/trident/utils/errors"
 	tridentexec "github.com/netapp/trident/utils/exec"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	"github.com/netapp/trident/utils/mount"
@@ -99,16 +100,8 @@ func newTestMountClient(t *testing.T) mount.Mount {
 	panic(fmt.Sprintf("mount client unavailable in test setup: %v", err))
 }
 
-func newTestFCPClient() *fcp.Client {
-	client, err := fcp.New()
-	if err == nil {
-		return client
-	}
-	return fcp.NewDetailed(
-		"", tridentexec.NewCommand(), fcp.DefaultSelfHealingExclusion, osutils.New(),
-		devices.New(), filesystem.New(nil), nil,
-		fcp.NewReconcileUtils("", osutils.New()), afero.Afero{Fs: afero.NewMemMapFs()},
-	)
+func newTestFCPClient() *hostfcp.Driver {
+	return hostfcp.NewStandalone(config.ContextCSI)
 }
 
 func newTestTridentOrchestrator(t *testing.T, client persistentstore.Client) *TridentOrchestrator {

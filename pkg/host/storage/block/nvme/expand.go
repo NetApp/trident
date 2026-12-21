@@ -4,11 +4,13 @@ package nvme
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	. "github.com/netapp/trident/logging"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
 	"github.com/netapp/trident/pkg/host/service/luks"
+	hostblock "github.com/netapp/trident/pkg/host/storage/block"
 	tridenterrors "github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
@@ -21,21 +23,25 @@ import (
 func (d *Driver) Expand(
 	ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeExpandSpec,
 ) error {
-	release, err := d.acquireLimiter(ctx, expandKey)
-	if err != nil {
-		return err
+	if volumeID == "" {
+		return errors.New("cannot expand NVMe volume with no volume ID")
 	}
-	defer release()
+	if state == nil {
+		return fmt.Errorf("cannot expand NVMe volume %s with no attachment state", volumeID)
+	}
+	if spec == nil {
+		return fmt.Errorf("cannot expand NVMe volume %s with no specification", volumeID)
+	}
 
-	if err := d.resolveDevices(ctx, state, ""); err != nil {
-		return err
+	fsType, err := filesystem.ValidateType(state.Filesystem)
+	if err != nil {
+		return fmt.Errorf("invalid requested filesystem '%v' for volume expansion: %w", state.Filesystem, err)
 	}
 
 	nqn := state.NVMeSubsystemNQN
 	nsUUID := state.NVMeNamespaceUUID
 	deviceStack := state.Devices
 	sizeBytes := spec.SizeBytes
-	fsType := state.Filesystem
 	mountPnt := state.GlobalMount
 	fields := LogFields{
 		"volumeID":    volumeID,
@@ -47,6 +53,21 @@ func (d *Driver) Expand(
 		"mountPoint":  mountPnt,
 	}
 	Logc(ctx).WithFields(fields).Info("Expanding NVMe volume.")
+
+	if state.Encryption.IsLUKS() && spec.Secrets == nil {
+		return fmt.Errorf("invalid requested secrets '%v' for encrypted volume expansion", state.Encryption)
+	}
+
+	release, err := d.acquireLimiter(ctx, expandKey)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	if err := d.reconcileDeviceStack(ctx, state, ""); err != nil {
+		return err
+	}
+	deviceStack = state.Devices
 
 	// Phase 1: The namespace must be present.
 	nvmeDev, err := d.nvme.DeviceByUUID(ctx, nqn, nsUUID)
@@ -86,20 +107,15 @@ func (d *Driver) Expand(
 		}
 		fsSource = filesystem.Source{Path: luksDev.MapperPath(), ID: luksDev.SourceID()}
 
-		if passphrase, ok := spec.Secrets[luks.SecretKeyPassphrase]; !ok {
-			return tridenterrors.InvalidInputError("cannot expand LUKS encrypted volume; no passphrase provided")
-		} else if passphrase == "" {
-			return tridenterrors.InvalidInputError("cannot expand LUKS encrypted volume; empty passphrase provided")
-		}
-
-		secInfo := luks.ExtractSecrets(spec.Secrets)
+		// Passphrase presence/validity is owned by the LUKS service (EnsureResize / Secret).
 		// The internal ID is empty on purpose: the resize resolves the mapper by its dm UUID, which is required.
-		volInfo := luksVolume(volumeID, "", state.ProvisionerAccessMode)
-		if err := d.luks.EnsureResize(ctx, volInfo, luksDev.ID(), secInfo.Current); err != nil {
+		volInfo := luks.MakeVolumeInfo(volumeID, "", state.ProvisionerAccessMode)
+		secInfo := luks.ExtractSecrets(spec.Secrets)
+		if err := d.luks.EnsureResize(ctx, volInfo, luksDev.ID(), secInfo); err != nil {
 			Logc(ctx).WithFields(fields).WithError(err).Error("Failed to resize LUKS device.")
 			if tridenterrors.IsIncorrectLUKSPassphraseError(err) {
 				err = tridenterrors.InvalidInputError(err.Error())
-			} else if !isLeaseError(err) {
+			} else if !hostblock.IsLUKSLockError(err) && !tridenterrors.IsInvalidInputError(err) {
 				err = tridenterrors.InternalError("failed to resize LUKS mapping for volume %s: %v", volumeID, err)
 			}
 			return fmt.Errorf("could not resize LUKS mapping for volume %s; %w", volumeID, err)
@@ -121,8 +137,6 @@ func (d *Driver) Expand(
 	case filesystem.Raw:
 		Logc(ctx).WithField("volumeId", volumeID).Info("Filesystem expansion completed.")
 		return nil
-	case "":
-		return fmt.Errorf("invalid requested filesystem '%v' for volume expansion", fsType)
 	}
 
 	preExpandFSSize, postExpandFSSize, err := d.filesystem.EnsureExpand(ctx, fsSource, mountPnt, state.MountOptions, fsType)

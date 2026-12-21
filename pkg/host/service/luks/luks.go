@@ -22,14 +22,16 @@ import (
 )
 
 const (
+	MetadataSize = 18874368
+
 	msgFailedConstructor       = "failed to construct LUKS service"
 	msgFailedHelperConstructor = "failed to construct LUKS helper"
-	MetadataSize               = 18874368
 	defaultMapperNamePrefix    = "luks-"
-	waitForDevicePollInterval  = 1 * time.Second
-	waitForDevicePollTimeout   = 10 * time.Second
-	waitForRemovalPollInterval = 1 * time.Second
-	waitForRemovalPollTimeout  = 10 * time.Second
+
+	ensureMapInterval = 1 * time.Second
+	ensureMapTimeout  = 10 * time.Second
+	closeMapInterval  = 1 * time.Second
+	closeMapTimeout   = 10 * time.Second
 )
 
 var (
@@ -105,6 +107,12 @@ type VolumeInfo struct {
 	Access config.AccessMode // Access is how this volume is accessed in a cluster. ReadWriteMany (RWX) access modes with LUKS requires special locking.
 }
 
+// MakeVolumeInfo returns the LUKS service's view of a volume: its name keys the lock and passphrase records,
+// and its internal ID names the mapper when no dm UUID is known.
+func MakeVolumeInfo(volumeID, internalID string, access config.AccessMode) VolumeInfo {
+	return VolumeInfo{Name: volumeID, UUID: internalID, Access: access}
+}
+
 func (v VolumeInfo) Validate() error {
 	if v.Name == "" {
 		return fmt.Errorf("volume name must not be empty")
@@ -176,26 +184,32 @@ type Service interface {
 	// volInfo.Name is the CSI volume ID that the close is serialized against.
 	// dmUUID identifies the mapper; if it is empty, the mapper named from volInfo.UUID is used. If no mapper
 	// is found, only this host's lock for the volume is released.
-	EnsureClose(ctx context.Context, volInfo VolumeInfo, dmUUID string, force bool) error
+	EnsureClose(ctx context.Context, volInfo VolumeInfo, dmUUID string) error
 
 	// EnsureResize ensures the LUKS device is resized to the desired size.
 	// volInfo.Name is the CSI volume ID that the resize is serialized against.
+	// secInfo.Current is the passphrase used for cryptsetup resize.
 	//
 	// Returns an error if the LUKS device cannot be found, resized or the passphrase is invalid.
-	EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID string, secret Secret) error
+	EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID string, secInfo SecretInfo) error
 
 	EnsurePassphrase(ctx context.Context, rawPath string, volInfo VolumeInfo, secInfo SecretInfo) error
 }
 
 type service struct {
-	crypt  cryptsetup.Adapter
-	block  block.Adapter
-	helper Helper
+	crypt        cryptsetup.Adapter
+	block        block.Adapter
+	helper       Helper
+	closeTimeout time.Duration
 }
+
+type Option func(*service)
+
+func WithCloseTimeout(t time.Duration) Option { return func(s *service) { s.closeTimeout = t } }
 
 // New requires all structural dependencies for the Service.
 // If any required dependency is nil, the constructor panics.
-func New(c cryptsetup.Adapter, b block.Adapter, h Helper) Service {
+func New(c cryptsetup.Adapter, b block.Adapter, h Helper, opts ...Option) Service {
 	switch {
 	case c == nil:
 		panic(fmt.Sprintf("%s: nil cryptsetup adapter", msgFailedConstructor))
@@ -204,7 +218,16 @@ func New(c cryptsetup.Adapter, b block.Adapter, h Helper) Service {
 	case h == nil:
 		panic(fmt.Sprintf("%s: nil helper", msgFailedConstructor))
 	}
-	return &service{crypt: c, block: b, helper: h}
+	s := &service{
+		crypt:        c,
+		block:        b,
+		helper:       h,
+		closeTimeout: closeMapTimeout,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // PreChecks verifies that cryptsetup is installed and reachable.
@@ -213,7 +236,7 @@ func (s *service) PreChecks(ctx context.Context) error {
 	defer Logc(ctx).Debug("<<<< luks.PreChecks")
 
 	if _, err := s.crypt.Version(ctx); err != nil {
-		return fmt.Errorf("cryptsetup not available: %w", err)
+		return fmt.Errorf("could not verify cryptsetup is available: %w", err)
 	}
 	return nil
 }
@@ -314,7 +337,7 @@ func (s *service) EnsureDevice(
 	if err := s.withLock(ctx, volInfo, func(ctx context.Context) error {
 		var err error
 		if isLUKS, err = s.isDeviceLUKS(ctx, devicePath); err != nil {
-			return fmt.Errorf("failed to check if device is LUKS formatted; %w", err)
+			return fmt.Errorf("could not check if device %s is LUKS formatted: %w", devicePath, err)
 		}
 		if !isLUKS {
 			Logc(ctx).WithFields(fields).Debug("Device is not LUKS formatted; formatting.")
@@ -341,7 +364,7 @@ func (s *service) EnsureDevice(
 // on the underlying device (multipath or NVMe).
 //
 // Returns an error if any of the input is malformed or the resize fails.
-func (s *service) EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID string, secret Secret) error {
+func (s *service) EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID string, secInfo SecretInfo) error {
 	fields := LogFields{"volumeID": volInfo.Name, "dmUUID": dmUUID}
 	Logc(ctx).WithFields(fields).Debug(">>>> luks.EnsureResize")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< luks.EnsureResize")
@@ -349,8 +372,10 @@ func (s *service) EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID s
 	if dmUUID == "" {
 		return fmt.Errorf("no dm device uuid specified")
 	}
-	if secret.PassphraseValue() == "" {
-		return fmt.Errorf("no passphrase provided for LUKS resize")
+	// Reject missing/empty passphrase before the lock (same postcondition the drivers used to enforce).
+	passphrase := secInfo.Current.PassphraseValue()
+	if passphrase == "" {
+		return errors.InvalidInputError("cannot expand LUKS encrypted volume; no passphrase provided")
 	}
 
 	dmInfo, err := s.resolveMapper(ctx, volInfo, dmUUID)
@@ -359,46 +384,31 @@ func (s *service) EnsureResize(ctx context.Context, volInfo VolumeInfo, dmUUID s
 	}
 	mapperName := dmInfo.Name()
 	return s.withLock(ctx, volInfo, func(ctx context.Context) error {
-		return s.resizeDevice(ctx, mapperName, secret.PassphraseValue())
+		return s.resizeDevice(ctx, mapperName, passphrase)
 	})
 }
 
 // EnsureClose ensures that the given LUKS mapper is closed.
-// If force is supplied, the BusyDeviceError's are ignored.
-func (s *service) EnsureClose(ctx context.Context, volInfo VolumeInfo, dmUUID string, force bool) error {
-	fields := LogFields{"volumeID": volInfo.Name, "dmUUID": dmUUID, "force": force}
+func (s *service) EnsureClose(ctx context.Context, volInfo VolumeInfo, dmUUID string) error {
+	fields := LogFields{"volumeID": volInfo.Name, "dmUUID": dmUUID}
 	Logc(ctx).WithFields(fields).Debug(">>>> luks.EnsureClose")
 	defer Logc(ctx).WithFields(fields).Debug("<<<< luks.EnsureClose")
 
+	// If the mapper device is already gone, there's no reason to continue.
+	// This is helps us avoid taking a lock unnecessarily.
 	dmInfo, err := s.resolveMapper(ctx, volInfo, dmUUID)
 	if err != nil {
-		if errors.IsNotFoundError(err) {
-			// If no device could be resolved with the dmUUID nor the volume internal UUID, there's nothing we can do.
-			// Release the lock and return.
-			Logc(ctx).WithFields(fields).Info("LUKS device not found.")
-			return s.releaseLock(ctx, volInfo)
+		if !errors.IsNotFoundError(err) {
+			return err
 		}
-		return err
+		Logc(ctx).WithFields(fields).Info("LUKS device not found.")
+		return s.releaseLock(ctx, volInfo)
 	}
-	mapperUUID := dmInfo.UUID()
 	mapperName := dmInfo.Name()
+	mapperUUID := dmInfo.UUID()
 
 	return s.withLock(ctx, volInfo, func(ctx context.Context) error {
-		// Close the LUKS device. It wants the mapper name (luks-pvc_123).
-		if err := s.closeDevice(ctx, mapperName); err != nil {
-			if force && errors.IsBusyDeviceError(err) {
-				Logc(ctx).WithFields(fields).WithError(err).Warn("LUKS device busy on close; continuing under force.")
-				return nil
-			}
-			Logc(ctx).WithFields(fields).WithError(err).Error("Failed to close LUKS device.")
-			return fmt.Errorf("failed to close LUKS device '%s': %w", mapperName, err)
-		}
-
-		if force {
-			Logc(ctx).WithFields(fields).Warn("Force detach; not waiting for LUKS device removal.")
-			return nil
-		}
-		return s.waitForRemoval(ctx, mapperUUID)
+		return s.ensureClose(ctx, mapperName, mapperUUID)
 	})
 }
 
@@ -445,7 +455,7 @@ func (s *service) ensurePassphrase(
 	currentName, currentValue := current.PassphraseName(), current.PassphraseValue()
 	currentOK, err := s.testPassphrase(ctx, devicePath, mapperName, currentValue)
 	if err != nil {
-		return fmt.Errorf("could not verify passphrase %s; %w", currentName, err)
+		return fmt.Errorf("could not verify passphrase %s on %s: %w", currentName, devicePath, err)
 	}
 	if currentOK {
 		Logc(ctx).WithField("volume", volumeID).Debugf("Current LUKS passphrase name '%s'.", currentName)
@@ -459,7 +469,7 @@ func (s *service) ensurePassphrase(
 			return fmt.Errorf("previous LUKS passphrase name cannot be empty if previous LUKS passphrase is also specified")
 		}
 		if previousOK, err = s.testPassphrase(ctx, devicePath, mapperName, prevVal); err != nil {
-			return fmt.Errorf("could not verify passphrase %s; %w", prevName, err)
+			return fmt.Errorf("could not verify passphrase %s on %s: %w", prevName, devicePath, err)
 		}
 	}
 	if !previousOK {
@@ -471,7 +481,7 @@ func (s *service) ensurePassphrase(
 	// This ensures that the passphrase name is present if we error or restart after a rotation,
 	// and before we update the volume with the new passphrase name.
 	if err = s.helper.record(ctx, volumeID, []string{currentName, prevName}); err != nil {
-		return fmt.Errorf("error updating LUKS passphrase names; %w", err)
+		return fmt.Errorf("could not record LUKS passphrase names: %w", err)
 	}
 
 	rotateFields := LogFields{
@@ -482,7 +492,7 @@ func (s *service) ensurePassphrase(
 	Logc(ctx).WithFields(rotateFields).Info("Rotating LUKS passphrase.")
 	if err := s.crypt.ChangeKey(ctx, devicePath, volumeID, prevVal, currentValue); err != nil {
 		Logc(ctx).WithFields(rotateFields).WithError(err).Errorf("Failed to rotate LUKS passphrase.")
-		return fmt.Errorf("failed to rotate LUKS passphrase; %w", translateError(err))
+		return fmt.Errorf("could not rotate LUKS passphrase: %w", translateError(err))
 	}
 	Logc(ctx).WithFields(rotateFields).Info("Rotated LUKS passphrase.")
 
@@ -502,7 +512,7 @@ func (s *service) withLock(ctx context.Context, volInfo VolumeInfo, fn func(ctx 
 
 	locker, err := s.helper.locker(ctx, volInfo.Name)
 	if err != nil {
-		return fmt.Errorf("could not get LUKS lock for volume %s; %w", volInfo.Name, err)
+		return fmt.Errorf("could not get LUKS lock for volume %s: %w", volInfo.Name, err)
 	}
 	return locker.WithLock(ctx, fn)
 }
@@ -514,7 +524,7 @@ func (s *service) releaseLock(ctx context.Context, volInfo VolumeInfo) error {
 
 	locker, err := s.helper.locker(ctx, volInfo.Name)
 	if err != nil {
-		return fmt.Errorf("could not get LUKS lock for volume %s; %w", volInfo.Name, err)
+		return fmt.Errorf("could not get LUKS lock for volume %s: %w", volInfo.Name, err)
 	}
 	return locker.Release(ctx)
 }
@@ -552,24 +562,23 @@ func (s *service) ensureFormat(
 	Logc(ctx).WithFields(fields).Trace(">>>> luks.ensureFormat")
 	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.ensureFormat")
 
-	if err := s.requireEmpty(ctx, devicePath); err != nil {
-		if errors.Is(err, errDeviceNotEmpty) {
-			return fmt.Errorf("cannot LUKS format device; %w", err)
-		}
-		return fmt.Errorf("failed to check if device is unformatted; %w", err)
-	}
-
 	// A new device is always formatted with the current passphrase.
 	// The previous one is only ever used to open or rotate an existing device.
-	// EnsureDevice validates before the lock; this keeps ensureFormat safe to call on its own.
+	// Validate cheap inputs before any device I/O; EnsureDevice also validates before the lock.
 	if err := current.Validate(); err != nil {
 		return err
+	}
+	if err := s.requireEmpty(ctx, devicePath); err != nil {
+		if errors.Is(err, errDeviceNotEmpty) {
+			return fmt.Errorf("could not LUKS format device %s: %w", devicePath, err)
+		}
+		return fmt.Errorf("could not verify device %s is empty: %w", devicePath, err)
 	}
 	passphrase, passphraseName := current.PassphraseValue(), current.PassphraseName()
 
 	// Record the current passphrase name before formatting, so the recorded names include one that opens the device.
 	if err := s.helper.record(ctx, volumeID, []string{passphraseName}); err != nil {
-		return fmt.Errorf("could not record LUKS passphrase name before format; %w", err)
+		return fmt.Errorf("could not record LUKS passphrase name before format: %w", err)
 	}
 
 	Logc(ctx).WithField("device", devicePath).Debug("Formatting LUKS device.")
@@ -587,7 +596,7 @@ func (s *service) ensureFormat(
 		if zeroErr := s.block.Zero(cleanupCtx, devicePath, wipeFmtOpts); zeroErr != nil {
 			Logc(ctx).WithError(zeroErr).Error("Failed to clear LUKS format. Format retries may fail.")
 		}
-		return fmt.Errorf("failed to LUKS format device; %w", err)
+		return fmt.Errorf("could not LUKS format device %s: %w", devicePath, err)
 	}
 
 	Logc(ctx).WithField("device", devicePath).Debug("Device is LUKS formatted.")
@@ -603,13 +612,10 @@ func (s *service) requireEmpty(ctx context.Context, devicePath string) error {
 		BlockCount: block.EmptyCheckBlockCount,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to read device %s: %w", devicePath, err)
+		return err
 	}
 	if len(buf) != block.EmptyCheckSize {
-		return fmt.Errorf(
-			"read %d bytes (expected %d) from %s; cannot verify it is empty",
-			len(buf), block.EmptyCheckSize, devicePath,
-		)
+		return fmt.Errorf("short read: got %d of %d bytes", len(buf), block.EmptyCheckSize)
 	}
 	for _, b := range buf {
 		if b != 0 {
@@ -618,6 +624,36 @@ func (s *service) requireEmpty(ctx context.Context, devicePath string) error {
 		}
 	}
 	return nil
+}
+
+func (s *service) formatDevice(ctx context.Context, devicePath, passphrase string, opts cryptsetup.FormatOptions) (string, error) {
+	Logc(ctx).WithField("rawDevicePath", devicePath).Trace(">>>> luks.formatDevice")
+	defer Logc(ctx).WithField("rawDevicePath", devicePath).Trace("<<<< luks.formatDevice")
+
+	out, err := s.crypt.Format(ctx, devicePath, passphrase, opts)
+	if err != nil {
+		return out, translateError(err)
+	}
+	if isLUKS, err := s.isDeviceLUKS(ctx, devicePath); err != nil {
+		return out, fmt.Errorf("verify header: %w", err)
+	} else if !isLUKS {
+		return out, errors.New("no LUKS header after format")
+	}
+	return out, nil
+}
+
+func (s *service) isDeviceLUKS(ctx context.Context, devicePath string) (bool, error) {
+	fields := LogFields{"device": devicePath}
+	Logc(ctx).WithFields(fields).Debug("Checking if device is a LUKS device.")
+	if err := s.crypt.IsLUKS(ctx, devicePath); err != nil {
+		if cryptsetup.IsNotLUKSDeviceError(err) {
+			Logc(ctx).WithFields(fields).WithError(err).Info("Device is not a LUKS device.")
+			return false, nil
+		}
+		return false, translateError(err)
+	}
+	Logc(ctx).WithFields(fields).Debug("Device is a LUKS device.")
+	return true, nil
 }
 
 // ensureOpen activates the LUKS mapper, trying each secret in order.
@@ -632,7 +668,7 @@ func (s *service) ensureOpen(
 
 	isOpen, err := s.isDeviceOpen(ctx, mapperName)
 	if err != nil {
-		return fmt.Errorf("failed to check if LUKS mapper '%s' is open: %w", mapperName, err)
+		return fmt.Errorf("could not check if LUKS mapper %s is open: %w", mapperName, err)
 	}
 	if isOpen {
 		Logc(ctx).WithFields(fields).Debug("LUKS device is already open.")
@@ -661,7 +697,7 @@ func (s *service) ensureOpen(
 
 		if err := s.openDevice(ctx, devicePath, mapperName, phrase, opts); err != nil {
 			if !errors.IsAuthError(err) {
-				return fmt.Errorf("LUKS open of '%s' failed: %w", mapperName, err)
+				return fmt.Errorf("could not open LUKS device %s: %w", mapperName, err)
 			}
 
 			Logc(ctx).WithFields(fields).WithField(
@@ -676,94 +712,12 @@ func (s *service) ensureOpen(
 	return errors.AuthError("could not open LUKS device; no valid passphrase for LUKS mapper '%s'", mapperName)
 }
 
-// resolveDevice returns the *Device for the LUKS mapper named mapperName, or
-// nil if no matching dm-* entry exists yet.
-//
-// We look the device up by mapper name (dm/name) rather than by walking the
-// raw device's holders/ directory. udev populates holders/ lazily after
-// cryptsetup open returns, so a holders walk can race the kernel and return
-// an empty list for several seconds; dm/name is written atomically when the
-// kernel creates the mapper, so this lookup is race-free.
-//
-// The returned device must be a CRYPT-LUKS2 dm device (defense in depth — we
-// own the mapper namespace, so this should always be true when the lookup
-// succeeds).
-func (s *service) resolveDevice(ctx context.Context, rawDevicePath, mapperName string) *Device {
-	fields := LogFields{"rawDevPath": rawDevicePath, "mapperName": mapperName}
-	Logc(ctx).WithFields(fields).Trace(">>>> luks.resolveDevice")
-	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.resolveDevice")
-
-	dev, err := s.block.DeviceByDMName(ctx, mapperName)
-	if err != nil {
-		if block.IsDeviceNotFoundError(err) {
-			return nil
-		}
-		Logc(ctx).WithFields(fields).WithError(err).Warn("Failed to look up LUKS mapper.")
-		return nil
-	}
-
-	dmInfo := dev.DMInfo()
-	if dmInfo == nil || !dmInfo.IsCrypt() {
-		Logc(ctx).WithFields(fields).Warn("Device with LUKS mapper name is not a crypt device.")
-		return nil
-	}
-
-	Logc(ctx).WithFields(LogFields{
-		"rawDevPath": rawDevicePath,
-		"deviceName": dev.Name(),
-		"devicePath": dev.Path(),
-		"mapperName": dmInfo.Name(),
-		"mapperPath": block.MapperPath(dmInfo.Name()),
-	}).Info("Found LUKS device.")
-	return newDevice(dev, dmInfo)
-}
-
-func (s *service) isDeviceLUKS(ctx context.Context, devicePath string) (bool, error) {
-	fields := LogFields{"device": devicePath}
-	Logc(ctx).WithFields(fields).Debug("Checking if device is a LUKS device.")
-	if err := s.crypt.IsLUKS(ctx, devicePath); err != nil {
-		if cryptsetup.IsNotLUKSDeviceError(err) {
-			Logc(ctx).WithFields(fields).WithError(err).Info("Device is not a LUKS device.")
-			return false, nil
-		}
-		return false, fmt.Errorf("could not check LUKS status of %s: %w", devicePath, translateError(err))
-	}
-	Logc(ctx).WithFields(fields).Debug("Device is a LUKS device.")
-	return true, nil
-}
-
 func (s *service) isDeviceOpen(ctx context.Context, mapperName string) (bool, error) {
 	if _, err := s.crypt.Status(ctx, mapperName); err != nil {
 		if cryptsetup.IsDeviceNotActiveError(err) {
 			return false, nil
 		}
-		return false, fmt.Errorf("could not check status of %s: %w", mapperName, translateError(err))
-	}
-	return true, nil
-}
-
-func (s *service) formatDevice(ctx context.Context, devicePath, passphrase string, opts cryptsetup.FormatOptions) (string, error) {
-	Logc(ctx).WithField("rawDevicePath", devicePath).Trace(">>>> luks.formatDevice")
-	defer Logc(ctx).WithField("rawDevicePath", devicePath).Trace("<<<< luks.formatDevice")
-
-	out, err := s.crypt.Format(ctx, devicePath, passphrase, opts)
-	if err != nil {
-		return out, fmt.Errorf("could not format LUKS device; %w", translateError(err))
-	}
-	if isLUKS, err := s.isDeviceLUKS(ctx, devicePath); err != nil {
-		return out, fmt.Errorf("failed to check if device is LUKS formatted; %w", err)
-	} else if !isLUKS {
-		return out, errors.New("device is not LUKS formatted")
-	}
-	return out, nil
-}
-
-func (s *service) testPassphrase(ctx context.Context, devicePath, mapperName string, passphrase string) (bool, error) {
-	if err := s.crypt.TestPassphrase(ctx, devicePath, mapperName, passphrase); err != nil {
-		if cryptsetup.IsIncorrectPassphraseError(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("could not test passphrase on %s: %w", devicePath, translateError(err))
+		return false, translateError(err)
 	}
 	return true, nil
 }
@@ -785,30 +739,19 @@ func (s *service) openDevice(ctx context.Context, devicePath, mapperName, passph
 				return nil
 			}
 		}
-		return fmt.Errorf("failed to open LUKS device %s: %w", mapperName, translateError(err))
+		return translateError(err)
 	}
 	return nil
 }
 
-func (s *service) closeDevice(ctx context.Context, mapperName string) error {
-	if err := s.crypt.Close(ctx, mapperName); err != nil {
-		// Idempotent: a device that's already gone is a successful close.
-		if cryptsetup.IsDeviceNotActiveError(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to close LUKS device %s: %w", mapperName, translateError(err))
-	}
-	return nil
-}
-
-func (s *service) resizeDevice(ctx context.Context, mapperName, passphrase string) error {
-	if err := s.crypt.Resize(ctx, mapperName, passphrase); err != nil {
+func (s *service) testPassphrase(ctx context.Context, devicePath, mapperName string, passphrase string) (bool, error) {
+	if err := s.crypt.TestPassphrase(ctx, devicePath, mapperName, passphrase); err != nil {
 		if cryptsetup.IsIncorrectPassphraseError(err) {
-			return errors.IncorrectLUKSPassphraseError("no key available with this passphrase; %v", err)
+			return false, nil
 		}
-		return fmt.Errorf("failed to resize LUKS device %s: %w", mapperName, translateError(err))
+		return false, translateError(err)
 	}
-	return nil
+	return true, nil
 }
 
 // waitForDevice waits for the host to populate the LUKS Device.
@@ -821,25 +764,25 @@ func (s *service) waitForDevice(ctx context.Context, devicePath, mapperName stri
 
 	// First check immediately for the device. If we can find it now, return early.
 	var dev *Device
-	if dev = s.resolveDevice(ctx, devicePath, mapperName); dev != nil {
+	if dev = s.resolveDevice(ctx, mapperName); dev != nil {
 		return dev, nil
 	}
 	Logc(ctx).WithFields(fields).Debug("LUKS device not yet available; polling for the host to create it.")
 
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, waitForDevicePollTimeout)
+		ctx, cancel = context.WithTimeout(ctx, ensureMapTimeout)
 		defer cancel()
 	}
-	ticker := time.NewTicker(waitForDevicePollInterval)
+	ticker := time.NewTicker(ensureMapInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("context cancelled waiting for LUKS device: %w", ctx.Err())
+			return nil, fmt.Errorf("could not resolve LUKS device %s: %w", mapperName, ctx.Err())
 		case <-ticker.C:
-			if dev = s.resolveDevice(ctx, devicePath, mapperName); dev != nil {
+			if dev = s.resolveDevice(ctx, mapperName); dev != nil {
 				Logc(ctx).WithField("device", dev.Name()).Debug("LUKS device appeared after polling.")
 				return dev, nil
 			}
@@ -847,42 +790,132 @@ func (s *service) waitForDevice(ctx context.Context, devicePath, mapperName stri
 	}
 }
 
-// waitForRemoval periodically (waitForRemovalPollInterval) polls the host to see if the
-// LUKS dm device was removed. If the LUKS dm device is not found, it returns early.
-// Otherwise, it will consume the entire context timeout budget until the LUKS dm device has disappeared.
-func (s *service) waitForRemoval(ctx context.Context, dmUUID string) error {
-	fields := LogFields{"dmUUID": dmUUID}
-	Logc(ctx).WithFields(fields).Trace(">>>> luks.waitForRemoval")
-	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.waitForRemoval")
+// resolveDevice returns the *Device for the LUKS mapper named mapperName, or
+// nil if no matching dm-* entry exists yet.
+//
+// We look the device up by mapper name (dm/name) rather than by walking the
+// raw device's holders/ directory. udev populates holders/ lazily after
+// cryptsetup open returns, so a holders walk can race the kernel and return
+// an empty list for several seconds; dm/name is written atomically when the
+// kernel creates the mapper, so this lookup is race-free.
+//
+// The returned device must be a CRYPT-LUKS2 dm device (defense in depth — we
+// own the mapper namespace, so this should always be true when the lookup
+// succeeds).
+func (s *service) resolveDevice(ctx context.Context, mapperName string) *Device {
+	fields := LogFields{"mapperName": mapperName}
+	Logc(ctx).WithFields(fields).Trace(">>>> luks.resolveDevice")
+	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.resolveDevice")
 
-	// First check immediately for the device. If we cannot find it now, return early.
-	dev, err := s.block.DeviceByDMUUID(ctx, dmUUID)
-	if err != nil && block.IsDeviceNotFoundError(err) {
-		Logc(ctx).WithFields(fields).Debug("LUKS device not present.")
+	dev, err := s.block.DeviceByDMName(ctx, mapperName)
+	if err != nil {
+		if block.IsDeviceNotFoundError(err) {
+			return nil
+		}
+		Logc(ctx).WithFields(fields).WithError(err).Warn("Failed to look up LUKS mapper.")
 		return nil
 	}
-	Logc(ctx).WithFields(fields).Debug("LUKS device still present; waiting for the host to remove it.")
 
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, waitForRemovalPollTimeout)
-		defer cancel()
+	dmInfo := dev.DMInfo()
+	if dmInfo == nil || !dmInfo.IsCrypt() {
+		Logc(ctx).WithFields(fields).Warn("Device with LUKS mapper name is not a crypt device.")
+		return nil
 	}
-	ticker := time.NewTicker(waitForRemovalPollInterval)
+
+	Logc(ctx).WithFields(LogFields{
+		"deviceName": dev.Name(),
+		"devicePath": dev.Path(),
+		"mapperName": dmInfo.Name(),
+		"mapperPath": block.MapperPath(dmInfo.Name()),
+	}).Info("Found LUKS device.")
+	return newDevice(dev, dmInfo)
+}
+
+func (s *service) ensureClose(ctx context.Context, mapperName, mapperUUID string) error {
+	fields := LogFields{"mapperName": mapperName, "dmUUID": mapperUUID}
+	Logc(ctx).WithFields(fields).Trace(">>>> luks.ensureClose")
+	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.ensureClose")
+
+	if err := s.waitForClose(ctx, mapperName, mapperUUID); err != nil {
+		Logc(ctx).WithFields(fields).WithError(err).Warn("Failed to close LUKS device.")
+		return err
+	}
+	return nil
+}
+
+func (s *service) waitForClose(ctx context.Context, mapperName, mapperUUID string) error {
+	fields := LogFields{"mapperName": mapperName, "dmUUID": mapperUUID}
+	Logc(ctx).WithFields(fields).Trace(">>>> luks.waitForClose")
+	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.waitForClose")
+
+	err := s.tryClose(ctx, mapperName, mapperUUID)
+	if err == nil {
+		return nil
+	}
+	if !errors.IsBusyDeviceError(err) {
+		return err
+	}
+	Logc(ctx).WithFields(fields).Debug("LUKS device still busy; waiting for host to release it.")
+
+	// Cryptsetup LUKS devices may hang on flush.
+	// Always set a budget to avoid consuming the entire parent context budget.
+	// A shorter parent deadline still wins via nested WithTimeout.
+	ctx, cancel := context.WithTimeout(ctx, s.closeTimeout)
+	defer cancel()
+	ticker := time.NewTicker(closeMapInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("context cancelled waiting for LUKS device {%v} removal: %w", dev, ctx.Err())
+			return fmt.Errorf("timed out waiting for close: %w", err)
 		case <-ticker.C:
-			dev, err = s.block.DeviceByDMUUID(ctx, dmUUID)
-			if err != nil && block.IsDeviceNotFoundError(err) {
+			err = s.tryClose(ctx, mapperName, mapperUUID)
+			if err == nil {
+				Logc(ctx).WithFields(fields).Debug("LUKS device closed after polling.")
 				return nil
 			}
-			Logc(ctx).WithFields(fields).Debug("LUKS device still present; waiting for removal.")
+			if !errors.IsBusyDeviceError(err) {
+				return err
+			}
 		}
 	}
+}
+
+func (s *service) tryClose(ctx context.Context, mapperName, mapperUUID string) error {
+	fields := LogFields{"mapperName": mapperName, "dmUUID": mapperUUID}
+	Logc(ctx).WithFields(fields).Trace(">>>> luks.tryClose")
+	defer Logc(ctx).WithFields(fields).Trace("<<<< luks.tryClose")
+
+	if _, err := s.block.DeviceByDMUUID(ctx, mapperUUID); err != nil {
+		if block.IsDeviceNotFoundError(err) {
+			Logc(ctx).WithFields(fields).Debug("LUKS device not found; skipping close.")
+			return nil
+		}
+		return err
+	}
+	return s.closeDevice(ctx, mapperName)
+}
+
+func (s *service) closeDevice(ctx context.Context, mapperName string) error {
+	if err := s.crypt.Close(ctx, mapperName); err != nil {
+		// Idempotent: a device that's already gone is a successful close.
+		if cryptsetup.IsDeviceNotActiveError(err) {
+			return nil
+		}
+		return translateError(err)
+	}
+	return nil
+}
+
+func (s *service) resizeDevice(ctx context.Context, mapperName, passphrase string) error {
+	if err := s.crypt.Resize(ctx, mapperName, passphrase); err != nil {
+		if cryptsetup.IsIncorrectPassphraseError(err) {
+			return errors.IncorrectLUKSPassphraseError("no key available with this passphrase; %v", err)
+		}
+		return fmt.Errorf("could not resize LUKS device %s: %w", mapperName, translateError(err))
+	}
+	return nil
 }
 
 // constructMapperName builds the LUKS mapper name from the supplied internal name and

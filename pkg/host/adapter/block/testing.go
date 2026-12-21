@@ -18,6 +18,14 @@ func NewCryptDeviceForTest(name, dmName, dmUUID string) *Device {
 	return dev
 }
 
+// NewCryptDeviceOnForTest builds a Device for the dm crypt device /dev/<name> that sits on slaves,
+// without reading the host. It must not be used in production code.
+func NewCryptDeviceOnForTest(name, dmName, dmUUID string, slaves ...string) *Device {
+	dev := NewCryptDeviceForTest(name, dmName, dmUUID)
+	dev.slaves = slaves
+	return dev
+}
+
 // NewMapperDeviceForTest builds a Device for the dm device /dev/<name> with dm UUID dmUUID that sits on slaves,
 // without reading the host. It must not be used in production code.
 func NewMapperDeviceForTest(name, dmUUID string, slaves ...string) *Device {
@@ -47,6 +55,12 @@ func NewNumberedDeviceForTest(name string, major, minor uint32, partitions []str
 // It must not be used in production code.
 func NewSizedDeviceForTest(name string, sizeBytes uint64) *Device {
 	dev := NewDeviceForTest(name)
+	dev.size = sizeBytes
+	return dev
+}
+
+func NewSizedDMDeviceForTest(name, dmName, dmUUID string, sizeBytes uint64) *Device {
+	dev := NewCryptDeviceForTest(name, dmName, dmUUID)
 	dev.size = sizeBytes
 	return dev
 }

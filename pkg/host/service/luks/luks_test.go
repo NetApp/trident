@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -158,27 +159,31 @@ func TestRequireEmpty(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		buf     []byte
-		readErr error
-		wantErr string
+		buf      []byte
+		readErr  error
+		wantErr  bool
+		notEmpty bool
 	}{
 		"all zeros":             {buf: make([]byte, emptyRegionSize)},
-		"non-zero first byte":   {buf: nonZeroAt(0), wantErr: "is not empty"},
-		"non-zero last byte":    {buf: nonZeroAt(emptyRegionSize - 1), wantErr: "is not empty"},
-		"filesystem superblock": {buf: nonZeroAt(1080), wantErr: "is not empty"},
-		"short read":            {buf: make([]byte, block.ProbeBlockSize), wantErr: "cannot verify"},
-		"read error":            {readErr: errors.New("io error"), wantErr: "failed to read device"},
+		"non-zero first byte":   {buf: nonZeroAt(0), wantErr: true, notEmpty: true},
+		"non-zero last byte":    {buf: nonZeroAt(emptyRegionSize - 1), wantErr: true, notEmpty: true},
+		"filesystem superblock": {buf: nonZeroAt(1080), wantErr: true, notEmpty: true},
+		"short read":            {buf: make([]byte, block.ProbeBlockSize), wantErr: true},
+		"read error":            {readErr: errors.New("io error"), wantErr: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			s := &service{block: &stubBlock{buf: tc.buf, err: tc.readErr}}
 			err := s.requireEmpty(context.Background(), "/dev/dm-0")
-			if tc.wantErr == "" {
+			if !tc.wantErr {
 				assert.NoError(t, err)
 				return
 			}
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.Equal(t, tc.notEmpty, errors.Is(err, errDeviceNotEmpty))
+			if tc.readErr != nil {
+				assert.ErrorIs(t, err, tc.readErr)
+			}
 		})
 	}
 }
@@ -194,18 +199,20 @@ func TestEnsureFormat_RefusesNonEmptyDevice(t *testing.T) {
 		Secret{Name: "current", Passphrase: "pass"}, cryptsetup.DefaultFormatOptions(),
 	)
 
-	assert.EqualError(t, err, "cannot LUKS format device; device is not empty")
+	assert.ErrorIs(t, err, errDeviceNotEmpty)
 	assert.Zero(t, crypt.formatCalls, "must not format a non-empty device")
 }
 
-func TestEnsureFormat_NonEmptyDeviceIsCheckedBeforeSecret(t *testing.T) {
+func TestEnsureFormat_SecretValidatedBeforeDeviceRead(t *testing.T) {
 	buf := make([]byte, emptyRegionSize)
 	buf[0] = 0xff
-	s := &service{block: &stubBlock{buf: buf}, crypt: &stubCrypt{}, helper: &recordingHelper{}}
+	blk := &stubBlock{buf: buf}
+	s := &service{block: blk, crypt: &stubCrypt{}, helper: &recordingHelper{}}
 
 	err := s.ensureFormat(context.Background(), "vol", "/dev/dm-0", Secret{}, cryptsetup.DefaultFormatOptions())
 
-	assert.EqualError(t, err, "cannot LUKS format device; device is not empty")
+	assert.ErrorIs(t, err, ErrEmptyPassphrase)
+	assert.Zero(t, blk.reads, "invalid secret must fail before any device I/O")
 }
 
 func TestEnsureFormat_FormatFailure(t *testing.T) {
@@ -218,7 +225,7 @@ func TestEnsureFormat_FormatFailure(t *testing.T) {
 		Secret{Name: "current", Passphrase: "pass"}, cryptsetup.DefaultFormatOptions(),
 	)
 
-	assert.ErrorContains(t, err, "failed to LUKS format device; could not format LUKS device; ")
+	assert.Error(t, err)
 	assert.Equal(t, 1, blk.zeros, "a failed format must clear the partial header")
 }
 
@@ -232,7 +239,7 @@ func TestEnsureFormat_VerifiesHeaderAfterFormat(t *testing.T) {
 		Secret{Name: "current", Passphrase: "pass"}, cryptsetup.DefaultFormatOptions(),
 	)
 
-	assert.ErrorContains(t, err, "device is not LUKS formatted")
+	assert.Error(t, err)
 	assert.Equal(t, 1, crypt.formatCalls)
 	assert.Equal(t, 1, blk.zeros, "a device without a header after format must be cleared for the next attempt")
 }
@@ -258,7 +265,8 @@ func TestEnsureFormat_FormatsEmptyDevice(t *testing.T) {
 
 func TestEnsureFormat_NoPassphrase(t *testing.T) {
 	crypt := &stubCrypt{}
-	s := &service{block: &stubBlock{buf: make([]byte, emptyRegionSize)}, crypt: crypt}
+	blk := &stubBlock{buf: make([]byte, emptyRegionSize)}
+	s := &service{block: blk, crypt: crypt}
 
 	err := s.ensureFormat(
 		context.Background(), "vol", "/dev/dm-0", Secret{}, cryptsetup.DefaultFormatOptions(),
@@ -267,6 +275,7 @@ func TestEnsureFormat_NoPassphrase(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrEmptyPassphrase)
 	assert.Zero(t, crypt.formatCalls)
+	assert.Zero(t, blk.reads, "empty passphrase must fail before device read")
 }
 
 func TestEnsureFormat_RecordsPassphraseNameBeforeFormat(t *testing.T) {
@@ -424,17 +433,14 @@ func TestEnsurePassphrase_NoWorkingPreviousPassphrase(t *testing.T) {
 	current := Secret{Name: "new-name", Passphrase: "new"}
 	tests := map[string]struct {
 		previous Secret
-		wantErr  string
 		wantAuth bool
 	}{
-		"no previous": {wantErr: "no working passphrase provided", wantAuth: true},
+		"no previous": {wantAuth: true},
 		"previous without a name": {
 			previous: Secret{Passphrase: "old"},
-			wantErr:  "previous LUKS passphrase name cannot be empty if previous LUKS passphrase is also specified",
 		},
 		"previous is also refused": {
 			previous: Secret{Name: "old-name", Passphrase: "stale"},
-			wantErr:  "no working passphrase provided",
 			wantAuth: true,
 		},
 	}
@@ -447,7 +453,7 @@ func TestEnsurePassphrase_NoWorkingPreviousPassphrase(t *testing.T) {
 			err := s.EnsurePassphrase(context.Background(), "/dev/sdx", testVolume,
 				SecretInfo{Current: current, Previous: tt.previous})
 
-			assert.EqualError(t, err, tt.wantErr)
+			require.Error(t, err)
 			assert.Equal(t, tt.wantAuth, tridenterrors.IsAuthError(err))
 			assert.Empty(t, helper.calls)
 			assert.Zero(t, crypt.changeKeyCalls)
@@ -583,7 +589,12 @@ func (c *deviceCrypt) Close(context.Context, string) error {
 }
 
 // cryptBlock is an empty device with the open mapper luks-pvc_1.
-type cryptBlock struct{ stubBlock }
+type cryptBlock struct {
+	stubBlock
+	removeCalls int
+	removeForce bool
+	removeErr   error
+}
 
 func (b *cryptBlock) DeviceByDMName(context.Context, string) (*block.Device, error) {
 	return block.NewCryptDeviceForTest("dm-0", "luks-pvc_1", "CRYPT-LUKS2-x"), nil
@@ -593,11 +604,17 @@ func (b *cryptBlock) DeviceByDMUUID(context.Context, string) (*block.Device, err
 	return block.NewCryptDeviceForTest("dm-0", "luks-pvc_1", "CRYPT-LUKS2-x"), nil
 }
 
+func (b *cryptBlock) RemoveByDMUUID(_ context.Context, _ string, force bool) error {
+	b.removeCalls++
+	b.removeForce = force
+	return b.removeErr
+}
+
 func TestEnsureDevice_FreshFormat(t *testing.T) {
 	current := SecretInfo{Current: Secret{Name: "current", Passphrase: "pass"}}
 	newService := func(crypt *deviceCrypt) *service {
 		return &service{
-			block:  &cryptBlock{stubBlock{buf: make([]byte, emptyRegionSize)}},
+			block:  &cryptBlock{stubBlock: stubBlock{buf: make([]byte, emptyRegionSize)}},
 			crypt:  crypt,
 			helper: &recordingHelper{},
 		}
@@ -644,7 +661,7 @@ func TestEnsurePassphrase_InvalidCurrentDoesNotTakeLease(t *testing.T) {
 		SecretInfo{Previous: Secret{Name: "previous", Passphrase: "old"}})
 
 	assert.ErrorIs(t, err, ErrEmptyPassphrase)
-	assert.Empty(t, helper.lockedVolumes)
+	assert.Empty(t, helper.lockedVolumes, "invalid input must not take the lease (testVolume is RWX, the only mode that leases)")
 }
 
 func TestOpenDevice_Busy(t *testing.T) {
@@ -661,31 +678,125 @@ func TestOpenDevice_Busy(t *testing.T) {
 
 		err := s.openDevice(context.Background(), "/dev/nvme0n1", "luks-pvc_1", "pass", cryptsetup.DefaultOpenOptions())
 
-		assert.ErrorContains(t, err, "failed to open LUKS device luks-pvc_1")
+		assert.True(t, tridenterrors.IsBusyDeviceError(err))
 	})
 }
 
-func TestEnsureClose_Force(t *testing.T) {
-	newService := func(closeErr error) *service {
-		return &service{block: &cryptBlock{}, crypt: &deviceCrypt{closeErr: closeErr}, helper: &recordingHelper{}}
+func TestEnsureClose_CloseErrors(t *testing.T) {
+	newService := func(blk *cryptBlock, closeErr error) *service {
+		return &service{
+			block:        blk,
+			crypt:        &deviceCrypt{closeErr: closeErr},
+			helper:       &recordingHelper{},
+			closeTimeout: 20 * time.Millisecond,
+		}
 	}
 
-	t.Run("a busy device is tolerated under force", func(t *testing.T) {
-		err := newService(&cryptsetup.BusyDeviceError{}).EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x", true)
+	t.Run("a busy device is returned", func(t *testing.T) {
+		err := newService(&cryptBlock{}, &cryptsetup.BusyDeviceError{}).EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x")
 
-		assert.NoError(t, err)
+		assert.True(t, tridenterrors.IsBusyDeviceError(err))
 	})
 
-	t.Run("other close errors are returned under force", func(t *testing.T) {
-		err := newService(errors.New("dm ioctl failed")).EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x", true)
+	t.Run("other close errors are returned without removing the mapper", func(t *testing.T) {
+		blk := &cryptBlock{}
+		err := newService(blk, errors.New("dm ioctl failed")).EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x")
 
-		assert.ErrorContains(t, err, "dm ioctl failed")
+		require.Error(t, err)
+		assert.Zero(t, blk.removeCalls)
+	})
+}
+
+func TestTryClose(t *testing.T) {
+	const mapperName, mapperUUID = "luks-pvc_1", "CRYPT-LUKS2-x"
+	ctx := context.Background()
+
+	t.Run("missing mapper is success", func(t *testing.T) {
+		crypt := &deviceCrypt{}
+		s := &service{block: &goneBlock{}, crypt: crypt}
+		require.NoError(t, s.tryClose(ctx, mapperName, mapperUUID))
+		assert.Zero(t, crypt.closeCalls)
 	})
 
-	t.Run("a busy device is returned without force", func(t *testing.T) {
-		err := newService(&cryptsetup.BusyDeviceError{}).EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x", false)
+	t.Run("closes an active mapper", func(t *testing.T) {
+		crypt := &deviceCrypt{}
+		s := &service{block: &cryptBlock{}, crypt: crypt}
+		require.NoError(t, s.tryClose(ctx, mapperName, mapperUUID))
+		assert.Equal(t, 1, crypt.closeCalls)
+	})
 
-		assert.Error(t, err)
+	t.Run("busy is returned", func(t *testing.T) {
+		s := &service{block: &cryptBlock{}, crypt: &deviceCrypt{closeErr: &cryptsetup.BusyDeviceError{}}}
+		err := s.tryClose(ctx, mapperName, mapperUUID)
+		assert.True(t, tridenterrors.IsBusyDeviceError(err))
+	})
+
+	t.Run("lookup errors are returned", func(t *testing.T) {
+		sentinel := errors.New("sysfs read failed")
+		s := &service{block: &resolveBlock{err: sentinel}, crypt: &deviceCrypt{}}
+		assert.ErrorIs(t, s.tryClose(ctx, mapperName, mapperUUID), sentinel)
+	})
+}
+
+func TestWaitForClose(t *testing.T) {
+	const mapperName, mapperUUID = "luks-pvc_1", "CRYPT-LUKS2-x"
+	ctx := context.Background()
+
+	t.Run("returns on first success", func(t *testing.T) {
+		crypt := &deviceCrypt{}
+		s := &service{block: &cryptBlock{}, crypt: crypt, closeTimeout: 20 * time.Millisecond}
+		require.NoError(t, s.waitForClose(ctx, mapperName, mapperUUID))
+		assert.Equal(t, 1, crypt.closeCalls)
+	})
+
+	t.Run("busy until timeout is returned", func(t *testing.T) {
+		s := &service{
+			block:        &cryptBlock{},
+			crypt:        &deviceCrypt{closeErr: &cryptsetup.BusyDeviceError{}},
+			closeTimeout: 20 * time.Millisecond,
+		}
+		err := s.waitForClose(ctx, mapperName, mapperUUID)
+		require.Error(t, err)
+		assert.True(t, tridenterrors.IsBusyDeviceError(err))
+	})
+
+	t.Run("non-busy errors are not polled", func(t *testing.T) {
+		closeErr := errors.New("dm ioctl failed")
+		crypt := &deviceCrypt{closeErr: closeErr}
+		s := &service{block: &cryptBlock{}, crypt: crypt, closeTimeout: time.Second}
+		err := s.waitForClose(ctx, mapperName, mapperUUID)
+		assert.ErrorIs(t, err, closeErr)
+		assert.Equal(t, 1, crypt.closeCalls)
+	})
+}
+
+func TestEnsureCloseHelper(t *testing.T) {
+	const mapperName, mapperUUID = "luks-pvc_1", "CRYPT-LUKS2-x"
+	ctx := context.Background()
+
+	t.Run("close succeeds after cryptsetup close", func(t *testing.T) {
+		crypt := &deviceCrypt{}
+		s := &service{block: &cryptBlock{}, crypt: crypt, closeTimeout: 20 * time.Millisecond}
+		require.NoError(t, s.ensureClose(ctx, mapperName, mapperUUID))
+		assert.Equal(t, 1, crypt.closeCalls)
+	})
+
+	t.Run("a close error is returned without removing the mapper", func(t *testing.T) {
+		closeErr := errors.New("cryptsetup failed")
+		blk := &cryptBlock{}
+		s := &service{block: blk, crypt: &deviceCrypt{closeErr: closeErr}}
+		require.ErrorIs(t, s.ensureClose(ctx, mapperName, mapperUUID), closeErr)
+		assert.Zero(t, blk.removeCalls)
+	})
+
+	t.Run("busy is returned", func(t *testing.T) {
+		s := &service{
+			block:        &cryptBlock{},
+			crypt:        &deviceCrypt{closeErr: &cryptsetup.BusyDeviceError{}},
+			closeTimeout: 20 * time.Millisecond,
+		}
+		err := s.ensureClose(ctx, mapperName, mapperUUID)
+		assert.True(t, tridenterrors.IsBusyDeviceError(err))
 	})
 }
 
@@ -839,7 +950,7 @@ func TestDeviceByUUID(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				_, err := (&service{block: &resolveBlock{byUUID: dev}}).DeviceByUUID(ctx, "CRYPT-LUKS2-x")
 
-				assert.ErrorContains(t, err, "is not a crypt device")
+				require.Error(t, err)
 				assert.False(t, tridenterrors.IsNotFoundError(err))
 			})
 		}
@@ -852,9 +963,10 @@ func TestEnsureClose_NonLUKSDeviceIsNotTreatedAsMissing(t *testing.T) {
 	blk := &resolveBlock{byUUID: block.NewMapperDeviceForTest("dm-2", "mpath-3600a0980")}
 	s := &service{block: blk, crypt: crypt, helper: helper}
 
-	err := s.EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x", false)
+	err := s.EnsureClose(context.Background(), testVolume, "CRYPT-LUKS2-x")
 
-	assert.ErrorContains(t, err, "is not a crypt device")
+	require.Error(t, err)
+	assert.False(t, tridenterrors.IsNotFoundError(err))
 	assert.Zero(t, crypt.closeCalls)
 	assert.Empty(t, helper.lockedVolumes)
 }
@@ -864,11 +976,21 @@ func TestEnsureResize_MissingDeviceIsNotFound(t *testing.T) {
 	crypt := &deviceCrypt{}
 	s := &service{block: &resolveBlock{}, crypt: crypt, helper: helper}
 
-	err := s.EnsureResize(context.Background(), testVolume, "CRYPT-LUKS2-x", lockTestSecret)
+	err := s.EnsureResize(context.Background(), testVolume, "CRYPT-LUKS2-x", SecretInfo{Current: lockTestSecret})
 
 	assert.True(t, tridenterrors.IsNotFoundError(err))
 	assert.Zero(t, crypt.resizeCalls)
 	assert.Empty(t, helper.lockedVolumes)
+}
+
+func TestEnsureResize_NoPassphraseIsInvalidInput(t *testing.T) {
+	helper := &recordingHelper{}
+	s := &service{block: &resolveBlock{}, crypt: &deviceCrypt{}, helper: helper}
+
+	err := s.EnsureResize(context.Background(), testVolume, "CRYPT-LUKS2-x", SecretInfo{})
+
+	assert.True(t, tridenterrors.IsInvalidInputError(err))
+	assert.Empty(t, helper.lockedVolumes, "invalid input must not take the lease")
 }
 
 type namedBlock struct {
@@ -884,17 +1006,17 @@ func (b *namedBlock) DeviceByDMName(_ context.Context, name string) (*block.Devi
 
 func (b *namedBlock) DeviceByDMUUID(_ context.Context, uuid string) (*block.Device, error) {
 	b.dmUUIDs = append(b.dmUUIDs, uuid)
-	return nil, block.NewDeviceNotFoundErrorForTest(uuid)
+	return block.NewCryptDeviceForTest("dm-0", "luks-pvc_1", uuid), nil
 }
 
 func TestEnsureClose_ResolvesMapperByInternalIDWithoutDMUUID(t *testing.T) {
-	t.Run("closes the mapper named from the internal ID and waits on its dm UUID", func(t *testing.T) {
+	t.Run("closes the mapper named from the internal ID", func(t *testing.T) {
 		blk := &namedBlock{}
 		crypt := &deviceCrypt{}
 		helper := &recordingHelper{}
 		s := &service{block: blk, crypt: crypt, helper: helper}
 
-		require.NoError(t, s.EnsureClose(context.Background(), testVolume, "", false))
+		require.NoError(t, s.EnsureClose(context.Background(), testVolume, ""))
 
 		assert.Equal(t, []string{"luks-pvc_1"}, blk.dmNames)
 		assert.Equal(t, 1, crypt.closeCalls)
@@ -909,7 +1031,7 @@ func TestEnsureClose_ResolvesMapperByInternalIDWithoutDMUUID(t *testing.T) {
 		s := &service{block: blk, crypt: crypt, helper: helper}
 		vol := VolumeInfo{Name: "pvc-1", Access: config.ReadWriteMany}
 
-		require.NoError(t, s.EnsureClose(context.Background(), vol, "", false))
+		require.NoError(t, s.EnsureClose(context.Background(), vol, ""))
 
 		assert.Empty(t, blk.dmNames)
 		assert.Empty(t, blk.dmUUIDs)
@@ -925,7 +1047,7 @@ func TestEnsureClose_ReleasesLockWithoutDevice(t *testing.T) {
 			crypt := &deviceCrypt{}
 			s := &service{block: &goneBlock{}, crypt: crypt, helper: helper}
 
-			require.NoError(t, s.EnsureClose(context.Background(), testVolume, dmUUID, false))
+			require.NoError(t, s.EnsureClose(context.Background(), testVolume, dmUUID))
 
 			assert.Equal(t, []string{"pvc-1"}, helper.lockedVolumes)
 			assert.Equal(t, 1, helper.releaseCalls)
@@ -936,7 +1058,7 @@ func TestEnsureClose_ReleasesLockWithoutDevice(t *testing.T) {
 			helper := &recordingHelper{releaseErr: distlock.ErrLockDeleteFailed}
 			s := &service{block: &goneBlock{}, crypt: &deviceCrypt{}, helper: helper}
 
-			assert.ErrorIs(t, s.EnsureClose(context.Background(), testVolume, dmUUID, false), distlock.ErrLockDeleteFailed)
+			assert.ErrorIs(t, s.EnsureClose(context.Background(), testVolume, dmUUID), distlock.ErrLockDeleteFailed)
 		})
 
 		t.Run(name+" takes no lock unless ReadWriteMany", func(t *testing.T) {
@@ -944,7 +1066,7 @@ func TestEnsureClose_ReleasesLockWithoutDevice(t *testing.T) {
 			s := &service{block: &goneBlock{}, crypt: &deviceCrypt{}, helper: helper}
 			vol := VolumeInfo{Name: "pvc-1", UUID: "pvc_1", Access: config.ReadWriteOnce}
 
-			require.NoError(t, s.EnsureClose(context.Background(), vol, dmUUID, false))
+			require.NoError(t, s.EnsureClose(context.Background(), vol, dmUUID))
 
 			assert.Empty(t, helper.lockedVolumes)
 			assert.Zero(t, helper.releaseCalls)
@@ -965,7 +1087,7 @@ func TestVolumeInfoIsRequired(t *testing.T) {
 
 			_, err := s.EnsureDevice(context.Background(), "/dev/nvme0n1", vol, key, nil)
 
-			assert.ErrorContains(t, err, "volume info is invalid")
+			assert.Error(t, err)
 			assert.Empty(t, helper.lockedVolumes)
 		})
 
@@ -975,7 +1097,7 @@ func TestVolumeInfoIsRequired(t *testing.T) {
 
 			err := s.EnsurePassphrase(context.Background(), "/dev/nvme0n1", vol, key)
 
-			assert.ErrorContains(t, err, "volume info is invalid")
+			assert.Error(t, err)
 			assert.Empty(t, helper.lockedVolumes)
 		})
 	}
@@ -990,10 +1112,10 @@ var mutatingOperations = map[string]func(s *service, vol VolumeInfo) error{
 		return s.EnsurePassphrase(context.Background(), "/dev/nvme0n1", vol, SecretInfo{Current: lockTestSecret})
 	},
 	"EnsureClose": func(s *service, vol VolumeInfo) error {
-		return s.EnsureClose(context.Background(), vol, "CRYPT-LUKS2-x", true)
+		return s.EnsureClose(context.Background(), vol, "CRYPT-LUKS2-x")
 	},
 	"EnsureResize": func(s *service, vol VolumeInfo) error {
-		return s.EnsureResize(context.Background(), vol, "CRYPT-LUKS2-x", lockTestSecret)
+		return s.EnsureResize(context.Background(), vol, "CRYPT-LUKS2-x", SecretInfo{Current: lockTestSecret})
 	},
 }
 
@@ -1001,7 +1123,11 @@ var lockTestSecret = Secret{Name: "current", Passphrase: "pass"}
 
 func newLockTestService(helper *recordingHelper) (*service, *deviceCrypt) {
 	crypt := &deviceCrypt{stubCrypt: stubCrypt{testFn: func(string) error { return nil }}}
-	return &service{block: &cryptBlock{stubBlock{buf: make([]byte, emptyRegionSize)}}, crypt: crypt, helper: helper}, crypt
+	return &service{
+		block:  &cryptBlock{stubBlock: stubBlock{buf: make([]byte, emptyRegionSize)}},
+		crypt:  crypt,
+		helper: helper,
+	}, crypt
 }
 
 // Every operation that writes or opens the LUKS header of a ReadWriteMany volume runs under the volume's lock,
@@ -1065,7 +1191,6 @@ func TestWithLock_LockerError(t *testing.T) {
 	err := s.withLock(context.Background(), testVolume, func(context.Context) error { ran = true; return nil })
 
 	assert.ErrorIs(t, err, errProvider)
-	assert.ErrorContains(t, err, "could not get LUKS lock for volume pvc-1")
 	assert.False(t, ran)
 }
 

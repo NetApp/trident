@@ -15,9 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/netapp/trident/config"
 	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
 	"github.com/netapp/trident/mocks/mock_utils/mock_limiter"
-	hostnvme "github.com/netapp/trident/pkg/host/storage/block/nvme"
+	hostblock "github.com/netapp/trident/pkg/host/storage/block"
 	"github.com/netapp/trident/pkg/locks"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/errors"
@@ -118,10 +119,8 @@ func TestAttach_SharedTargetPreservedInBothTrackingWrites(t *testing.T) {
 				).Return(nil)
 				mocks.ISCSI.EXPECT().AddSession(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
 			case FCP:
-				mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
-				mocks.FCP.EXPECT().EnsureVolumeFormattedAndMounted(
-					gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-				).Return(nil)
+				mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).
+					Return(&models.VolumeAttachState{}, nil)
 			}
 
 			err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: publishInfo})
@@ -474,85 +473,84 @@ func TestAttachISCSIVolume_LUKSLockAcquireConflict(t *testing.T) {
 	assert.True(t, errors.IsVolumeStateError(err), "expected VolumeStateError, got: %v", err)
 }
 
-func TestEnsureAttachFCPVolume_Success(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), publishInfo, AttachFCPVolumeTimeoutShort).
-		Return(int64(0), nil)
-
-	mpathSize, err := core.ensureAttachFCPVolume(context.Background(), publishInfo, AttachFCPVolumeTimeoutShort)
-	require.NoError(t, err)
-	assert.Equal(t, int64(0), mpathSize)
-}
-
-func TestEnsureAttachFCPVolume_Error(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(int64(0), errors.New("fcp login failed"))
-
-	_, err := core.ensureAttachFCPVolume(context.Background(), publishInfo, AttachFCPVolumeTimeoutShort)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fcp login failed")
-	// FCP has no CHAP concept, so no controller calls should ever be made here.
+// attachFCP runs Core.Attach for an FCP volume and returns the tracking info of its final write.
+func attachFCP(
+	core *Core, mocks *testMocks, publishInfo *models.VolumePublishInfo, secrets map[string]string,
+) (*models.VolumeTrackingInfo, error) {
+	var tracked *models.VolumeTrackingInfo
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, trackingInfo *models.VolumeTrackingInfo) error {
+			tracked = trackingInfo
+			return nil
+		}).Times(2)
+	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: publishInfo, Secrets: secrets})
+	return tracked, err
 }
 
 func TestAttachFCPVolume_Success(t *testing.T) {
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(FCP)
+	publishInfo.DevicePath = ""
+	publishInfo.FilesystemType = ""
+	devices := models.BlockDeviceStack{
+		{ID: "sdc", Type: models.BlockDeviceDisk, Name: "sdc"},
+		{ID: "3600a0980", Type: models.BlockDeviceMpath, Name: "dm-3", Base: "sdc"},
+	}
 
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), publishInfo, gomock.Any()).Return(int64(0), nil)
-	mocks.FCP.EXPECT().EnsureVolumeFormattedAndMounted(
-		gomock.Any(), publishInfo.InternalID, "", publishInfo, false, false,
-	).Return(nil)
+	mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", &models.VolumeAttachSpec{
+		VolumeAccessInfo: publishInfo.VolumeAccessInfo,
+		InternalID:       publishInfo.InternalID,
+		VolumeMode:       publishInfo.VolumeMode,
+	}).Return(
+		&models.VolumeAttachState{
+			BlockAttachInfo: models.BlockAttachInfo{Devices: devices},
+			DevicePath:      "/dev/dm-3",
+			Filesystem:      "ext4",
+		}, nil)
 
-	err := core.attachFCPVolume(context.Background(), "test-volume", publishInfo, nil)
+	tracked, err := attachFCP(core, mocks, publishInfo, nil)
+	assert.NoError(t, err)
+	assert.Equal(t, "/dev/dm-3", tracked.DevicePath, "the tracking write records the path the driver reports")
+	assert.Equal(t, "ext4", tracked.FilesystemType, "the tracking write records the resolved filesystem")
+	assert.Equal(t, devices, tracked.Devices, "the tracking write records the device stack")
+}
+
+// The spec carries the LUKS secrets and access mode the driver needs to lease RWX volumes.
+func TestAttachFCPVolume_SpecCarriesSecretsAndAccessMode(t *testing.T) {
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(FCP)
+	publishInfo.LUKSEncryption = "true"
+	publishInfo.ProvisionerAccessMode = config.ReadWriteMany
+	publishInfo.GlobalMount = "/var/lib/trident/staging/test-volume"
+	secrets := map[string]string{"luks-passphrase-name": "A", "luks-passphrase": "secretA"}
+
+	mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).DoAndReturn(
+		func(_ context.Context, _ string, spec *models.VolumeAttachSpec) (*models.VolumeAttachState, error) {
+			assert.Empty(t, spec.MountPoint, "stage never mounts")
+			assert.True(t, spec.Encryption.IsLUKS())
+			assert.Equal(t, config.ReadWriteMany, spec.ProvisionerAccessMode)
+			assert.Equal(t, secrets, spec.Secrets)
+			return &models.VolumeAttachState{}, nil
+		})
+
+	_, err := attachFCP(core, mocks, publishInfo, secrets)
 	assert.NoError(t, err)
 }
 
-func TestAttachFCPVolume_AttachError(t *testing.T) {
+// The tracking info is written even when the attach fails, so unstage can clean up.
+func TestAttachFCPVolume_AttachErrorRecordsAttachState(t *testing.T) {
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(FCP)
+	devices := models.BlockDeviceStack{{ID: "3600a0980", Type: models.BlockDeviceMpath, Name: "dm-3"}}
 
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).
-		Return(int64(0), errors.New("fcp attach failed"))
+	mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(
+		&models.VolumeAttachState{BlockAttachInfo: models.BlockAttachInfo{Devices: devices}},
+		errors.New("fcp attach failed"))
 
-	err := core.attachFCPVolume(context.Background(), "test-volume", publishInfo, nil)
+	tracked, err := attachFCP(core, mocks, publishInfo, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "fcp attach failed")
-}
-
-func TestAttachFCPVolume_FormatMountError(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(0), nil)
-	mocks.FCP.EXPECT().EnsureVolumeFormattedAndMounted(
-		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-	).Return(errors.New("mkfs failed"))
-
-	err := core.attachFCPVolume(context.Background(), "test-volume", publishInfo, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "mkfs failed")
-}
-
-func TestAttachFCPVolume_GratuitousResizeFailureIsSwallowed(t *testing.T) {
-	core, mocks := newTestCore(t)
-	publishInfo := samplePublishInfo(FCP)
-	publishInfo.FilesystemType = "raw"
-	publishInfo.DevicePath = ""
-
-	mocks.FCP.EXPECT().AttachVolumeRetry(gomock.Any(), gomock.Any(), gomock.Any()).Return(int64(1048576), nil)
-	mocks.FCP.EXPECT().EnsureVolumeFormattedAndMounted(
-		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
-	).Return(nil)
-	mocks.FCP.EXPECT().IsAlreadyAttached(gomock.Any(), int(publishInfo.FCPLunNumber), publishInfo.FCTargetWWNN).
-		Return(false)
-
-	err := core.attachFCPVolume(context.Background(), "test-volume", publishInfo, nil)
-	assert.NoError(t, err)
+	assert.Equal(t, devices, tracked.Devices)
 }
 
 // attachNVMe runs Core.Attach for an NVMe volume and returns the tracking info of its final write.
@@ -645,6 +643,48 @@ func TestAttachNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
 	}
 }
 
+func TestAttachFCPVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(nil).Times(2)
+			mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(
+				&models.VolumeAttachState{}, tc.err)
+
+			err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: samplePublishInfo(FCP)})
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
+// Passphrase-wrapped lease conflicts must stay ErrorIs(conflict) after orchestratorError so CSI can retry.
+func TestAttach_FCPPassphraseLeaseConflictIsRetriable(t *testing.T) {
+	core, mocks := newTestCore(t)
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	passErr := hostblock.NewLUKSPassphraseError(
+		fmt.Errorf("could not set LUKS volume passphrase; %w", conflict))
+
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(nil).Times(2)
+	mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(
+		&models.VolumeAttachState{}, passErr)
+
+	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: samplePublishInfo(FCP)})
+
+	assert.True(t, errors.IsVolumeStateError(err))
+	assert.ErrorIs(t, err, distlock.ErrLockAcquireConflict)
+	assert.True(t, hostblock.IsLUKSPassphraseError(err))
+}
+
 // A failed tracking write after a failed NVMe attach must not hide the lease error's type from the CSI frontend.
 func TestAttach_NVMeLeaseConflictSurvivesTrackingWriteFailure(t *testing.T) {
 	core, mocks := newTestCore(t)
@@ -655,6 +695,20 @@ func TestAttach_NVMeLeaseConflictSurvivesTrackingWriteFailure(t *testing.T) {
 	mocks.NVMeDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(&models.VolumeAttachState{}, conflict)
 
 	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: samplePublishInfo(NVMe)})
+
+	assert.True(t, errors.IsVolumeStateError(err))
+	assert.ErrorContains(t, err, "could not write tracking file")
+}
+
+func TestAttach_FCPLeaseConflictSurvivesTrackingWriteFailure(t *testing.T) {
+	core, mocks := newTestCore(t)
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().WriteTrackingInfo(gomock.Any(), "test-volume", gomock.Any()).Return(errors.New("disk full"))
+	mocks.FCPDriver.EXPECT().Attach(gomock.Any(), "test-volume", gomock.Any()).Return(&models.VolumeAttachState{}, conflict)
+
+	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: samplePublishInfo(FCP)})
 
 	assert.True(t, errors.IsVolumeStateError(err))
 	assert.ErrorContains(t, err, "could not write tracking file")
@@ -671,12 +725,12 @@ func TestAttachNVMeVolume_PassphraseErrorReturnsAttachState(t *testing.T) {
 			DevicePath:      "/dev/nvme0n1",
 			Filesystem:      "ext4",
 		},
-		fmt.Errorf("attach: %w", hostnvme.NewLUKSPassphraseError(errors.New("could not set LUKS volume passphrase; boom"))))
+		fmt.Errorf("attach: %w", hostblock.NewLUKSPassphraseError(errors.New("could not set LUKS volume passphrase; boom"))))
 
 	tracked, err := attachNVMe(core, mocks, publishInfo, nil)
 
 	require.Error(t, err)
-	assert.True(t, hostnvme.IsLUKSPassphraseError(err))
+	assert.True(t, hostblock.IsLUKSPassphraseError(err))
 	assert.Contains(t, err.Error(), "could not set LUKS volume passphrase")
 	assert.Equal(t, devices, tracked.Devices, "state is recorded on error so unstage can clean up")
 	assert.Equal(t, "/dev/nvme0n1", tracked.DevicePath)
@@ -701,7 +755,7 @@ func TestAttach_NVMeWritesAttachStateToTrackingInfoOnError(t *testing.T) {
 			DevicePath:      "/dev/nvme3n1",
 			Filesystem:      "xfs",
 		},
-		hostnvme.NewLUKSPassphraseError(errors.New("could not set LUKS volume passphrase; boom")))
+		hostblock.NewLUKSPassphraseError(errors.New("could not set LUKS volume passphrase; boom")))
 
 	err := core.Attach(context.Background(), "test-volume", AttachRequest{PublishInfo: publishInfo})
 
@@ -792,12 +846,6 @@ func TestAttachProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 			name: "iSCSI", key: attachISCSIVolumeKey, protocol: ISCSI,
 			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
 				return core.attachISCSIVolume(ctx, "test-volume", publishInfo, nil, distlock.NewNoopLock())
-			},
-		},
-		{
-			name: "FCP", key: attachFCPVolumeKey, protocol: FCP,
-			attach: func(ctx context.Context, core *Core, publishInfo *models.VolumePublishInfo) error {
-				return core.attachFCPVolume(ctx, "test-volume", publishInfo, nil)
 			},
 		},
 	}

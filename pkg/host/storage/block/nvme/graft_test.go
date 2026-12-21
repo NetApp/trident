@@ -44,6 +44,26 @@ func graftState() *models.VolumeAttachState {
 	return state
 }
 
+func TestGraft_InvalidInputs(t *testing.T) {
+	ctx := context.Background()
+
+	_, err := newDriver().Graft(ctx, nil, graftRequest([]string{"1.1.1.1"}))
+	assert.EqualError(t, err, "cannot graft NVMe volume with no attachment state")
+
+	_, err = newDriver().Graft(ctx, graftState(), nil)
+	assert.EqualError(t, err, "cannot graft NVMe volume with no request")
+}
+
+func TestPrune_InvalidInputs(t *testing.T) {
+	ctx := context.Background()
+
+	err := newDriver().Prune(ctx, nil, &models.PruneAttachmentRequest{})
+	assert.EqualError(t, err, "cannot prune NVMe volume with no attachment state")
+
+	err = newDriver().Prune(ctx, graftState(), nil)
+	assert.EqualError(t, err, "cannot prune NVMe volume with no request")
+}
+
 func TestGraft(t *testing.T) {
 	ctx := context.Background()
 	namespace := models.BlockDeviceInfo{ID: "ns-1", Type: models.BlockDeviceDisk, Name: "nvme1n1"}

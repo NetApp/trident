@@ -7,6 +7,7 @@ import (
 	"os"
 
 	. "github.com/netapp/trident/logging"
+	"github.com/netapp/trident/pkg/host/storage"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
@@ -59,7 +60,13 @@ func (c *Core) Unmount(ctx context.Context, volume string, req UnmountRequest) e
 func (c *Core) unmountVolume(
 	ctx context.Context, volume, targetPath string, protocol models.StorageProtocol,
 ) error {
-	if protocol != NVMe {
+	var driver storage.Protocol
+	switch protocol {
+	case NVMe:
+		driver = c.nvmeDriver
+	case FCP:
+		driver = c.fcpDriver
+	default:
 		return c.unmountGeneric(ctx, volume, targetPath)
 	}
 
@@ -71,7 +78,7 @@ func (c *Core) unmountVolume(
 		}
 		return errors.InternalError("could not check if the target path (%s) is a directory; %v", targetPath, err)
 	}
-	if err := c.nvmeDriver.Unmount(ctx, volume, &models.VolumeUnmountSpec{MountPoint: targetPath}); err != nil {
+	if err := driver.Unmount(ctx, volume, &models.VolumeUnmountSpec{MountPoint: targetPath}); err != nil {
 		return err
 	}
 	return c.removeUnmountedTarget(ctx, volume, targetPath)

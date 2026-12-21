@@ -354,11 +354,11 @@ func performProtocolSpecificReconciliation(ctx context.Context, trackingInfo *mo
 			}
 			return atLeastOneConditionMet, nil
 		} else if trackingInfo.SANType == sa.FCP {
-			atLeastOneConditionMet, err = fcpUtils.ReconcileFCPVolumeInfo(ctx, trackingInfo)
-			if err != nil {
-				return false, fmt.Errorf("unable to reconcile FCP volume info: %v", err)
-			}
-			return atLeastOneConditionMet, nil
+			// FCP tracking files are always kept here. A false "gone" is destructive: it leaks the
+			// SCSI/mpath/LUKS device stack. A false "may exist" is harmless: NodeUnstageVolume runs,
+			// finds the devices already gone, and removes the tracking file itself. The node core's
+			// detach and the kubelet's unstage loop already own this cleanup path.
+			return true, nil
 		}
 	}
 

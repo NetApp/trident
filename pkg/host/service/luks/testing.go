@@ -11,3 +11,14 @@ func NewDeviceForTest(name, mapperName, dmUUID string) *Device {
 	dev := block.NewCryptDeviceForTest(name, mapperName, dmUUID)
 	return newDevice(dev, dev.DMInfo())
 }
+
+func NewSizedDeviceForTest(name, mapperName, dmUUID string, sizeBytes uint64) *Device {
+	dev := block.NewSizedDMDeviceForTest(name, mapperName, dmUUID, sizeBytes)
+	return newDevice(dev, dev.DMInfo())
+}
+
+func NewFreshFormatDeviceForTest(name, mapperName, dmUUID string) *Device {
+	dev := NewDeviceForTest(name, mapperName, dmUUID)
+	dev.freshFormat = true
+	return dev
+}

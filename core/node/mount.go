@@ -80,7 +80,16 @@ func (c *Core) Mount(ctx context.Context, volumeID string, req MountRequest) err
 	case SMB:
 		return c.mountSMBVolume(ctx, volumeID, targetPath, publishInfo)
 	case FCP:
-		return c.mountFCPVolume(ctx, volumeID, targetPath, publishInfo, req.Secrets)
+		spec := &models.VolumeMountSpec{
+			MountPoint:   targetPath,
+			MountOptions: publishInfo.MountOptions,
+			InternalID:   publishInfo.InternalID,
+			Secrets:      req.Secrets,
+		}
+		if err = c.fcpDriver.Mount(ctx, volumeID, trackingInfo.AttachState(), spec); err != nil {
+			return orchestratorError(err)
+		}
+		return c.nodeHelper.AddPublishedPath(ctx, volumeID, targetPath)
 	case ISCSI:
 		locker, err := c.nodeHelper.LockFor(ctx, volumeID, publishInfo)
 		if err != nil {
@@ -185,40 +194,6 @@ func (c *Core) mountSMBVolume(
 	}
 
 	return c.nodeHelper.AddPublishedPath(ctx, volumeID, targetPath)
-}
-
-func (c *Core) mountFCPVolume(
-	ctx context.Context, volumeID, targetPath string, publishInfo *models.VolumePublishInfo, secrets map[string]string,
-) error {
-	Logc(ctx).Debug(">>>> mountFCPVolume")
-	defer Logc(ctx).Debug("<<<< mountFCPVolume")
-
-	release, err := c.acquireLimiter(ctx, mountFCPVolumeKey)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	devicePath := publishInfo.DevicePath
-	if convert.ToBool(publishInfo.LUKSEncryption) {
-		var luksDevice luks.Device
-		if luks.IsLegacyDevicePath(devicePath) {
-			luksDevice, err = luks.NewDeviceFromMappingPath(ctx, c.cmd, c.dev, devicePath, publishInfo.InternalID)
-			if err != nil {
-				return err
-			}
-		} else {
-			luksDevice = luks.NewDevice(devicePath, publishInfo.InternalID, c.cmd, c.dev)
-		}
-
-		if err = ensureLUKSVolumePassphrase(ctx, luksDevice, volumeID, secrets, c.controller); err != nil {
-			Logc(ctx).WithError(err).Error("Failed to ensure current LUKS passphrase.")
-		}
-
-		devicePath = luksDevice.MappedDevicePath()
-	}
-
-	return c.mountDeviceAtTargetPath(ctx, volumeID, targetPath, devicePath, publishInfo)
 }
 
 // mountDeviceAtTargetPath mounts a raw block device at targetPath, shared by the FCP and iSCSI publish paths.

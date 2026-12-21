@@ -24,7 +24,6 @@ import (
 	"github.com/netapp/trident/pkg/capacity"
 	"github.com/netapp/trident/pkg/convert"
 	sa "github.com/netapp/trident/storage_attribute"
-	"github.com/netapp/trident/utils"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
@@ -382,27 +381,6 @@ func RemoveSCSIDeviceByPublishInfo(ctx context.Context, publishInfo *tridentmode
 		} else {
 			// Inform the host about the device removal
 			if _, err := iscsiClient.PrepareDeviceForRemoval(ctx, deviceInfo, publishInfo, nil, true, false); err != nil {
-				Logc(ctx).WithError(err).WithFields(fields).Error("Error removing device.")
-			}
-		}
-	} else if publishInfo.SANType == sa.FCP {
-		hostSessionMap := utils.FcpUtils.GetFCPHostSessionMapForTarget(ctx, publishInfo.FCTargetWWNN)
-		fields := LogFields{"targetIQN": publishInfo.FCTargetWWNN}
-		if len(hostSessionMap) == 0 {
-			Logc(ctx).WithFields(fields).Error("Could not find host session for target WWNN.")
-			return
-		}
-
-		deviceInfo, err := utils.FcpClient.GetDeviceInfoForFCPLUN(ctx, hostSessionMap, int(publishInfo.FCPLunNumber),
-			publishInfo.FCTargetWWNN, false)
-		if err != nil {
-			Logc(ctx).WithError(err).WithFields(fields).Error("Error getting device info.")
-		} else if deviceInfo == nil {
-			Logc(ctx).WithFields(fields).Error("No device info found.")
-		} else {
-			// Inform the host about the device removal
-			if _, err := iscsiClient.PrepareDeviceForRemoval(ctx, deviceInfo, publishInfo, nil, true,
-				false); err != nil {
 				Logc(ctx).WithError(err).WithFields(fields).Error("Error removing device.")
 			}
 		}

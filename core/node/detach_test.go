@@ -15,21 +15,11 @@ import (
 	"go.uber.org/mock/gomock"
 
 	mockNodeHelpers "github.com/netapp/trident/mocks/mock_frontend/mock_csi/mock_node_helpers"
-	"github.com/netapp/trident/mocks/mock_utils/mock_fcp"
 	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	"github.com/netapp/trident/utils/errors"
 	"github.com/netapp/trident/utils/models"
 )
-
-// withMockedFcpUtils swaps the package-level fcpUtils var for a mock for the duration of a test.
-func withMockedFcpUtils(t *testing.T) *mock_fcp.MockFcpReconcileUtils {
-	origFcpUtils := fcpUtils
-	mock := mock_fcp.NewMockFcpReconcileUtils(gomock.NewController(t))
-	fcpUtils = mock
-	t.Cleanup(func() { fcpUtils = origFcpUtils })
-	return mock
-}
 
 // withMockedIscsiUtils swaps the package-level iscsiUtils var for a mock for the duration of a test.
 func withMockedIscsiUtils(t *testing.T) *mock_iscsi.MockIscsiReconcileUtils {
@@ -230,217 +220,6 @@ func TestDetachSMBVolume_DeleteTrackingInfoErrorTakesPrecedence(t *testing.T) {
 	// detachSMBVolume returns the DeleteTrackingInfo error, masking the unmount error.
 	assert.Contains(t, err.Error(), "delete failed")
 	assert.NotContains(t, err.Error(), "unmount failed")
-}
-
-func TestDetachFCPVolume_GetDevicesForLUNError(t *testing.T) {
-	core, _ := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), publishInfo.FCTargetWWNN).
-		Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(int(publishInfo.FCPLunNumber), gomock.Any()).
-		Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return(nil, errors.New("sysfs read failed"))
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not get devices for LUN")
-}
-
-func TestDetachFCPVolume_NoDevicesFound_CleansUpTrackingOnly(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{}, nil)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(
-		gomock.Any(), publishInfo.DevicePath, uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay,
-	).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_NoDevicesFound_LUKSTeardownNonLegacyPath(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	publishInfo.LUKSEncryption = "true"
-	publishInfo.DevicePath = "/dev/mapper/mpatha" // no "luks" substring -> non-legacy branch
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{}, nil)
-	mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(publishInfo.DevicePath).
-		Return("/dev/mapper/luks-uuid", nil)
-	mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(gomock.Any(), "/dev/mapper/luks-uuid").Return(nil)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(
-		gomock.Any(), publishInfo.DevicePath, gomock.Any(), gomock.Any(),
-	).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_GetDeviceInfoError(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), int(publishInfo.FCPLunNumber),
-		publishInfo.FCTargetWWNN, false).Return(nil, errors.New("scan failed"))
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "could not get device info")
-}
-
-func TestDetachFCPVolume_DeviceInfoNil_ReturnsNil(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(nil, nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_Success(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(deviceInfo, nil)
-	mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, publishInfo, nil, false, false).
-		Return("/dev/mapper/mpatha", nil)
-	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), publishInfo.GlobalMount).Return(nil)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(
-		gomock.Any(), "/dev/mapper/mpatha", uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay,
-	).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_PrepareDeviceForRemovalError_ReturnsErr(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(deviceInfo, nil)
-	mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, publishInfo, nil, false, false).
-		Return("", errors.New("device busy"))
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "device busy")
-}
-
-func TestDetachFCPVolume_SameLunNumberError_RetriesWithAllTrackingFiles(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(deviceInfo, nil)
-	gomock.InOrder(
-		mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, publishInfo, nil, false, false).
-			Return("", errors.FCPSameLunNumberError("same LUN number on host")),
-		mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, publishInfo, gomock.Any(), false, false).
-			Return("/dev/mapper/mpatha", nil),
-	)
-	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_UnsafeDetachBypassesPrepareError(t *testing.T) {
-	core, mocks := newTestCore(t, WithUnsafeDetach(true))
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(deviceInfo, nil)
-	mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), deviceInfo, publishInfo, nil, true, false).
-		Return("", errors.New("device busy but ignored"))
-	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).Return(nil)
-	// unmappedMpathDevice stays "" on error, so the ghost/removal call target is "".
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(gomock.Any(), "", gomock.Any(), gomock.Any()).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
-}
-
-func TestDetachFCPVolume_UmountTempMountPointError(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: "/dev/mapper/mpatha"}
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{{"host": 1}})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{"/sys/block/sda"})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{"sda"}, nil)
-	mocks.FCP.EXPECT().GetDeviceInfoForLUN(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), false).
-		Return(deviceInfo, nil)
-	mocks.FCP.EXPECT().PrepareDeviceForRemoval(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
-		Return("/dev/mapper/mpatha", nil)
-	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(gomock.Any(), gomock.Any()).
-		Return(errors.New("umount failed"))
-
-	err := core.detachFCPVolume(context.Background(), "test-volume", publishInfo, false)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to remove temporary directory")
-}
-
-func TestDetachFCPVolumeRetry_SucceedsWithoutRetry(t *testing.T) {
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(gomock.Any(), gomock.Any()).Return([]map[string]int{})
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(gomock.Any(), gomock.Any()).Return([]string{})
-	fcpMock.EXPECT().GetDevicesForLUN(gomock.Any()).Return([]string{}, nil)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
-
-	err := core.detachFCPVolumeRetry(context.Background(), "test-volume", publishInfo, false)
-	assert.NoError(t, err)
 }
 
 func TestDetachISCSIVolumeRetry_SucceedsWithoutRetry(t *testing.T) {
@@ -1465,6 +1244,31 @@ func TestDetachNVMeVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
 	}
 }
 
+func TestDetachFCPVolume_LeaseErrorsMapToCSIStatus(t *testing.T) {
+	conflict := fmt.Errorf("%w: held by node-b", distlock.ErrLockAcquireConflict)
+	deleteFailed := fmt.Errorf("%w: lease vol", distlock.ErrLockDeleteFailed)
+
+	for name, tc := range map[string]struct {
+		err   error
+		check func(error) bool
+	}{
+		"conflict is retriable":     {conflict, errors.IsVolumeStateError},
+		"delete failed is internal": {deleteFailed, errors.IsInternalError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			core, mocks := newTestCore(t)
+			publishInfo := samplePublishInfo(FCP)
+			trackingInfo := &models.VolumeTrackingInfo{VolumePublishInfo: *publishInfo}
+			mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "test-volume").Return(trackingInfo, nil)
+			mocks.FCPDriver.EXPECT().Detach(gomock.Any(), "test-volume", gomock.Any(), gomock.Any()).Return(tc.err)
+
+			err := core.detach(context.Background(), "test-volume", false)
+
+			assert.True(t, tc.check(err))
+		})
+	}
+}
+
 func TestDetachNVMeVolume_TrackingInfoWithoutDeviceStack(t *testing.T) {
 	core, mocks := newTestCore(t)
 	publishInfo := samplePublishInfo(NVMe)
@@ -1530,8 +1334,72 @@ func TestDetachNVMeVolume_DetachMaxWaitExceededReturnsEarly(t *testing.T) {
 	assert.True(t, errors.IsMaxWaitExceededError(err))
 }
 
+func detachFCP(core *Core, mocks *testMocks, publishInfo *models.VolumePublishInfo, force bool) error {
+	trackingInfo := &models.VolumeTrackingInfo{VolumePublishInfo: *publishInfo, PublishedPaths: map[string]struct{}{}}
+	mocks.NodeHelper.EXPECT().ReadTrackingInfo(gomock.Any(), "test-volume").Return(trackingInfo, nil)
+	return core.detach(context.Background(), "test-volume", force)
+}
+
+func TestDetachFCPVolume_Success_Order(t *testing.T) {
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(FCP)
+	publishInfo.LUKSEncryption = "true"
+
+	gomock.InOrder(
+		mocks.FCPDriver.EXPECT().Detach(gomock.Any(), "test-volume", gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ string, state *models.VolumeAttachState, spec *models.VolumeDetachSpec) error {
+				assert.Equal(t, publishInfo.FCTargetWWNN, state.FCTargetWWNN)
+				assert.Equal(t, publishInfo.FCPLunNumber, state.FCPLunNumber)
+				assert.Equal(t, publishInfo.GlobalMount, state.GlobalMount, "for the temporary expand mount")
+				assert.True(t, state.Encryption.IsLUKS())
+				assert.Equal(t, &models.VolumeDetachSpec{InternalID: publishInfo.InternalID}, spec)
+				return nil
+			}),
+		mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil),
+	)
+
+	assert.NoError(t, detachFCP(core, mocks, publishInfo, false))
+}
+
+func TestDetachFCPVolume_SpecCarriesForceAndUnsafeDetach(t *testing.T) {
+	core, mocks := newTestCore(t, WithUnsafeDetach(true))
+	publishInfo := samplePublishInfo(FCP)
+
+	mocks.FCPDriver.EXPECT().Detach(
+		gomock.Any(), "test-volume", gomock.Any(),
+		&models.VolumeDetachSpec{Force: true, IgnoreFlushErrors: true, InternalID: publishInfo.InternalID},
+	).Return(nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(nil)
+
+	assert.NoError(t, detachFCP(core, mocks, publishInfo, true))
+}
+
+// A driver failure keeps the tracking file so kubelet's retry can finish the detach.
+func TestDetachFCPVolume_DriverDetachErrorKeepsTrackingInfo(t *testing.T) {
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(FCP)
+
+	mocks.FCPDriver.EXPECT().Detach(gomock.Any(), "test-volume", gomock.Any(), gomock.Any()).
+		Return(errors.New("device busy"))
+
+	err := detachFCP(core, mocks, publishInfo, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "device busy")
+}
+
+func TestDetachFCPVolume_DeleteTrackingInfoError(t *testing.T) {
+	core, mocks := newTestCore(t)
+	publishInfo := samplePublishInfo(FCP)
+
+	mocks.FCPDriver.EXPECT().Detach(gomock.Any(), "test-volume", gomock.Any(), gomock.Any()).Return(nil)
+	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(gomock.Any(), "test-volume").Return(errors.New("delete failed"))
+
+	err := detachFCP(core, mocks, publishInfo, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "delete failed")
+}
+
 const (
-	testFCPHost       = "host5"
 	testMpathDevice   = "/dev/dm-3"
 	testLUKSMapper    = "/dev/mapper/luks-pvc-7f3c"
 	testLegacyLUKSDev = "/dev/mapper/luks-pvc-legacy"
@@ -1561,12 +1429,6 @@ func TestDetachProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 			},
 		},
 		{
-			name: "FCP", key: detachFCPVolumeKey, protocol: FCP,
-			detach: func(ctx context.Context, core *Core, ti *models.VolumeTrackingInfo) error {
-				return core.detachFCPVolumeRetry(ctx, "test-volume", &ti.VolumePublishInfo, false)
-			},
-		},
-		{
 			name: "iSCSI", key: detachISCSIVolumeKey, protocol: ISCSI,
 			detach: func(ctx context.Context, core *Core, ti *models.VolumeTrackingInfo) error {
 				return core.detachISCSIVolumeRetry(ctx, "test-volume", ti, false, distlock.NewNoopLock())
@@ -1578,7 +1440,6 @@ func TestDetachProtocolVolumes_LimiterRejectionStopsBeforeHostWork(t *testing.T)
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			core, _ := newTestCore(t)
-			withMockedFcpUtils(t)
 			withMockedIscsiUtils(t)
 			withRejectingLimiter(t, core, ctx, tt.key, admissionErr)
 
@@ -1628,13 +1489,8 @@ func TestDetachInternal_DispatchesEachBlockAndSMBProtocol(t *testing.T) {
 		{
 			name:     "FCP",
 			protocol: FCP,
-			setupMocks: func(ctx context.Context, t *testing.T, mocks *testMocks, ti *models.VolumeTrackingInfo) {
-				fcpMock := withMockedFcpUtils(t)
-				fcpMock.EXPECT().GetFCPHostSessionMapForTarget(ctx, ti.FCTargetWWNN).Return([]map[string]int{}).Times(1)
-				fcpMock.EXPECT().GetSysfsBlockDirsForLUN(0, []map[string]int{}).Return([]string{}).Times(1)
-				fcpMock.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1)
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, ti.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).Return(nil).Times(1)
+			setupMocks: func(ctx context.Context, _ *testing.T, mocks *testMocks, ti *models.VolumeTrackingInfo) {
+				mocks.FCPDriver.EXPECT().Detach(ctx, "test-volume", gomock.Any(), gomock.Any()).Return(nil).Times(1)
 			},
 		},
 		{
@@ -1671,318 +1527,6 @@ func TestDetachInternal_DispatchesEachBlockAndSMBProtocol(t *testing.T) {
 
 			assert.NoError(t, err, "a clean protocol detach must succeed")
 		})
-	}
-}
-
-// expectFCPNoDevicesFound sets the fcpUtils expectations of an FCP detach whose LUN has no block
-// devices left on the host, the state a retry sees after an earlier attempt removed them.
-func expectFCPNoDevicesFound(ctx context.Context, fcpMock *mock_fcp.MockFcpReconcileUtils, pi *models.VolumePublishInfo) {
-	fcpMock.EXPECT().GetFCPHostSessionMapForTarget(ctx, pi.FCTargetWWNN).Return([]map[string]int{}).Times(1)
-	fcpMock.EXPECT().GetSysfsBlockDirsForLUN(int(pi.FCPLunNumber), []map[string]int{}).Return([]string{}).Times(1)
-	fcpMock.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1)
-}
-
-// TestDetachFCPVolumeRetry_RetriesUntilAnAttemptSucceeds pins that a failed FCP detach attempt is
-// retried with the same publish info and that a later clean attempt makes the unstage succeed.
-func TestDetachFCPVolumeRetry_RetriesUntilAnAttemptSucceeds(t *testing.T) {
-	ctx := context.Background()
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	hostSessionMap := []map[string]int{{testFCPHost: 1}}
-
-	gomock.InOrder(
-		fcpMock.EXPECT().GetFCPHostSessionMapForTarget(ctx, publishInfo.FCTargetWWNN).Return(hostSessionMap).Times(1),
-		fcpMock.EXPECT().GetSysfsBlockDirsForLUN(0, hostSessionMap).Return([]string{"/sys/block/sdc"}).Times(1),
-		fcpMock.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).
-			Return(nil, errors.New("sysfs busy")).Times(1),
-		fcpMock.EXPECT().GetFCPHostSessionMapForTarget(ctx, publishInfo.FCTargetWWNN).Return([]map[string]int{}).Times(1),
-		fcpMock.EXPECT().GetSysfsBlockDirsForLUN(0, []map[string]int{}).Return([]string{}).Times(1),
-		fcpMock.EXPECT().GetDevicesForLUN([]string{}).Return([]string{}, nil).Times(1),
-	)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, publishInfo.DevicePath,
-		uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).Return(nil).Times(1)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(ctx, "test-volume").Return(nil).Times(1)
-
-	err := core.detachFCPVolumeRetry(ctx, "test-volume", publishInfo, false)
-
-	assert.NoError(t, err, "a transient failure followed by a clean attempt must succeed")
-}
-
-// TestDetachFCPVolumeRetry_PermanentErrorIsReturnedWithoutRetry pins that an attempt failing with
-// a permanent error stops the retries at once and returns that error.
-func TestDetachFCPVolumeRetry_PermanentErrorIsReturnedWithoutRetry(t *testing.T) {
-	ctx := context.Background()
-	core, mocks := newTestCore(t)
-	fcpMock := withMockedFcpUtils(t)
-	publishInfo := samplePublishInfo(FCP)
-	deleteErr := errors.New("tracking file is read-only")
-
-	expectFCPNoDevicesFound(ctx, fcpMock, publishInfo)
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, publishInfo.DevicePath,
-		uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).Return(nil).Times(1)
-	mocks.NodeHelper.EXPECT().DeleteTrackingInfo(ctx, "test-volume").Return(backoff.Permanent(deleteErr)).Times(1)
-
-	err := core.detachFCPVolumeRetry(ctx, "test-volume", publishInfo, false)
-
-	assert.ErrorIs(t, err, deleteErr, "the permanent error must be returned after one attempt")
-}
-
-// TestDetachFCPVolume_NoDevicesLeftCleanupIsBestEffort pins that when the LUN has no devices left
-// (an earlier attempt removed them), LUKS lookup and close failures and multipath removal failures
-// do not block the tracking file removal, and that only a tracking-file removal failure is returned.
-func TestDetachFCPVolume_NoDevicesLeftCleanupIsBestEffort(t *testing.T) {
-	deleteErr := errors.New("tracking file is read-only")
-	tests := []struct {
-		name       string
-		luks       bool
-		setupMocks func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo)
-		deleteErr  error
-		assertErr  assert.ErrorAssertionFunc
-	}{
-		{
-			name: "LUKS mapper not found still closes and removes the map",
-			luks: true,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(pi.DevicePath).
-					Return("", errors.NotFoundError("no LUKS holder")).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, "").Return(nil).Times(1)
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, pi.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).
-					Return(nil).Times(1)
-			},
-			assertErr: assert.NoError,
-		},
-		{
-			name: "LUKS mapper lookup failure is not fatal",
-			luks: true,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(pi.DevicePath).
-					Return("", errors.New("dmsetup failed")).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, "").Return(nil).Times(1)
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, pi.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).
-					Return(nil).Times(1)
-			},
-			assertErr: assert.NoError,
-		},
-		{
-			name: "LUKS close failure is not fatal",
-			luks: true,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(pi.DevicePath).Return(testLUKSMapper, nil).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, testLUKSMapper).
-					Return(errors.New("device busy")).Times(1)
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, pi.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).
-					Return(nil).Times(1)
-			},
-			assertErr: assert.NoError,
-		},
-		{
-			name: "multipath removal failure is not fatal",
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo) {
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, pi.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).
-					Return(errors.New("map in use")).Times(1)
-			},
-			assertErr: assert.NoError,
-		},
-		{
-			name: "tracking file removal failure is returned",
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo) {
-				mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, pi.DevicePath,
-					uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).
-					Return(nil).Times(1)
-			},
-			deleteErr: deleteErr,
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorIs(t, err, deleteErr, "a tracking file removal failure must be returned")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			core, mocks := newTestCore(t)
-			fcpMock := withMockedFcpUtils(t)
-			publishInfo := samplePublishInfo(FCP)
-			publishInfo.DevicePath = testMpathDevice
-			if tt.luks {
-				publishInfo.LUKSEncryption = "true"
-			}
-
-			expectFCPNoDevicesFound(ctx, fcpMock, publishInfo)
-			tt.setupMocks(ctx, mocks, publishInfo)
-			mocks.NodeHelper.EXPECT().DeleteTrackingInfo(ctx, "test-volume").Return(tt.deleteErr).Times(1)
-
-			err := core.detachFCPVolume(ctx, "test-volume", publishInfo, false)
-
-			tt.assertErr(t, err, "only a tracking file removal failure may fail the cleanup-only detach")
-		})
-	}
-}
-
-// TestDetachFCPVolume_DeviceFoundLUKSTeardown pins the LUKS teardown of an FCP detach that still
-// finds the LUN's devices: the mapper is closed before the device is removed, a lookup or close
-// failure stops the detach before any device is removed (except an exceeded close wait), a legacy
-// LUKS device path is replaced by the multipath device, and a final multipath removal or tracking
-// file removal failure is returned.
-func TestDetachFCPVolume_DeviceFoundLUKSTeardown(t *testing.T) {
-	lookupErr := errors.New("dmsetup failed")
-	closeErr := errors.New("cryptsetup close failed")
-	flushErr := errors.New("multipath -f failed")
-	deleteErr := errors.New("tracking file is read-only")
-	tests := []struct {
-		name           string
-		luks           bool
-		devicePath     string
-		setupMocks     func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo)
-		assertErr      assert.ErrorAssertionFunc
-		wantDevicePath string
-	}{
-		{
-			name: "mapper closed before removal and again after the temporary mount", luks: true,
-			devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).Return(testLUKSMapper, nil).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, testLUKSMapper).Return(nil).Times(1)
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosed(ctx, testLUKSMapper).
-					Return(errors.New("already closed")).Times(1)
-				expectFCPFlushAndDelete(ctx, mocks, nil, nil)
-			},
-			assertErr:      assert.NoError,
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "close wait exceeded continues with device removal", luks: true, devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).Return(testLUKSMapper, nil).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, testLUKSMapper).
-					Return(errors.MaxWaitExceededError("close is taking too long")).Times(1)
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosed(ctx, testLUKSMapper).Return(nil).Times(1)
-				expectFCPFlushAndDelete(ctx, mocks, nil, nil)
-			},
-			assertErr:      assert.NoError,
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "mapper not found skips both LUKS closes", luks: true, devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).
-					Return("", errors.NotFoundError("no LUKS holder")).Times(1)
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				expectFCPFlushAndDelete(ctx, mocks, nil, nil)
-			},
-			assertErr:      assert.NoError,
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "legacy LUKS device path is replaced by the multipath device", luks: true,
-			devicePath: testLegacyLUKSDev,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).
-					Return("", errors.NotFoundError("no LUKS holder")).Times(1)
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				expectFCPFlushAndDelete(ctx, mocks, nil, nil)
-			},
-			assertErr:      assert.NoError,
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "mapper lookup failure stops before device removal", luks: true, devicePath: testMpathDevice,
-			setupMocks: func(_ context.Context, mocks *testMocks, _ *models.VolumePublishInfo, _ *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).Return("", lookupErr).Times(1)
-			},
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorIs(t, err, lookupErr, "a mapper lookup failure must be returned")
-			},
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "close failure stops before device removal", luks: true, devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, _ *models.VolumePublishInfo, _ *models.ScsiDeviceInfo) {
-				mocks.Devices.EXPECT().GetLUKSDeviceForMultipathDevice(testMpathDevice).Return(testLUKSMapper, nil).Times(1)
-				mocks.Devices.EXPECT().EnsureLUKSDeviceClosedWithMaxWaitLimit(ctx, testLUKSMapper).
-					Return(closeErr).Times(1)
-			},
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorIs(t, err, closeErr, "a LUKS close failure must be returned")
-			},
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "final multipath removal failure is returned", devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				expectFCPFlushAndDelete(ctx, mocks, flushErr, nil)
-			},
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorIs(t, err, flushErr, "a final multipath removal failure must be returned")
-			},
-			wantDevicePath: testMpathDevice,
-		},
-		{
-			name: "tracking file removal failure is returned", devicePath: testMpathDevice,
-			setupMocks: func(ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo) {
-				expectFCPDeviceRemoval(ctx, mocks, pi, di)
-				expectFCPFlushAndDelete(ctx, mocks, nil, deleteErr)
-			},
-			assertErr: func(t assert.TestingT, err error, _ ...interface{}) bool {
-				return assert.ErrorIs(t, err, deleteErr, "a tracking file removal failure must be returned")
-			},
-			wantDevicePath: testMpathDevice,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			core, mocks := newTestCore(t)
-			fcpMock := withMockedFcpUtils(t)
-			publishInfo := samplePublishInfo(FCP)
-			publishInfo.DevicePath = tt.devicePath
-			if tt.luks {
-				publishInfo.LUKSEncryption = "true"
-			}
-			hostSessionMap := []map[string]int{{testFCPHost: 1}}
-			deviceInfo := &models.ScsiDeviceInfo{MultipathDevice: testMpathDevice}
-
-			fcpMock.EXPECT().GetFCPHostSessionMapForTarget(ctx, publishInfo.FCTargetWWNN).Return(hostSessionMap).Times(1)
-			fcpMock.EXPECT().GetSysfsBlockDirsForLUN(0, hostSessionMap).Return([]string{"/sys/block/sdc"}).Times(1)
-			fcpMock.EXPECT().GetDevicesForLUN([]string{"/sys/block/sdc"}).Return([]string{"sdc"}, nil).Times(1)
-			mocks.FCP.EXPECT().GetDeviceInfoForLUN(ctx, hostSessionMap, 0, publishInfo.FCTargetWWNN, false).
-				Return(deviceInfo, nil).Times(1)
-			tt.setupMocks(ctx, mocks, publishInfo, deviceInfo)
-
-			err := core.detachFCPVolume(ctx, "test-volume", publishInfo, false)
-
-			tt.assertErr(t, err, "the FCP LUKS teardown must fail only on the documented errors")
-			assert.Equal(t, tt.wantDevicePath, publishInfo.DevicePath,
-				"the publish info must name the multipath device the detach removed")
-		})
-	}
-}
-
-// expectFCPDeviceRemoval sets the PrepareDeviceForRemoval and temporary-mount expectations of an
-// FCP detach that found the LUN's devices.
-func expectFCPDeviceRemoval(
-	ctx context.Context, mocks *testMocks, pi *models.VolumePublishInfo, di *models.ScsiDeviceInfo,
-) {
-	mocks.FCP.EXPECT().PrepareDeviceForRemoval(ctx, di, pi, nil, false, false).Return(testMpathDevice, nil).Times(1)
-	mocks.Mount.EXPECT().UmountAndRemoveTemporaryMountPoint(ctx, pi.GlobalMount).Return(nil).Times(1)
-}
-
-// expectFCPFlushAndDelete sets the final multipath removal and, when it succeeds, the tracking
-// file removal expectations of an FCP detach.
-func expectFCPFlushAndDelete(ctx context.Context, mocks *testMocks, flushErr, deleteErr error) {
-	mocks.Devices.EXPECT().RemoveMultipathDeviceMappingWithRetries(ctx, testMpathDevice,
-		uint64(removeMultipathDeviceMappingRetries), removeMultipathDeviceMappingRetryDelay).Return(flushErr).Times(1)
-	if flushErr == nil {
-		mocks.NodeHelper.EXPECT().DeleteTrackingInfo(ctx, "test-volume").Return(deleteErr).Times(1)
 	}
 }
 

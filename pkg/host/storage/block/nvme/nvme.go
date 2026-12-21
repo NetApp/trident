@@ -76,16 +76,16 @@ type Driver struct {
 	sessionLock  sync.RWMutex             // sessionLock synchronizes access to sessionStore state.
 	sessionStore Sessions                 // sessionStore tracks the attached session state.
 
+	/** Teardown failure windows */
+	failedAtLock      sync.Mutex
+	luksCloseFailedAt map[string]time.Time
+	flushFailedAt     map[string]time.Time
+
 	/** Transport & Device Domains */
 	nvme       nvme.Service
 	block      block.Service
 	luks       luks.Service
 	filesystem filesystem.Service
-
-	/** Detach retry windows: when a LUKS close (by dm UUID) and a flush (by namespace UUID) first failed. */
-	failuresLock      sync.Mutex
-	luksCloseFailedAt map[string]time.Time
-	nvmeFlushFailedAt map[string]time.Time
 }
 
 type Option func(*Driver)
@@ -108,9 +108,8 @@ func newDriver(opts ...Option) *Driver {
 		limiters:          make(map[string]limiter.Limiter),
 		waitLock:          storage.NewCountingRWMutex(),
 		sessionLock:       sync.RWMutex{},
-		failuresLock:      sync.Mutex{},
 		luksCloseFailedAt: make(map[string]time.Time),
-		nvmeFlushFailedAt: make(map[string]time.Time),
+		flushFailedAt:     make(map[string]time.Time),
 	}
 	for _, opt := range opts {
 		opt(d)
@@ -221,10 +220,4 @@ func (d *Driver) mapperByInternalID(ctx context.Context, internalID string) (*mo
 		return nil, fmt.Errorf("failed to look up LUKS mapper: %w", err)
 	}
 	return new(dev.Info()), nil
-}
-
-// luksVolume returns the LUKS service's view of a volume: its name keys the lock and passphrase records, and its
-// internal ID names the mapper when no dm UUID is known.
-func luksVolume(volumeID, internalID string, access config.AccessMode) luks.VolumeInfo {
-	return luks.VolumeInfo{Name: volumeID, UUID: internalID, Access: access}
 }

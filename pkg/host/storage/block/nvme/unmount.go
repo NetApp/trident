@@ -4,6 +4,7 @@ package nvme
 
 import (
 	"context"
+	"fmt"
 
 	. "github.com/netapp/trident/logging"
 	"github.com/netapp/trident/pkg/host/service/filesystem"
@@ -19,10 +20,10 @@ import (
 // An unmounted target path is left in place; the caller owns its removal.
 func (d *Driver) Unmount(ctx context.Context, volumeID string, spec *models.VolumeUnmountSpec) error {
 	if volumeID == "" {
-		return errors.New("no volumeId for unmount empty")
+		return errors.New("cannot unmount NVMe volume with no volume ID")
 	}
 	if spec == nil {
-		return errors.New("no volume spec for unmount empty")
+		return fmt.Errorf("cannot unmount NVMe volume %s with no specification", volumeID)
 	}
 
 	targetPath := spec.MountPoint

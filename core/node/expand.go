@@ -85,14 +85,14 @@ func (c *Core) Expand(ctx context.Context, volume string, req ExpandRequest) err
 	case ISCSI:
 		return c.expandISCSIVolume(ctx, volume, publishInfo, requiredBytes, mountPath, secrets)
 	case FCP:
-		return c.expandFCPVolume(ctx, volume, publishInfo, requiredBytes, mountPath, secrets)
-	case NVMe:
-		fsType, err := filesystem.VerifyFilesystemSupport(publishInfo.FilesystemType)
-		if err != nil {
-			return err
-		}
 		state := trackingInfo.AttachState()
-		state.Filesystem = fsType
+		state.Filesystem = publishInfo.FilesystemType
+		sizeBytes, _ := convert.Int64ToUint64(max(requiredBytes, 0))
+		err = c.fcpDriver.Expand(ctx, volume, state, &models.VolumeExpandSpec{SizeBytes: sizeBytes, Secrets: secrets})
+		return orchestratorError(err)
+	case NVMe:
+		state := trackingInfo.AttachState()
+		state.Filesystem = publishInfo.FilesystemType
 		// A negative request is clamped to zero, which skips the driver's wait for the new size, rather than refused.
 		sizeBytes, _ := convert.Int64ToUint64(max(requiredBytes, 0))
 		err = c.nvmeDriver.Expand(ctx, volume, state, &models.VolumeExpandSpec{SizeBytes: sizeBytes, Secrets: secrets})
@@ -142,52 +142,6 @@ func (c *Core) expandISCSIVolume(
 			"devicePath":        publishInfo.DevicePath,
 			"removeBrokenPaths": removeBrokenPaths,
 		}).WithError(err).Error("Unable to resize device(s) for LUN.")
-		return err
-	}
-
-	return c.expandFilesystemAndLUKS(
-		ctx, volume, publishInfo, requiredBytes, secrets, preExpandDeviceSizeBytes, preExpandFilesystemSize,
-	)
-}
-
-func (c *Core) expandFCPVolume(
-	ctx context.Context, volume string, publishInfo *models.VolumePublishInfo,
-	requiredBytes int64, filesystemPath string, secrets map[string]string,
-) error {
-	Logc(ctx).Debug(">>>> expandFCPVolume")
-	defer Logc(ctx).Debug("<<<< expandFCPVolume")
-
-	release, err := c.acquireLimiter(ctx, expandVolumeKey)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	lunID := int(publishInfo.FCPLunNumber)
-	Logc(ctx).WithFields(LogFields{
-		"targetWWNN":     publishInfo.FCTargetWWNN,
-		"lunID":          lunID,
-		"devicePath":     publishInfo.DevicePath,
-		"mountOptions":   publishInfo.MountOptions,
-		"filesystemType": publishInfo.FilesystemType,
-	}).Debug("PublishInfo for block device to expand.")
-
-	if !c.fcp.IsAlreadyAttached(ctx, lunID, publishInfo.FCTargetWWNN) {
-		return fmt.Errorf("device %s to expand is not attached", publishInfo.DevicePath)
-	}
-
-	// Capture the pre-expand size baseline before rescanning the device; the rescan itself grows
-	// the device's reported size, so capturing the baseline afterward would make the "did the
-	// filesystem actually grow" check below always pass trivially.
-	preExpandDeviceSizeBytes, preExpandFilesystemSize, err := c.capturePreExpandSizeBaseline(
-		ctx, publishInfo, filesystemPath,
-	)
-	if err != nil {
-		return err
-	}
-
-	if err := c.fcp.RescanDevices(ctx, publishInfo.FCTargetWWNN, publishInfo.FCPLunNumber, requiredBytes); err != nil {
-		Logc(ctx).WithField("device", publishInfo.DevicePath).WithError(err).Error("Unable to scan device.")
 		return err
 	}
 

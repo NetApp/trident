@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/netapp/trident/internal/fiji"
 	. "github.com/netapp/trident/logging"
+	"github.com/netapp/trident/pkg/host/service/luks"
 	"github.com/netapp/trident/pkg/host/service/nvme"
 	"github.com/netapp/trident/pkg/locks/distlock"
 	tridenterrors "github.com/netapp/trident/utils/errors"
@@ -17,10 +19,8 @@ import (
 )
 
 const (
-	// luksCloseMaxWait is how long a busy LUKS mapper fails the detach before the detach goes on without it.
 	luksCloseMaxWait = 2 * time.Minute
-	// flushMaxWait is how long a failing flush fails the detach before the detach goes on without it.
-	flushMaxWait = 6 * time.Minute
+	flushMaxWait     = 6 * time.Minute
 )
 
 var (
@@ -34,22 +34,28 @@ var (
 // without its crypt layer, is resolved from the host first.
 //
 // Failures the caller retries (kubelet retries NodeUnstageVolume):
-//   - A busy mapper fails the detach until its first failure is luksCloseMaxWait old; after that the detach goes on
-//     and the mapper is closed again after the disconnect; a mapper still busy then is left open.
-//   - A failed flush fails the detach until its first failure is flushMaxWait old; after that the detach goes on.
-//     spec.IgnoreFlushErrors (unsafe detach) ignores flush failures from the start.
+//   - LUKS close failures fail the detach until the close has failed for longer than luksCloseMaxWait, then the
+//     detach continues. Phase 4 closes any lingering mapper after disconnect.
+//   - NVMe flush failures fail the detach until the flush has failed for longer than flushMaxWait, then the
+//     detach continues. spec.IgnoreFlushErrors (unsafe detach) ignores flush failures from the start.
 //   - A MaxWaitExceeded error means the subsystem lock was too slow; the subsystem stays connected and the
 //     mapper is not removed, so the caller retries. Other disconnect failures are logged and the detach goes on.
-//   - A LUKS lease error on the first close fails the detach. On the final close, only a lease that could not be
-//     deleted fails it; a lease held by another host is logged and the detach goes on.
+//   - On the final close, only a lease that could not be deleted fails the detach; a lease held by another host
+//     is logged and the detach goes on.
 //
 // A crypt layer found on the host but missing from state (crash between LUKS open and the tracking write) is
 // added to state.Devices.
 func (d *Driver) Detach(
 	ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeDetachSpec,
 ) error {
+	if volumeID == "" {
+		return errors.New("cannot detach NVMe volume with no volume ID")
+	}
 	if state == nil {
-		return fmt.Errorf("nil attachment state for volume %s detach", volumeID)
+		return fmt.Errorf("cannot detach NVMe volume %s with no attachment state", volumeID)
+	}
+	if spec == nil {
+		return fmt.Errorf("cannot detach NVMe volume %s with no specification", volumeID)
 	}
 	subNQN := state.NVMeSubsystemNQN
 	nsUUID := state.NVMeNamespaceUUID
@@ -70,11 +76,10 @@ func (d *Driver) Detach(
 
 	d.waitLock.RLock()
 	defer d.waitLock.RUnlock()
-	if err := d.resolveDevices(ctx, state, spec.InternalID); err != nil {
+	if err := d.reconcileDeviceStack(ctx, state, spec.InternalID); err != nil {
 		return err
 	}
-	luksCloseDeferred, err := d.detachBlockStack(ctx, volumeID, state, spec)
-	if err != nil {
+	if err := d.detachBlockStack(ctx, volumeID, state, spec); err != nil {
 		return err
 	}
 
@@ -89,15 +94,11 @@ func (d *Driver) Detach(
 		return err
 	}
 
-	// Only a close deferred past the wait is left for removeMapper; otherwise the mapper and its lease are gone.
 	var mapperClosed bool
-	if luksCloseDeferred {
+	if luksInfo, ok := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); ok && luksInfo.ID != "" {
 		if mapperClosed, err = d.removeMapper(ctx, volumeID, spec.InternalID, state); err != nil {
 			return err
 		}
-	}
-	if _, hasCrypt := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); hasCrypt || state.Encryption.IsLUKS() {
-		d.clearFailure(d.luksCloseFailedAt, volumeID)
 	}
 
 	// A mapper that was still open at the first check kept a subsystem with no live path connected. Now that it
@@ -110,11 +111,10 @@ func (d *Driver) Detach(
 	return nil
 }
 
-// detachBlockStack removes the global mount, closes LUKS and flushes the namespace. It reports whether the
-// LUKS close was deferred past luksCloseMaxWait, which leaves the mapper, and its lease, for removeMapper.
+// detachBlockStack removes the global mount, closes LUKS and flushes the namespace.
 func (d *Driver) detachBlockStack(
 	ctx context.Context, volumeID string, state *models.VolumeAttachState, spec *models.VolumeDetachSpec,
-) (luksCloseDeferred bool, err error) {
+) error {
 	nqn := state.NVMeSubsystemNQN
 	nsUUID := state.NVMeNamespaceUUID
 	deviceStack := state.BlockAttachInfo.Devices
@@ -136,7 +136,7 @@ func (d *Driver) detachBlockStack(
 	nvmeDev, err := d.nvme.DeviceByUUID(ctx, nqn, nsUUID)
 	if err != nil {
 		if !tridenterrors.IsNotFoundError(err) {
-			return false, fmt.Errorf("failed to get NVMe device: %w", err)
+			return fmt.Errorf("failed to get NVMe device: %w", err)
 		}
 		Logc(ctx).WithFields(fields).WithError(err).Debug("NVMe namespace not found; continuing with detach.")
 	}
@@ -146,7 +146,7 @@ func (d *Driver) detachBlockStack(
 	if globalMount != "" {
 		if err := d.filesystem.RemoveExpandMount(ctx, globalMount); err != nil {
 			if !forceDetach {
-				return false, fmt.Errorf("failed to remove temporary directory in staging target path %s; %w", globalMount, err)
+				return fmt.Errorf("failed to remove temporary directory in staging target path %s; %w", globalMount, err)
 			}
 			Logc(ctx).WithFields(fields).WithError(err).Warn("Failed to remove temporary expand mount; ignoring.")
 		}
@@ -160,68 +160,49 @@ func (d *Driver) detachBlockStack(
 	} else if err := d.filesystem.EnsureUnmount(ctx, globalMount, forceDetach); err != nil {
 		if !forceDetach {
 			Logc(ctx).WithFields(fields).Error("Failed to remove global mount for volume.")
-			return false, err
+			return err
 		}
 		Logc(ctx).WithFields(fields).Warn("Failed to remove global mount for volume; ignoring.")
 	}
 
 	// Phase 2: Close the LUKS mapper.
 	// This must run even when the namespace and its paths are gone, because the mapper outlives them.
+	// Once the close has failed for longer than luksCloseMaxWait, the teardown continues.
 	var cryptUUID string
 	if luksInfo, ok := deviceStack.Find(models.BlockDeviceCrypt); ok {
 		cryptUUID = luksInfo.ID
 	}
 	if cryptUUID != "" || state.Encryption.IsLUKS() {
 		Logc(ctx).WithField("UUID", cryptUUID).Info("Closing LUKS device.")
-		// A force detach still waits for the mapper to close, up to luksCloseMaxWait.
-		volInfo := luksVolume(volumeID, spec.InternalID, state.ProvisionerAccessMode)
-		if err := d.luks.EnsureClose(ctx, volInfo, cryptUUID, false); err != nil {
-			// A lease error is not a busy mapper, so it fails the detach without starting the wait.
-			if isLeaseError(err) {
-				Logc(ctx).WithField("UUID", cryptUUID).WithError(err).Error("Failed to close LUKS device.")
-				return false, err
-			}
-			// Past the wait, removeMapper closes the mapper once the transport is gone.
-			if !errors.Is(err, context.DeadlineExceeded) &&
-				d.failingFor(d.luksCloseFailedAt, volumeID) <= luksCloseMaxWait {
-				Logc(ctx).WithField("UUID", cryptUUID).WithError(err).Error("Failed to close LUKS device.")
-				return false, err
-			}
-			Logc(ctx).WithField("UUID", cryptUUID).WithError(err).Debug("LUKS close wait time exceeded, continuing with device removal.")
-			luksCloseDeferred = true
+		volInfo := luks.MakeVolumeInfo(volumeID, spec.InternalID, state.ProvisionerAccessMode)
+		if err := d.closeLUKS(ctx, volInfo, cryptUUID); err != nil {
+			return err
 		}
 		if err := afterNvmeLuksDeviceClosed.Inject(); err != nil {
-			return false, err
+			return err
 		}
 	}
 
 	// Phase 3: Flush the namespace.
 	// The service flushes only while the namespace has a live path; a flush on a dead path would block.
+	// Once the flush has failed for longer than flushMaxWait, the teardown continues.
 	if nvmeDev != nil {
 		Logc(ctx).WithField("namespace", nsUUID).Info("Flushing NVMe device.")
 		opts := nvme.FlushOptions{Force: forceDetach, IgnoreErrors: spec.IgnoreFlushErrors}
+		flushID := strings.ToLower(nsUUID)
 		if err := d.nvme.EnsureFlush(ctx, nvmeDev, opts); err != nil {
-			if !nvme.IsFlushError(err) {
+			if !d.flushExpired(flushID, err) {
 				Logc(ctx).WithField("namespace", nsUUID).WithError(err).Error("Failed to flush NVMe device.")
-				return false, err
+				return err
 			}
-			if elapsed := d.failingFor(d.nvmeFlushFailedAt, nsUUID); elapsed <= flushMaxWait {
-				Logc(ctx).WithFields(LogFields{
-					"namespace": nsUUID,
-					"elapsed":   elapsed,
-				}).WithError(err).Debug("Could not flush NVMe device.")
-				return false, fmt.Errorf("failed to flush NVMe device; %v", err)
-			}
-			Logc(ctx).WithFields(LogFields{
-				"namespace": nsUUID,
-				"maxWait":   flushMaxWait,
-			}).Warn("Could not flush device within expected time period.")
+			Logc(ctx).WithField("namespace", nsUUID).WithError(err).Warn("NVMe flush window expired; continuing.")
+		} else {
+			d.clearFailure(d.flushFailedAt, flushID)
 		}
-		d.clearFailure(d.nvmeFlushFailedAt, nsUUID)
 	}
 
 	Logc(ctx).WithFields(fields).Info("NVMe volume block stack detached.")
-	return luksCloseDeferred, nil
+	return nil
 }
 
 // disconnect disconnects the namespace's subsystem from the host unless a namespace device on it may be in use.
@@ -242,10 +223,9 @@ func (d *Driver) disconnect(ctx context.Context, state *models.VolumeAttachState
 
 // removeMapper closes the volume's LUKS mapper if one is still open after the disconnect step, whether
 // the subsystem was disconnected: a mapper left over may be a ghost with dirty buffers. A mapper that is still
-// busy is left open. Failures are logged, not returned, except a lease that could not be deleted or a
-// critical-section failure under an RWX lease (sticky holder): those fail the detach so kubelet retries
-// instead of dropping tracking while peers stay blocked. Other close failures (RWO ghost mappers, conflict)
-// are logged so unstage can finish as on master. It reports whether it closed a mapper that was open.
+// busy is left open. Failures are logged, not returned, except a lease that could not be deleted or a failed
+// critical section under an RWX lease, which keeps the lease sticky until a retry (as on master).
+// It reports whether it closed a mapper that was open.
 func (d *Driver) removeMapper(
 	ctx context.Context, volumeID, internalID string, state *models.VolumeAttachState,
 ) (bool, error) {
@@ -256,33 +236,61 @@ func (d *Driver) removeMapper(
 	Logc(ctx).WithField("UUID", luksInfo.ID).Info("Ensuring LUKS device is removed.")
 
 	_, lookupErr := d.luks.DeviceByUUID(ctx, luksInfo.ID)
-	volInfo := luksVolume(volumeID, internalID, state.ProvisionerAccessMode)
-	if err := d.luks.EnsureClose(ctx, volInfo, luksInfo.ID, true); err != nil {
-		if errors.Is(err, distlock.ErrLockDeleteFailed) || errors.Is(err, distlock.ErrCriticalSectionFailed) {
-			Logc(ctx).WithField("devicePath", luksInfo.ID).Error(err.Error())
-			return false, err
-		}
+	volInfo := luks.MakeVolumeInfo(volumeID, internalID, state.ProvisionerAccessMode)
+	err := d.luks.EnsureClose(ctx, volInfo, luksInfo.ID)
+	if errors.Is(err, distlock.ErrLockDeleteFailed) || errors.Is(err, distlock.ErrCriticalSectionFailed) {
+		Logc(ctx).WithField("devicePath", luksInfo.ID).Error(err.Error())
+		return false, err
+	}
+	d.clearFailure(d.luksCloseFailedAt, volumeID)
+	if err != nil {
 		Logc(ctx).WithField("UUID", luksInfo.ID).WithError(err).Warn("Unable to remove LUKS mapper device.")
 		return false, nil
 	}
 	return lookupErr == nil, nil
 }
 
-// failingFor starts the clock for key in failures if this is its first failure, and returns the time since then.
-// Entries are cleared by clearFailure on the success path. A volume deleted mid-detach never calls clearFailure,
-// so its entry remains until the process exits — the same behavior as master's LuksCloseDurations. The maps
-// are small (one entry per volume in its retry window) and reset on restart, so this is acceptable.
-func (d *Driver) failingFor(failures map[string]time.Time, key string) time.Duration {
-	d.failuresLock.Lock()
-	defer d.failuresLock.Unlock()
-	if _, ok := failures[key]; !ok {
-		failures[key] = time.Now()
+func (d *Driver) closeLUKS(ctx context.Context, volInfo luks.VolumeInfo, cryptUUID string) error {
+	err := d.luks.EnsureClose(ctx, volInfo, cryptUUID)
+	switch {
+	case err == nil:
+		d.clearFailure(d.luksCloseFailedAt, volInfo.Name)
+		return nil
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, distlock.ErrLockAcquireConflict), errors.Is(err, distlock.ErrLockDeleteFailed),
+		d.failingFor(d.luksCloseFailedAt, volInfo.Name) <= luksCloseMaxWait:
+		Logc(ctx).WithField("UUID", cryptUUID).WithError(err).Error("Failed to close LUKS device.")
+		return err
 	}
-	return time.Since(failures[key])
+	Logc(ctx).WithField("UUID", cryptUUID).WithError(err).
+		Warn("LUKS close window expired; continuing with device removal.")
+	return nil
 }
 
-func (d *Driver) clearFailure(failures map[string]time.Time, key string) {
-	d.failuresLock.Lock()
-	defer d.failuresLock.Unlock()
-	delete(failures, key)
+func (d *Driver) flushExpired(flushID string, err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || !nvme.IsFlushError(err) {
+		return false
+	}
+	if d.failingFor(d.flushFailedAt, flushID) <= flushMaxWait {
+		return false
+	}
+	d.clearFailure(d.flushFailedAt, flushID)
+	return true
+}
+
+func (d *Driver) failingFor(failedAt map[string]time.Time, id string) time.Duration {
+	d.failedAtLock.Lock()
+	defer d.failedAtLock.Unlock()
+	first, ok := failedAt[id]
+	if !ok {
+		failedAt[id] = time.Now()
+		return 0
+	}
+	return time.Since(first)
+}
+
+func (d *Driver) clearFailure(failedAt map[string]time.Time, id string) {
+	d.failedAtLock.Lock()
+	defer d.failedAtLock.Unlock()
+	delete(failedAt, id)
 }

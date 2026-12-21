@@ -111,21 +111,35 @@ func (d *Driver) Discover(
 	return attachState, nil
 }
 
-// resolveDevices fills in the device stack of a state that has none, as a tracking file written by an older
-// Trident has, or that lacks the crypt layer of a LUKS volume. If the volume's open LUKS mapper is not on the
-// namespace, as when the namespace is gone, the mapper named from internalID is used so that detach can close it.
-func (d *Driver) resolveDevices(ctx context.Context, state *models.VolumeAttachState, internalID string) error {
+// reconcileDeviceStack ensures state.Devices is usable for mount/detach/expand.
+// A stack recorded at Attach is gospel: known layers are never replaced by Discover.
+// An empty stack (legacy tracking) is filled from Discover. A LUKS volume missing only
+// its crypt layer may gain that layer from Discover or from the mapper named by internalID.
+func (d *Driver) reconcileDeviceStack(ctx context.Context, state *models.VolumeAttachState, internalID string) error {
 	_, hasCrypt := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt)
 	if hasCrypt || (len(state.BlockAttachInfo.Devices) > 0 && !state.Encryption.IsLUKS()) {
 		return nil
 	}
 
-	discovered, err := d.Discover(ctx, &models.VolumePublishInfo{VolumeAccessInfo: state.VolumeAccessInfo})
-	if err != nil {
-		return fmt.Errorf("failed to get NVMe device; %w", err)
-	}
-	if discovered != nil {
-		state.BlockAttachInfo = discovered.BlockAttachInfo
+	if len(state.BlockAttachInfo.Devices) == 0 {
+		discovered, err := d.Discover(ctx, &models.VolumePublishInfo{VolumeAccessInfo: state.VolumeAccessInfo})
+		if err != nil {
+			return fmt.Errorf("failed to reconcile device stack: %w", err)
+		}
+		if discovered != nil {
+			state.BlockAttachInfo = discovered.BlockAttachInfo
+		}
+	} else if state.Encryption.IsLUKS() {
+		discovered, err := d.Discover(ctx, &models.VolumePublishInfo{VolumeAccessInfo: state.VolumeAccessInfo})
+		if err != nil {
+			return fmt.Errorf("failed to reconcile device stack: %w", err)
+		}
+		if discovered != nil {
+			if crypt, ok := discovered.Devices.Find(models.BlockDeviceCrypt); ok {
+				crypt.Base = state.NVMeNamespaceUUID
+				state.BlockAttachInfo.Devices = append(state.BlockAttachInfo.Devices, crypt)
+			}
+		}
 	}
 
 	if _, ok := state.BlockAttachInfo.Devices.Find(models.BlockDeviceCrypt); ok ||
@@ -134,7 +148,7 @@ func (d *Driver) resolveDevices(ctx context.Context, state *models.VolumeAttachS
 	}
 	crypt, err := d.mapperByInternalID(ctx, internalID)
 	if err != nil {
-		return fmt.Errorf("failed to get NVMe device; %w", err)
+		return fmt.Errorf("failed to reconcile device stack: %w", err)
 	}
 	if crypt != nil {
 		crypt.Base = state.NVMeNamespaceUUID

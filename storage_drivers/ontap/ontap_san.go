@@ -1079,7 +1079,6 @@ func (d *SANStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volum
 					},
 				}
 				drivers.RemoveSCSIDeviceByPublishInfo(ctx, &publishInfo, d.iscsi)
-
 			}
 		}
 	}

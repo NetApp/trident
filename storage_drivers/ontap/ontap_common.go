@@ -49,7 +49,6 @@ import (
 	"github.com/netapp/trident/storage_drivers/ontap/api/rest/models"
 	"github.com/netapp/trident/utils/devices/luks"
 	"github.com/netapp/trident/utils/errors"
-	"github.com/netapp/trident/utils/fcp"
 	"github.com/netapp/trident/utils/filesystem"
 	"github.com/netapp/trident/utils/iscsi"
 	tridentmodels "github.com/netapp/trident/utils/models"
@@ -1174,6 +1173,18 @@ func getNodeSpecificFCPIgroupName(nodeName, tridentUUID string) string {
 	return igroupName
 }
 
+// convertStrToWWNFormat converts a WWN number string to the colon-separated format xx:xx:xx:xx:xx:xx:xx:xx.
+func convertStrToWWNFormat(wwnStr string) string {
+	wwn := ""
+	for i := 0; i < len(wwnStr); i += 2 {
+		wwn += wwnStr[i : i+2]
+		if i+2 < len(wwnStr) {
+			wwn += ":"
+		}
+	}
+	return wwn
+}
+
 // PublishLUN publishes the volume to the host specified in publishInfo from ontap-san or
 // ontap-san-economy. This method may or may not be running on the host where the volume will be
 // mounted, so it should limit itself to updating access rules, initiator groups, etc. that require
@@ -1304,11 +1315,11 @@ func PublishLUN(
 		for initiatorPortName, targetPortNames := range publishInfo.HostWWPNMap {
 			// Format the WWNNs to match the SVM WWNNs
 			for _, targetPortName := range targetPortNames {
-				portNameFormatted := fcp.ConvertStrToWWNFormat(strings.TrimPrefix(targetPortName, "0x"))
+				portNameFormatted := convertStrToWWNFormat(strings.TrimPrefix(targetPortName, "0x"))
 				// Add initiator port name to igroup, if the target port name is mapped to SVM
 				if nodeName == portNameFormatted {
 					portName := strings.TrimPrefix(initiatorPortName, "0x")
-					wwpn = fcp.ConvertStrToWWNFormat(portName)
+					wwpn = convertStrToWWNFormat(portName)
 
 					err = clientAPI.EnsureIgroupAdded(ctx, igroupName, wwpn)
 					if err != nil {

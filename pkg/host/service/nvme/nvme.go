@@ -36,12 +36,10 @@ const (
 	ensureConnectionsTimeout  = 20 * time.Second
 	ensureDeviceInterval      = 500 * time.Millisecond
 	ensureDeviceTimeout       = 20 * time.Second
+	ensureSizeInterval        = 1 * time.Second
+	ensureSizeTimeout         = 60 * time.Second
+	ensureSizeStableReads     = 3
 	flushTimeout              = 30 * time.Second
-
-	// The size wait matches the multipath size wait in service/mpath.
-	ensureSizeInterval    = 1 * time.Second
-	ensureSizeTimeout     = 60 * time.Second
-	ensureSizeStableReads = 3
 )
 
 // Fault injection points. They are typed as the interface so that tests can replace them in both fiji and
@@ -97,9 +95,9 @@ type Service interface {
 	// A nil device or one that is already gone is not an error.
 	//
 	// With opts.Force nothing is flushed, and EnsureFlush returns nil - a force detach does not wait for the host.
-	// Otherwise, a flush that cannot run or fails returns a *FlushError, so the caller's retry window still
-	// applies, unless opts.IgnoreErrors is set: then it is logged and nil is returned. A flush that cannot
-	// run is one on a subsystem with no live path, which would wait for a path to come back.
+	// Otherwise, a flush that cannot run or fails returns a *FlushError. opts.IgnoreErrors logs flush failures
+	// and returns nil. A flush that cannot run is one on a subsystem with no live
+	// path, which would wait for a path to come back.
 	// The flush is killed when the context ends. A context without a deadline is bounded to 30 seconds.
 	// A fired fault point (beforeNVMeFlushDevice) is returned before anything else.
 	EnsureFlush(ctx context.Context, dev *Device, opts FlushOptions) error
@@ -461,14 +459,13 @@ func (s *service) EnsureFlush(ctx context.Context, dev *Device, opts FlushOption
 		return err
 	}
 
-	// A forced detach does not flush.
-	if opts.Force || dev == nil {
+	if dev == nil || opts.Force {
 		return nil
 	}
-
 	fields := LogFields{
 		"deviceName":   dev.Name(),
 		"devicePath":   dev.Path(),
+		"namespace":    strings.ToLower(dev.ID()),
 		"subsystem":    dev.SubsystemNQN(),
 		"ignoreErrors": opts.IgnoreErrors,
 	}

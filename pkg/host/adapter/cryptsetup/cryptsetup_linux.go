@@ -35,7 +35,7 @@ func parseExecError(subcmd string, out []byte, err error) error {
 		return fmt.Errorf("%s %s failed: %w", cryptsetup, subcmd, err)
 	}
 
-	base := &Error{bin: cryptsetup, cmd: subcmd, code: exitErr.ExitCode(), out: string(out)}
+	base := &Error{bin: cryptsetup, cmd: subcmd, code: exitErr.ExitCode(), out: string(out), err: exitErr}
 	switch exitErr.ExitCode() {
 	case exitNoPerm:
 		return &IncorrectPassphraseError{err: base}

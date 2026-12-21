@@ -67,10 +67,10 @@ func (l *expandLUKS) DeviceByUUID(context.Context, string) (*luks.Device, error)
 	return luks.NewDeviceForTest("dm-0", "luks-pvc-1", "CRYPT-LUKS2-x"), nil
 }
 
-func (l *expandLUKS) EnsureResize(_ context.Context, volInfo luks.VolumeInfo, dmUUID string, secret luks.Secret) error {
+func (l *expandLUKS) EnsureResize(_ context.Context, volInfo luks.VolumeInfo, dmUUID string, secInfo luks.SecretInfo) error {
 	l.resized = append(l.resized, dmUUID)
 	l.vols = append(l.vols, volInfo)
-	l.passphrase = append(l.passphrase, secret.Passphrase)
+	l.passphrase = append(l.passphrase, secInfo.Current.Passphrase)
 	return l.resizeErr
 }
 
@@ -116,6 +116,33 @@ func expandSpec() *models.VolumeExpandSpec {
 	}
 }
 
+func TestExpand_InvalidInputs(t *testing.T) {
+	state := &models.VolumeAttachState{}
+	tests := map[string]struct {
+		volumeID string
+		state    *models.VolumeAttachState
+		spec     *models.VolumeExpandSpec
+		wantErr  string
+	}{
+		"empty volume ID": {"", state, expandSpec(), "cannot expand NVMe volume with no volume ID"},
+		"nil state":       {"pvc-1", nil, expandSpec(), "cannot expand NVMe volume pvc-1 with no attachment state"},
+		"nil spec":        {"pvc-1", state, nil, "cannot expand NVMe volume pvc-1 with no specification"},
+		"empty filesystem": {
+			"pvc-1", expandState("", false), expandSpec(), "invalid requested filesystem '' for volume expansion",
+		},
+		"unsupported filesystem": {
+			"pvc-1", expandState("zfs", false), expandSpec(), "invalid requested filesystem 'zfs' for volume expansion",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := newDriver().Expand(context.Background(), tt.volumeID, tt.state, tt.spec)
+
+			assert.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
 func TestExpand_Raw(t *testing.T) {
 	n := &expandNVMe{sizes: []*uint64{size(1000)}}
 	f := &expandFS{}
@@ -126,6 +153,19 @@ func TestExpand_Raw(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, f.calls)
 	assert.Equal(t, []uint64{2000}, n.waited, "the namespace is waited for even without a filesystem")
+}
+
+func TestExpand_UppercaseRAW(t *testing.T) {
+	n := &expandNVMe{sizes: []*uint64{size(1000)}}
+	f := &expandFS{}
+	d := newDriver(withNVMe(n), withLUKS(&expandLUKS{}), withFilesystem(f))
+	state := expandState("RAW", false)
+
+	require.NoError(t, d.Expand(context.Background(), "pvc-1", state, expandSpec()))
+
+	assert.Empty(t, f.calls, "must not grow a filesystem for raw")
+	assert.Equal(t, models.FilesystemType("RAW"), state.Filesystem, "Expand must not rewrite the caller's state")
+	assert.Equal(t, []uint64{2000}, n.waited)
 }
 
 func TestExpand_WaitsForTheNamespace(t *testing.T) {
@@ -244,31 +284,6 @@ func TestExpand_LUKS(t *testing.T) {
 			"could not resize LUKS mapping for volume pvc-1; failed to resize LUKS mapping for volume pvc-1: busy",
 			err.Error())
 	})
-
-	for name, tc := range map[string]struct {
-		secrets map[string]string
-		message string
-	}{
-		"missing passphrase": {message: "cannot expand LUKS encrypted volume; no passphrase provided"},
-		"empty passphrase": {
-			secrets: map[string]string{"luks-passphrase": ""},
-			message: "cannot expand LUKS encrypted volume; empty passphrase provided",
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			l := &expandLUKS{}
-			d := newDriver(withNVMe(&expandNVMe{sizes: []*uint64{size(1000)}}), withLUKS(l), withFilesystem(&expandFS{}))
-			spec := expandSpec()
-			spec.Secrets = tc.secrets
-
-			err := d.Expand(context.Background(), "pvc-1", expandState(filesystem.Raw, true), spec)
-
-			require.Error(t, err)
-			assert.True(t, tridenterrors.IsInvalidInputError(err))
-			assert.Equal(t, tc.message, err.Error())
-			assert.Empty(t, l.resized)
-		})
-	}
 
 	t.Run("encrypted volume without a recorded crypt layer", func(t *testing.T) {
 		l := &expandLUKS{}

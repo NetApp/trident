@@ -114,14 +114,40 @@ func mountState(fsType models.FilesystemType, encrypted bool) *models.VolumeAtta
 	state := &models.VolumeAttachState{Filesystem: fsType}
 	state.NVMeSubsystemNQN = "nqn.sub"
 	state.NVMeNamespaceUUID = "ns-1"
+	state.BlockAttachInfo.Devices = models.BlockDeviceStack{
+		{ID: "ns-1", Name: "nvme0n1", Type: models.BlockDeviceDisk},
+	}
 	if encrypted {
 		state.Encryption = models.EncryptionLUKS
+		state.BlockAttachInfo.Devices = append(state.BlockAttachInfo.Devices,
+			models.BlockDeviceInfo{ID: "CRYPT-LUKS2-x", Name: "dm-0", Type: models.BlockDeviceCrypt, Base: "ns-1"})
 	}
 	return state
 }
 
 func newMountDriver(b *mountBlock, f *mountFS, l *mountLUKS, n *mountNVMe) *Driver {
 	return newDriver(withBlock(b), withFilesystem(f), withLUKS(l), withNVMe(n))
+}
+
+func TestMount_InvalidInputs(t *testing.T) {
+	spec := &models.VolumeMountSpec{MountPoint: "/target"}
+	tests := map[string]struct {
+		volumeID string
+		state    *models.VolumeAttachState
+		spec     *models.VolumeMountSpec
+		wantErr  string
+	}{
+		"empty volume ID": {"", mountState(models.FilesystemExt4, false), spec, "cannot mount NVMe volume with no volume ID"},
+		"nil state":       {"pvc-1", nil, spec, "cannot mount NVMe volume pvc-1 with no attachment state"},
+		"nil spec":        {"pvc-1", mountState(models.FilesystemExt4, false), nil, "cannot mount NVMe volume pvc-1 with no specification"},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			err := newDriver().Mount(context.Background(), tt.volumeID, tt.state, tt.spec)
+
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
 }
 
 func TestMount(t *testing.T) {
@@ -165,7 +191,7 @@ func TestMount(t *testing.T) {
 		require.NoError(t, d.Mount(ctx, "pvc-1", state,
 			&models.VolumeMountSpec{MountPoint: "/target", InternalID: "trident_pvc_1", Secrets: secrets}))
 		assert.Equal(t, []mountCall{{"/dev/dm-0", "/target", "", models.FilesystemExt4}}, f.mounts)
-		assert.Equal(t, []string{"internalID:trident_pvc_1"}, l.lookups)
+		assert.Equal(t, []string{"uuid:CRYPT-LUKS2-x"}, l.lookups)
 		assert.True(t, l.called)
 		assert.Equal(t, luks.VolumeInfo{Name: "pvc-1", UUID: "trident_pvc_1", Access: config.ReadWriteMany}, l.volInfo)
 		assert.Equal(t, luks.Secret{Name: "name", Passphrase: "pass"}, l.secInfo.Current)
@@ -283,6 +309,14 @@ func TestMount(t *testing.T) {
 func TestUnmount(t *testing.T) {
 	spec := &models.VolumeUnmountSpec{MountPoint: "/target"}
 	ctx := context.Background()
+
+	t.Run("an empty volume ID is rejected", func(t *testing.T) {
+		assert.EqualError(t, newDriver().Unmount(ctx, "", spec), "cannot unmount NVMe volume with no volume ID")
+	})
+
+	t.Run("a nil spec is rejected", func(t *testing.T) {
+		assert.EqualError(t, newDriver().Unmount(ctx, "pvc-1", nil), "cannot unmount NVMe volume pvc-1 with no specification")
+	})
 
 	t.Run("mounted target is unmounted", func(t *testing.T) {
 		f := &mountFS{mounted: true}

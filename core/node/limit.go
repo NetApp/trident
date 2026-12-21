@@ -14,32 +14,26 @@ const (
 	attachNFSVolumeKey   = "AttachNFSVolume"
 	attachSMBVolumeKey   = "AttachSMBVolume"
 	attachISCSIVolumeKey = "AttachISCSIVolume"
-	attachFCPVolumeKey   = "AttachFCPVolume"
 
 	maxAttachNFSVolumeOperations   = 10
 	maxAttachSMBVolumeOperations   = 10
 	maxAttachISCSIVolumeOperations = 5
-	maxAttachFCPVolumeOperations   = 5
 
 	detachNFSVolumeKey   = "DetachNFSVolume"
 	detachSMBVolumeKey   = "DetachSMBVolume"
 	detachISCSIVolumeKey = "DetachISCSIVolume"
-	detachFCPVolumeKey   = "DetachFCPVolume"
 
 	maxDetachNFSVolumeOperations   = 10
 	maxDetachSMBVolumeOperations   = 10
 	maxDetachISCSIVolumeOperations = 10
-	maxDetachFCPVolumeOperations   = 10
 
 	mountNFSVolumeKey   = "MountNFSVolume"
 	mountSMBVolumeKey   = "MountSMBVolume"
 	mountISCSIVolumeKey = "MountISCSIVolume"
-	mountFCPVolumeKey   = "MountFCPVolume"
 
 	maxMountNFSVolumeOperations   = 10
 	maxMountSMBVolumeOperations   = 10
 	maxMountISCSIVolumeOperations = 10
-	maxMountFCPVolumeOperations   = 10
 
 	unmountVolumeKey = "UnmountVolume"
 
@@ -64,17 +58,14 @@ func (c *Core) initializeLimiters(ctx context.Context) error {
 		attachNFSVolumeKey:   maxAttachNFSVolumeOperations,
 		attachSMBVolumeKey:   maxAttachSMBVolumeOperations,
 		attachISCSIVolumeKey: maxAttachISCSIVolumeOperations,
-		attachFCPVolumeKey:   maxAttachFCPVolumeOperations,
 
 		detachNFSVolumeKey:   maxDetachNFSVolumeOperations,
 		detachSMBVolumeKey:   maxDetachSMBVolumeOperations,
 		detachISCSIVolumeKey: maxDetachISCSIVolumeOperations,
-		detachFCPVolumeKey:   maxDetachFCPVolumeOperations,
 
 		mountNFSVolumeKey:   maxMountNFSVolumeOperations,
 		mountSMBVolumeKey:   maxMountSMBVolumeOperations,
 		mountISCSIVolumeKey: maxMountISCSIVolumeOperations,
-		mountFCPVolumeKey:   maxMountFCPVolumeOperations,
 
 		unmountVolumeKey: maxUnmountVolumeOperations,
 		expandVolumeKey:  maxExpandVolumeOperations,

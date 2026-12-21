@@ -15,10 +15,11 @@ type Error struct {
 	cmd  string
 	code int
 	out  string
+	err  error
 }
 
 func (e *Error) Error() string {
-	return fmt.Sprintf("%s %s exit code %d: output %s", e.bin, e.cmd, e.code, e.out)
+	return fmt.Sprintf("%s %s returned exit code %d: output %s: error: %v", e.bin, e.cmd, e.code, e.out, e.err)
 }
 func (e *Error) ExitCode() int  { return e.code }
 func (e *Error) Output() string { return e.out }
