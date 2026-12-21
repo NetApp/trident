@@ -43,6 +43,7 @@ type ASANVMeStorageDriver struct {
 	API                            api.OntapAPI
 	telemetry                      *Telemetry
 	maxNamespacesPerSuperSubsystem int64
+	alternateNVMeSubsystemMapping  bool
 
 	managedPool  storage.Pool
 	virtualPools map[string]storage.Pool
@@ -161,6 +162,12 @@ func (d *ASANVMeStorageDriver) Initialize(
 
 	if d.maxNamespacesPerSuperSubsystem, err = parseMaxNamespacesPerSuperSubsystem(
 		ctx, d.Config.MaxNamespacesPerSuperSubsystem,
+	); err != nil {
+		return fmt.Errorf("error initializing %s driver: %w", d.Name(), err)
+	}
+
+	if d.alternateNVMeSubsystemMapping, err = parseAlternateNVMeSubsystemMapping(
+		d.Config.AlternateNVMeSubsystemMapping, d.Config.DriverContext,
 	); err != nil {
 		return fmt.Errorf("error initializing %s driver: %w", d.Name(), err)
 	}
@@ -830,6 +837,14 @@ func (d *ASANVMeStorageDriver) Destroy(ctx context.Context, volConfig *storage.V
 		return nil
 	}
 
+	// Remove a per-namespace subsystem left behind by a failed or skipped unpublish. This runs whatever
+	// the alternateNVMeSubsystemMapping value is now, since it may have been on at publish time. It runs before the
+	// automatic snapshot cleanup is deferred, so a failure here leaves the clone source snapshot alone.
+	if err = cleanupPerNamespaceSubsystem(ctx, d.API, getNamespaceSpecificSubsystemName(name, volConfig.Name),
+		volConfig.AccessInfo.NVMeNamespaceUUID); err != nil {
+		return err
+	}
+
 	defer func() {
 		deleteAutomaticASASnapshot(ctx, &d.Config, d.API, volConfig)
 	}()
@@ -921,7 +936,16 @@ func (d *ASANVMeStorageDriver) Publish(
 	var ssName string
 	var completeSSName string
 
-	if volConfig.FileSystem == filesystem.Raw {
+	if d.alternateNVMeSubsystemMapping {
+		// One subsystem per namespace. Volumes still mapped to a shared subsystem stay there until fully detached.
+		ownName := getNamespaceSpecificSubsystemName(name, pvName)
+		if ssName, err = selectPerNamespaceSubsystem(ctx, d.API, nsUUID, ownName,
+			publishInfo.HostName, publishInfo.TridentUUID, asaNVMeSubsystemPrefix); err != nil {
+			return err
+		}
+		// The subsystem comment is the PV name so the subsystem can be traced back to its PVC.
+		completeSSName = pvName
+	} else if volConfig.FileSystem == filesystem.Raw {
 		perVolumeSSName := getNamespaceSpecificSubsystemName(name, pvName)
 		perVolumeSS, err := d.API.NVMeSubsystemGetByName(ctx, perVolumeSSName)
 		if err != nil {

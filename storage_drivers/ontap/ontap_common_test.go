@@ -14308,6 +14308,237 @@ func TestParseMaxNamespacesPerSuperSubsystem(t *testing.T) {
 	}
 }
 
+func TestParseAlternateNVMeSubsystemMapping(t *testing.T) {
+	tests := []struct {
+		name          string
+		value         string
+		driverContext tridentconfig.DriverContext
+		expected      bool
+		expectErr     bool
+	}{
+		{"Empty value defaults to false", "", tridentconfig.ContextCSI, false, false},
+		{"True", "true", tridentconfig.ContextCSI, true, false},
+		{"False", "false", tridentconfig.ContextCSI, false, false},
+		{"Invalid value", "maybe", tridentconfig.ContextCSI, false, true},
+		{"True in Docker is rejected", "true", tridentconfig.ContextDocker, false, true},
+		{"False in Docker", "false", tridentconfig.ContextDocker, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enabled, err := parseAlternateNVMeSubsystemMapping(tt.value, tt.driverContext)
+			if tt.expectErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.expected, enabled)
+		})
+	}
+}
+
+func TestSelectPerNamespaceSubsystem(t *testing.T) {
+	const (
+		tridentUUID = "0b7c4a3e-8f0e-4b4e-9a3e-6a5d3c2b1a00"
+		hostName    = "node-a"
+		nsUUID      = "fakeNsUUID"
+	)
+	ownName := getNamespaceSpecificSubsystemName("trident_pvc_5c1e2d3f_1111_2222_3333_444455556666",
+		"pvc-5c1e2d3f-1111-2222-3333-444455556666")
+	full, short, err := getUniqueNodeSpecificSubsystemName(hostName, tridentUUID, nvmeSubsystemPrefix,
+		maximumSubsystemNameLength)
+	assert.NoError(t, err)
+	_, otherNodeSS, _ := getUniqueNodeSpecificSubsystemName("node-b", tridentUUID, nvmeSubsystemPrefix,
+		maximumSubsystemNameLength)
+	longHost := strings.Repeat("h", 50)
+	longFull, longShort, _ := getUniqueNodeSpecificSubsystemName(longHost, tridentUUID, nvmeSubsystemPrefix,
+		maximumSubsystemNameLength)
+	assert.NotEqual(t, longFull, longShort)
+	// A 30-character host name gets the base64 form; the 50-character one above gets the hashed form.
+	midFull, midShort, _ := getUniqueNodeSpecificSubsystemName(strings.Repeat("m", 30), tridentUUID,
+		nvmeSubsystemPrefix, maximumSubsystemNameLength)
+	assert.NotEqual(t, midFull, midShort)
+	superSS := fmt.Sprintf("%s%s_1", superSubsystemNamePrefix, tridentUUID)
+
+	tests := []struct {
+		name                    string
+		host                    string
+		mapped                  []api.NVMeSubsystem
+		apiErr                  error
+		expected                string
+		expectErr               bool
+		expectStateError        bool
+		expectPreconditionError bool
+	}{
+		{name: "Not mapped", host: hostName, mapped: []api.NVMeSubsystem{}, expected: ownName},
+		{name: "Mapped to own subsystem", host: hostName, mapped: []api.NVMeSubsystem{{Name: ownName}}, expected: ownName},
+		{name: "Mapped to super subsystem", host: hostName, mapped: []api.NVMeSubsystem{{Name: superSS}}, expected: superSS},
+		{name: "Mapped to this node full name", host: hostName, mapped: []api.NVMeSubsystem{{Name: full}}, expected: full},
+		{name: "Mapped to this node short name", host: hostName, mapped: []api.NVMeSubsystem{{Name: short}}, expected: short},
+		{
+			name: "Mapped to this node shortened name", host: longHost,
+			mapped: []api.NVMeSubsystem{{Name: longShort}}, expected: longShort,
+		},
+		{
+			name: "Mapped to another node", host: hostName, mapped: []api.NVMeSubsystem{{Name: otherNodeSS}},
+			expectErr: true, expectStateError: true,
+		},
+		{
+			name: "Mapped to another node base64 name", host: hostName, mapped: []api.NVMeSubsystem{{Name: midShort}},
+			expectErr: true, expectStateError: true,
+		},
+		{
+			name: "Mapped to another node hashed name", host: hostName, mapped: []api.NVMeSubsystem{{Name: longShort}},
+			expectErr: true, expectStateError: true,
+		},
+		{
+			name: "Mapped to another Trident's super subsystem", host: hostName,
+			mapped:    []api.NVMeSubsystem{{Name: superSubsystemNamePrefix + "other-uuid_1"}},
+			expectErr: true, expectPreconditionError: true,
+		},
+		{
+			name: "Mapped to another Trident's per-node subsystem", host: hostName,
+			mapped:    []api.NVMeSubsystem{{Name: "node-b_11111111-2222-3333-4444-555555555555"}},
+			expectErr: true, expectPreconditionError: true,
+		},
+		{
+			name: "Mapped to an admin-created subsystem", host: hostName,
+			mapped:    []api.NVMeSubsystem{{Name: "admin_subsystem"}},
+			expectErr: true, expectPreconditionError: true,
+		},
+		{name: "API error", host: hostName, apiErr: errors.New("api error"), expectErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockAPI := mockapi.NewMockOntapAPI(gomock.NewController(t))
+			mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return(tt.mapped, tt.apiErr)
+
+			got, err := selectPerNamespaceSubsystem(ctx, mockAPI, nsUUID, ownName, tt.host, tridentUUID,
+				nvmeSubsystemPrefix)
+			if tt.expectErr {
+				assert.Error(t, err)
+				assert.Equal(t, tt.expectStateError, errors.IsVolumeStateError(err))
+				assert.Equal(t, tt.expectPreconditionError, errors.IsPreconditionError(err))
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.expected, got)
+		})
+	}
+
+	t.Run("Empty namespace UUID", func(t *testing.T) {
+		mockAPI := mockapi.NewMockOntapAPI(gomock.NewController(t))
+		_, err := selectPerNamespaceSubsystem(ctx, mockAPI, "", ownName, hostName, tridentUUID, nvmeSubsystemPrefix)
+		assert.Error(t, err)
+	})
+}
+
+func TestCleanupPerNamespaceSubsystem(t *testing.T) {
+	const (
+		ssName = "s_fakeVol"
+		nsUUID = "fakeNsUUID"
+	)
+	subsystem := &api.NVMeSubsystem{Name: ssName, UUID: "fakeSsUUID"}
+
+	tests := []struct {
+		name       string
+		setupMocks func(mockAPI *mockapi.MockOntapAPI)
+		expectErr  bool
+	}{
+		{
+			name: "Subsystem not found",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(nil, nil)
+			},
+		},
+		{
+			name: "Lookup error",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(nil, errors.New("api error"))
+			},
+			expectErr: true,
+		},
+		{
+			name: "Mapping check error",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(
+					false, errors.New("api error"))
+			},
+			expectErr: true,
+		},
+		{
+			name: "Namespace count error",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(false, nil)
+				mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(
+					int64(0), errors.New("api error"))
+			},
+			expectErr: true,
+		},
+		{
+			name: "Found and mapped",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(true, nil)
+				mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, subsystem.UUID, nsUUID).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(int64(0), nil)
+				mockAPI.EXPECT().NVMeSubsystemDelete(ctx, subsystem.UUID).Return(nil)
+			},
+		},
+		{
+			name: "Found and not mapped",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(false, nil)
+				mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(int64(0), nil)
+				mockAPI.EXPECT().NVMeSubsystemDelete(ctx, subsystem.UUID).Return(nil)
+			},
+		},
+		{
+			name: "Subsystem still has other namespaces",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(false, nil)
+				mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(int64(1), nil)
+			},
+		},
+		{
+			name: "Unmap error",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(true, nil)
+				mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, subsystem.UUID, nsUUID).Return(
+					errors.New("api error"))
+			},
+			expectErr: true,
+		},
+		{
+			name: "Delete error",
+			setupMocks: func(mockAPI *mockapi.MockOntapAPI) {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, ssName).Return(subsystem, nil)
+				mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(true, nil)
+				mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, subsystem.UUID, nsUUID).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(int64(0), nil)
+				mockAPI.EXPECT().NVMeSubsystemDelete(ctx, subsystem.UUID).Return(errors.New("api error"))
+			},
+			expectErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockAPI := mockapi.NewMockOntapAPI(gomock.NewController(t))
+			tt.setupMocks(mockAPI)
+			err := cleanupPerNamespaceSubsystem(ctx, mockAPI, ssName, nsUUID)
+			if tt.expectErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestNVMeRemoveHostFromSubsystem(t *testing.T) {
 	subsystemUUID := "fake-subsystem-uuid"
 	hostNQN := "nqn.2024-01.com.netapp:host1"

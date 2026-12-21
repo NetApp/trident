@@ -2051,6 +2051,7 @@ func TestNVMeDestroy_SnapMirrorAPIError(t *testing.T) {
 		"volume configuration without internal snapshot": {
 			configureMockOntapAPI: func(mockAPI *mockapi.MockOntapAPI) {
 				mockAPI.EXPECT().VolumeExists(ctx, gomock.Any()).Return(true, nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().SVMName().Return("svm")
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).
 					Return(errors.New("snap mirror api call failed"))
@@ -2063,6 +2064,7 @@ func TestNVMeDestroy_SnapMirrorAPIError(t *testing.T) {
 		"volume configuration with internal snapshot": {
 			configureMockOntapAPI: func(mockAPI *mockapi.MockOntapAPI) {
 				mockAPI.EXPECT().VolumeExists(ctx, gomock.Any()).Return(true, nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().SVMName().Return("svm")
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).
 					Return(errors.New("snap mirror api call failed"))
@@ -2112,6 +2114,7 @@ func TestNVMeDestroy_VolumeDestroy_FSx(t *testing.T) {
 			}
 			isVolumeExists := vol.State != ""
 			mAPI.EXPECT().VolumeExists(ctx, volConfig.InternalName).Return(true, nil)
+			mAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 			mAWSAPI.EXPECT().VolumeExists(ctx, volConfig).Return(isVolumeExists, &vol, nil)
 			if isVolumeExists {
 				mAWSAPI.EXPECT().WaitForVolumeStates(
@@ -2132,6 +2135,36 @@ func TestNVMeDestroy_VolumeDestroy_FSx(t *testing.T) {
 	}
 }
 
+func TestNVMeDestroy_FSx_PerNamespaceSubsystemCleanup(t *testing.T) {
+	d, mAPI, mAWSAPI := newNVMeDriverAndMockApiAndAwsApi(t)
+	d.Config.DriverContext = tridentconfig.ContextCSI
+	internalName := "trident_pvc_5c1e2d3f_1111_2222_3333_444455556666"
+	nsUUID := "fakeNsUUID"
+	volConfig := &storage.VolumeConfig{
+		Name:         "pvc-5c1e2d3f-1111-2222-3333-444455556666",
+		InternalName: internalName,
+		AccessInfo: models.VolumeAccessInfo{
+			NVMeAccessInfo: models.NVMeAccessInfo{NVMeNamespaceUUID: nsUUID},
+		},
+	}
+	subsystem := &api.NVMeSubsystem{Name: "s_" + internalName, UUID: "fakeSsUUID"}
+	vol := awsapi.Volume{State: awsapi.StateAvailable}
+
+	// The FSx delete returns early on success, so the leftover subsystem must be removed before it.
+	mAPI.EXPECT().VolumeExists(ctx, internalName).Return(true, nil)
+	mAPI.EXPECT().NVMeSubsystemGetByName(ctx, subsystem.Name).Return(subsystem, nil)
+	mAPI.EXPECT().NVMeIsNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(true, nil)
+	mAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, subsystem.UUID, nsUUID).Return(nil)
+	mAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, subsystem.UUID).Return(int64(0), nil)
+	mAPI.EXPECT().NVMeSubsystemDelete(ctx, subsystem.UUID).Return(nil)
+	mAWSAPI.EXPECT().VolumeExists(ctx, volConfig).Return(true, &vol, nil)
+	mAWSAPI.EXPECT().DeleteVolume(ctx, &vol).Return(nil)
+	mAWSAPI.EXPECT().WaitForVolumeStates(
+		ctx, &vol, []string{awsapi.StateDeleted}, []string{awsapi.StateFailed}, awsapi.RetryDeleteTimeout).Return("", nil)
+
+	assert.NoError(t, d.Destroy(ctx, volConfig))
+}
+
 func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 	type parameters struct {
 		configureMockOntapAPI func(mockAPI *mockapi.MockOntapAPI)
@@ -2149,6 +2182,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true,
 					false).Return(errors.New("destroy volume failed"))
 			},
@@ -2164,6 +2198,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true,
 					false).Return(errors.New("destroy volume failed"))
 			},
@@ -2181,6 +2216,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, false).Return(nil)
 			},
 			getVolumeConfig: func(driver *NVMeStorageDriver) storage.VolumeConfig {
@@ -2195,6 +2231,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, false).Return(nil)
 				mockAPI.EXPECT().VolumeSnapshotDelete(ctx, cloneSourceSnapshot, "").Return(nil)
 			},
@@ -2212,6 +2249,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, false).Return(nil)
 				mockAPI.EXPECT().VolumeSnapshotDelete(ctx, cloneSourceSnapshot, "").
 					Return(errors.New("failed to delete snapshot"))
@@ -2230,6 +2268,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, false).Return(nil)
 				mockAPI.EXPECT().VolumeSnapshotDelete(ctx, cloneSourceSnapshot, "").
 					Return(api.NotFoundError("snapshot not found"))
@@ -2248,6 +2287,7 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 				mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(ctx, gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(ctx, gomock.Any(), gomock.Any()).Return(nil)
+				mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).Return(nil)
 			},
 			getVolumeConfig: func(driver *NVMeStorageDriver) storage.VolumeConfig {
@@ -2276,6 +2316,25 @@ func TestNVMeDestroy_VolumeDestroy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNVMeDestroy_PerNamespaceSubsystemCleanupError(t *testing.T) {
+	d, mockAPI := newNVMeDriverAndMockApi(t)
+	d.Config.DriverContext = tridentconfig.ContextCSI
+	internalName := "trident_pvc_5c1e2d3f_1111_2222_3333_444455556666"
+	volConfig := &storage.VolumeConfig{
+		Name:         "pvc-5c1e2d3f-1111-2222-3333-444455556666",
+		InternalName: internalName,
+		AccessInfo: models.VolumeAccessInfo{
+			NVMeAccessInfo: models.NVMeAccessInfo{NVMeNamespaceUUID: "fakeNsUUID"},
+		},
+	}
+
+	// A failed cleanup fails Destroy before the volume is deleted, so the retried delete cleans up again.
+	mockAPI.EXPECT().VolumeExists(ctx, internalName).Return(true, nil)
+	mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, "s_"+internalName).Return(nil, errors.New("api error"))
+
+	assert.Error(t, d.Destroy(ctx, volConfig))
 }
 
 func TestNVMeGetVolumeForImport_GetVolumeError(t *testing.T) {
@@ -2428,6 +2487,21 @@ func TestGetNamespaceSpecificSubsystemName(t *testing.T) {
 	got_name = getNamespaceSpecificSubsystemName(name, volName)
 
 	assert.Equal(t, got_name, expected_name)
+
+	// case 4: pvName alone is longer than 61 char; must not panic and must be bounded and stable
+	volName = strings.Repeat("v", 70)
+	name = "prefix_" + volName
+	assert.NotPanics(t, func() { got_name = getNamespaceSpecificSubsystemName(name, volName) })
+	assert.Len(t, got_name, maximumSubsystemNameLength)
+	assert.True(t, strings.HasPrefix(got_name, "s_"))
+	assert.Equal(t, got_name, getNamespaceSpecificSubsystemName(name, volName))
+
+	// case 5: pvName is exactly 61 char; keeps the legacy "s__<pvName>" name instead of hashing
+	volName = strings.Repeat("v", 61)
+	name = "prefix_" + volName
+	got_name = getNamespaceSpecificSubsystemName(name, volName)
+	assert.Equal(t, "s__"+volName, got_name)
+	assert.Len(t, got_name, maximumSubsystemNameLength)
 }
 
 func TestPublish(t *testing.T) {
@@ -2734,6 +2808,95 @@ func TestPublish_UsesRefreshedDataLIFCopy(t *testing.T) {
 
 	publishInfo.VolumeAccessInfo.NVMeTargetIPs[0] = "9.9.9.9"
 	assert.Equal(t, refreshed, d.DataLIFs(), "Publish must hand out a copy, not the cache slice")
+}
+
+func TestPublish_AlternateNVMeSubsystemMapping(t *testing.T) {
+	const (
+		tridentUUID  = "0b7c4a3e-8f0e-4b4e-9a3e-6a5d3c2b1a00"
+		pvName       = "pvc-5c1e2d3f-1111-2222-3333-444455556666"
+		internalName = "trident_pvc_5c1e2d3f_1111_2222_3333_444455556666"
+		nsUUID       = "fakeNsUUID"
+	)
+	ownName := "s_" + internalName
+	subsystem := &api.NVMeSubsystem{Name: ownName, UUID: "fakeSsUUID", NQN: "fakeSsNQN"}
+	rwVolume := &api.Volume{AccessType: VolTypeRW}
+
+	newVolConfig := func(fsType string) *storage.VolumeConfig {
+		return &storage.VolumeConfig{
+			Name:         pvName,
+			InternalName: internalName,
+			InternalID:   "/vol/" + internalName + "/namespace0",
+			FileSystem:   fsType,
+			AccessInfo: models.VolumeAccessInfo{
+				NVMeAccessInfo: models.NVMeAccessInfo{NVMeNamespaceUUID: nsUUID},
+			},
+		}
+	}
+	newPublishInfo := func(host, hostNQN string) *models.VolumePublishInfo {
+		return &models.VolumePublishInfo{HostName: host, TridentUUID: tridentUUID, HostNQN: hostNQN}
+	}
+
+	for _, fsType := range []string{filesystem.Ext4, filesystem.Raw} {
+		t.Run("first publish uses own subsystem for "+fsType, func(t *testing.T) {
+			d, mockAPI := newNVMeDriverAndMockApi(t)
+			d.alternateNVMeSubsystemMapping = true
+			d.Config.DriverContext = tridentconfig.ContextCSI
+			volConfig := newVolConfig(fsType)
+			publishInfo := newPublishInfo("node-a", "nqn.host.a")
+
+			mockAPI.EXPECT().VolumeInfo(ctx, internalName).Return(rwVolume, nil)
+			mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return([]api.NVMeSubsystem{}, nil)
+			mockAPI.EXPECT().NVMeSubsystemCreate(ctx, ownName, pvName).Return(subsystem, nil)
+			mockAPI.EXPECT().NVMeAddHostToSubsystem(ctx, "nqn.host.a", subsystem.UUID).Return(nil)
+			mockAPI.EXPECT().NVMeEnsureNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(nil)
+
+			assert.NoError(t, d.Publish(ctx, volConfig, publishInfo))
+			assert.Equal(t, subsystem.NQN, publishInfo.NVMeSubsystemNQN)
+			assert.Equal(t, subsystem.UUID, volConfig.AccessInfo.NVMeSubsystemUUID)
+		})
+	}
+
+	t.Run("second node joins the same subsystem", func(t *testing.T) {
+		d, mockAPI := newNVMeDriverAndMockApi(t)
+		d.alternateNVMeSubsystemMapping = true
+
+		mockAPI.EXPECT().VolumeInfo(ctx, internalName).Return(rwVolume, nil)
+		mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return(
+			[]api.NVMeSubsystem{{Name: ownName, UUID: subsystem.UUID}}, nil)
+		mockAPI.EXPECT().NVMeSubsystemCreate(ctx, ownName, pvName).Return(subsystem, nil)
+		mockAPI.EXPECT().NVMeAddHostToSubsystem(ctx, "nqn.host.b", subsystem.UUID).Return(nil)
+		mockAPI.EXPECT().NVMeEnsureNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(nil)
+
+		assert.NoError(t, d.Publish(ctx, newVolConfig(filesystem.Raw), newPublishInfo("node-b", "nqn.host.b")))
+	})
+
+	t.Run("still mapped to another node's subsystem", func(t *testing.T) {
+		d, mockAPI := newNVMeDriverAndMockApi(t)
+		d.alternateNVMeSubsystemMapping = true
+		_, otherNodeSS, _ := getUniqueNodeSpecificSubsystemName("node-b", tridentUUID, nvmeSubsystemPrefix,
+			maximumSubsystemNameLength)
+
+		mockAPI.EXPECT().VolumeInfo(ctx, internalName).Return(rwVolume, nil)
+		mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, nsUUID).Return(
+			[]api.NVMeSubsystem{{Name: otherNodeSS}}, nil)
+
+		err := d.Publish(ctx, newVolConfig(filesystem.Ext4), newPublishInfo("node-a", "nqn.host.a"))
+		assert.True(t, errors.IsVolumeStateError(err))
+	})
+
+	t.Run("flag off uses per-node subsystem", func(t *testing.T) {
+		d, mockAPI := newNVMeDriverAndMockApi(t)
+		d.Config.DriverContext = tridentconfig.ContextCSI
+		full, short, _ := getUniqueNodeSpecificSubsystemName("node-a", tridentUUID, nvmeSubsystemPrefix,
+			maximumSubsystemNameLength)
+
+		mockAPI.EXPECT().VolumeInfo(ctx, internalName).Return(rwVolume, nil)
+		mockAPI.EXPECT().NVMeSubsystemCreate(ctx, short, full).Return(subsystem, nil)
+		mockAPI.EXPECT().NVMeAddHostToSubsystem(ctx, "nqn.host.a", subsystem.UUID).Return(nil)
+		mockAPI.EXPECT().NVMeEnsureNamespaceMapped(ctx, subsystem.UUID, nsUUID).Return(nil)
+
+		assert.NoError(t, d.Publish(ctx, newVolConfig(filesystem.Ext4), newPublishInfo("node-a", "nqn.host.a")))
+	})
 }
 
 func TestUnpublish(t *testing.T) {
@@ -3448,6 +3611,66 @@ func TestNodeSpecificSubsystemNameForUnpublish(t *testing.T) {
 	assert.Empty(t, nodeSpecificSubsystemNameForUnpublish(&models.VolumePublishInfo{}, nvmeSubsystemPrefix))
 }
 
+func TestUnpublish_PerNamespaceSubsystem(t *testing.T) {
+	const (
+		ssUUID = "fakeSsUUID"
+		nsUUID = "fakeNsUUID"
+	)
+	newVolConfig := func() *storage.VolumeConfig {
+		return &storage.VolumeConfig{
+			Name:         "pvc-5c1e2d3f-1111-2222-3333-444455556666",
+			InternalName: "trident_pvc_5c1e2d3f_1111_2222_3333_444455556666",
+			FileSystem:   filesystem.Raw,
+			AccessInfo: models.VolumeAccessInfo{
+				NVMeAccessInfo: models.NVMeAccessInfo{
+					NVMeNamespaceUUID: nsUUID,
+					NVMeSubsystemUUID: ssUUID,
+					NVMeSubsystemNQN:  "fakeSsNQN",
+				},
+			},
+		}
+	}
+
+	t.Run("migration peer still published keeps mapping", func(t *testing.T) {
+		d, mockAPI := newNVMeDriverAndMockApi(t)
+		volConfig := newVolConfig()
+		publishInfo := &models.VolumePublishInfo{
+			HostNQN: "nqn.host.a",
+			Nodes:   []*models.Node{{Name: "node-b", NQN: "nqn.host.b"}},
+		}
+
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return(
+			[]*api.NvmeSubsystemHost{{NQN: "nqn.host.a"}, {NQN: "nqn.host.b"}}, nil)
+		mockAPI.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, ssUUID).Return([]string{nsUUID}, nil)
+		mockAPI.EXPECT().NVMeRemoveHostFromSubsystem(ctx, "nqn.host.a", ssUUID).Return(nil)
+		mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, ssUUID, nsUUID).Return(true, nil)
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return(
+			[]*api.NvmeSubsystemHost{{NQN: "nqn.host.b"}}, nil)
+		mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, ssUUID).Return(int64(1), nil)
+
+		assert.NoError(t, d.Unpublish(ctx, volConfig, publishInfo))
+		assert.Equal(t, ssUUID, volConfig.AccessInfo.NVMeSubsystemUUID)
+	})
+
+	t.Run("last node unmaps namespace and deletes subsystem", func(t *testing.T) {
+		d, mockAPI := newNVMeDriverAndMockApi(t)
+		volConfig := newVolConfig()
+		publishInfo := &models.VolumePublishInfo{HostNQN: "nqn.host.b"}
+
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return(
+			[]*api.NvmeSubsystemHost{{NQN: "nqn.host.b"}}, nil)
+		mockAPI.EXPECT().NVMeGetNamespaceUUIDsForSubsystem(ctx, ssUUID).Return([]string{nsUUID}, nil)
+		mockAPI.EXPECT().NVMeRemoveHostFromSubsystem(ctx, "nqn.host.b", ssUUID).Return(nil)
+		mockAPI.EXPECT().NVMeIsNamespaceMapped(ctx, ssUUID, nsUUID).Return(true, nil)
+		mockAPI.EXPECT().NVMeGetHostsOfSubsystem(ctx, ssUUID).Return([]*api.NvmeSubsystemHost{}, nil)
+		mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, ssUUID, nsUUID).Return(nil)
+		mockAPI.EXPECT().NVMeSubsystemGetNamespaceCount(ctx, ssUUID).Return(int64(0), nil)
+		mockAPI.EXPECT().NVMeSubsystemDelete(ctx, ssUUID).Return(nil)
+
+		assert.NoError(t, d.Unpublish(ctx, volConfig, publishInfo))
+		assert.Empty(t, volConfig.AccessInfo.NVMeSubsystemUUID)
+	})
+}
 func TestCreatePrepare(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mock := mockapi.NewMockOntapAPI(mockCtrl)
@@ -5610,6 +5833,7 @@ func TestNVMeDestroy_ForgetsPendingCloneRecord(t *testing.T) {
 			mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 			mockAPI.EXPECT().VolumeExists(gomock.Any(), volConfig.InternalName).Return(tc.volumeExists, nil)
 			if tc.volumeExists {
+				mockAPI.EXPECT().NVMeSubsystemGetByName(gomock.Any(), gomock.Any()).Return(nil, nil)
 				mockAPI.EXPECT().SnapmirrorDeleteViaDestination(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().SnapmirrorRelease(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 				mockAPI.EXPECT().VolumeDestroy(gomock.Any(), volConfig.InternalName, true, false).Return(tc.destroyErr)
@@ -5637,6 +5861,7 @@ func TestNVMeDestroy_DeletesRecoveredAutomaticSnapshot(t *testing.T) {
 	volConfig.CloneSourceSnapshot, volConfig.CloneSourceSnapshotInternal = "", ""
 	mockAPI.EXPECT().SVMName().Return("svm").AnyTimes()
 	mockAPI.EXPECT().VolumeExists(gomock.Any(), volConfig.InternalName).Return(true, nil)
+	mockAPI.EXPECT().NVMeSubsystemGetByName(gomock.Any(), gomock.Any()).Return(nil, nil)
 	mockAPI.EXPECT().SnapmirrorDeleteViaDestination(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	mockAPI.EXPECT().SnapmirrorRelease(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), volConfig.InternalName, true, false).Return(nil)

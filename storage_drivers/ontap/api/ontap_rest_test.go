@@ -4192,6 +4192,21 @@ func TestOntapRest_NVMeSubsystemGetByName(t *testing.T) {
 			server.Close()
 		})
 	}
+
+	t.Run("MissingNumRecords", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			setHTTPResponseHeader(w, http.StatusOK)
+			json.NewEncoder(w).Encode(models.NvmeSubsystemResponse{
+				NvmeSubsystemResponseInlineRecords: []*models.NvmeSubsystem{{Name: new("subsystemName")}},
+			})
+		}))
+		defer server.Close()
+		rs := newRestClient(server.Listener.Addr().String(), server.Client())
+
+		subsystem, err := rs.NVMeSubsystemGetByName(ctx, "subsystemName", []string{""})
+		assert.NoError(t, err)
+		assert.Nil(t, subsystem)
+	})
 }
 
 func TestOntapRest_NVMeSubsystemCreate(t *testing.T) {

@@ -7607,6 +7607,160 @@ func parseMaxNamespacesPerSuperSubsystem(ctx context.Context, value string) (int
 	return limit, nil
 }
 
+// parseAlternateNVMeSubsystemMapping parses the alternateNVMeSubsystemMapping backend option, which maps
+// each namespace to its own subsystem.
+func parseAlternateNVMeSubsystemMapping(value string, driverContext tridentconfig.DriverContext) (bool, error) {
+	if value == "" {
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("invalid config value %q for alternateNVMeSubsystemMapping: %w", value, err)
+	}
+	if enabled && driverContext == tridentconfig.ContextDocker {
+		return false, fmt.Errorf("alternateNVMeSubsystemMapping is not supported in Docker plugin mode")
+	}
+	return enabled, nil
+}
+
+// selectPerNamespaceSubsystem returns the subsystem a namespace must be published through when
+// alternateNVMeSubsystemMapping is on. A namespace that is not mapped, or is already mapped to its own subsystem,
+// uses ownName. A namespace still mapped to a super subsystem or to this node's per-node subsystem stays
+// there until it is fully detached, so attached volumes are never disrupted.
+func selectPerNamespaceSubsystem(
+	ctx context.Context, client api.OntapAPI,
+	nsUUID, ownName, hostName, tridentUUID, perNodePrefix string,
+) (string, error) {
+	if nsUUID == "" {
+		return "", fmt.Errorf("namespace UUID is unknown; cannot select a subsystem")
+	}
+
+	mapped, err := client.NVMeGetSubsystemsForNamespace(ctx, nsUUID)
+	if err != nil {
+		return "", fmt.Errorf("failed to get subsystems for namespace %s: %w", nsUUID, err)
+	}
+	if len(mapped) == 0 {
+		return ownName, nil // New volume, or fully unpublished.
+	}
+
+	ss := mapped[0] // ONTAP maps a namespace to at most one subsystem.
+	switch {
+	case ss.Name == ownName:
+		return ownName, nil // Already 1:1, including legacy pre-26.02 per-volume subsystems.
+	case isSuperSubsystem(ss.Name, tridentUUID):
+		Logc(ctx).WithFields(LogFields{"namespace": nsUUID, "subsystem": ss.Name}).Warn(
+			"Namespace is still mapped to a shared super subsystem, so alternateNVMeSubsystemMapping does not apply to " +
+				"this volume yet. To move it to a per-namespace subsystem, detach it from all nodes " +
+				"(e.g. scale the workload to zero) and attach it again.")
+		return ss.Name, nil
+	case isPerNodeSubsystemOf(ss.Name, hostName, tridentUUID, perNodePrefix):
+		Logc(ctx).WithFields(LogFields{"namespace": nsUUID, "subsystem": ss.Name}).Warn(
+			"Namespace is still mapped to this node's shared subsystem, so alternateNVMeSubsystemMapping does not apply " +
+				"to this volume yet. To move it to a per-namespace subsystem, detach it from all nodes " +
+				"(e.g. scale the workload to zero) and attach it again.")
+		return ss.Name, nil
+	case isAnyPerNodeSubsystem(ss.Name, tridentUUID):
+		// Another node's subsystem in this Trident instance, including a node that was renamed or removed.
+		// Adding this host there would expose that node's other namespaces. Kubernetes detaches the volume
+		// from the old node, which clears the mapping, so return a retryable error.
+		return "", errors.VolumeStateError(fmt.Sprintf(
+			"namespace %s is still mapped to subsystem %s of another node; waiting for the volume to be "+
+				"detached from that node", nsUUID, ss.Name))
+	case strings.HasPrefix(ss.Name, superSubsystemNamePrefix):
+		// A super subsystem of another Trident instance. Retrying won't clear it.
+		return "", errors.PreconditionError(
+			"namespace %s is mapped to subsystem %s, which belongs to another Trident instance; a volume "+
+				"must be managed by only one Trident instance", nsUUID, ss.Name)
+	default:
+		// A subsystem Trident does not manage, such as one created by an admin. Retrying won't clear it.
+		return "", errors.PreconditionError(
+			"namespace %s is mapped to subsystem %s, which is not managed by Trident; unmap the namespace "+
+				"from that subsystem so Trident can attach the volume", nsUUID, ss.Name)
+	}
+}
+
+// hashedPerNodeSubsystemNameRegex matches the SHA-256 form of a per-node subsystem name, used when the
+// node name is too long for the other forms.
+var hashedPerNodeSubsystemNameRegex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// isAnyPerNodeSubsystem reports whether name is a per-node subsystem of this Trident instance on any node.
+// Per-node names end with the Trident UUID or its base64 form. The hashed form carries no owner, but only
+// Trident creates names like it, so it is treated as one of ours.
+func isAnyPerNodeSubsystem(name, tridentUUID string) bool {
+	if tridentUUID == "" {
+		return false
+	}
+	if strings.HasSuffix(name, "_"+tridentUUID) {
+		return true
+	}
+	if u, err := uuid.Parse(tridentUUID); err == nil &&
+		strings.HasSuffix(name, "_"+base64.StdEncoding.EncodeToString(u[:])) {
+		return true
+	}
+	return hashedPerNodeSubsystemNameRegex.MatchString(name)
+}
+
+// isSuperSubsystem reports whether name is one of this Trident instance's super subsystems.
+func isSuperSubsystem(name, tridentUUID string) bool {
+	return tridentUUID != "" && strings.HasPrefix(name, fmt.Sprintf("%s%s_", superSubsystemNamePrefix, tridentUUID))
+}
+
+// isPerNodeSubsystemOf reports whether name is the per-node subsystem of hostName.
+func isPerNodeSubsystemOf(name, hostName, tridentUUID, prefix string) bool {
+	full, short, err := getUniqueNodeSpecificSubsystemName(hostName, tridentUUID, prefix, maximumSubsystemNameLength)
+	return err == nil && (name == short || name == full)
+}
+
+// cleanupPerNamespaceSubsystem removes a leftover per-namespace subsystem for a volume being destroyed.
+// Callers must run it before deleting the namespace and fail the delete on error, so the cleanup is
+// retried instead of the subsystem being orphaned. A subsystem that is already gone is not an error.
+// Only the volume's own subsystem is looked up, and it is never deleted while it still has namespaces.
+func cleanupPerNamespaceSubsystem(ctx context.Context, client api.OntapAPI, ssName, nsUUID string) error {
+	ss, err := client.NVMeSubsystemGetByName(ctx, ssName)
+	if err != nil {
+		return fmt.Errorf("failed to look up per-namespace subsystem %s: %w", ssName, err)
+	}
+	if ss == nil || ss.UUID == "" {
+		return nil
+	}
+
+	logFields := LogFields{"subsystem": ssName, "subsystemUUID": ss.UUID, "namespace": nsUUID}
+	Logc(ctx).WithFields(logFields).Info("Cleaning up per-namespace subsystem.")
+
+	unlock := lockNamespaceAndSubsystem(nsUUID, ss.UUID)
+	defer unlock()
+
+	if nsUUID != "" {
+		mapped, err := client.NVMeIsNamespaceMapped(ctx, ss.UUID, nsUUID)
+		if err != nil {
+			return fmt.Errorf("failed to check whether namespace %s is mapped to subsystem %s: %w",
+				nsUUID, ssName, err)
+		}
+		if mapped {
+			if err = client.NVMeSubsystemRemoveNamespace(ctx, ss.UUID, nsUUID); err != nil {
+				return fmt.Errorf("failed to unmap namespace %s from subsystem %s: %w", nsUUID, ssName, err)
+			}
+		}
+	}
+
+	// deleteSubsystemIfEmpty is not used here because it ignores errors getting the namespace count.
+	count, err := client.NVMeSubsystemGetNamespaceCount(ctx, ss.UUID)
+	if err != nil {
+		return fmt.Errorf("failed to get namespace count of subsystem %s: %w", ssName, err)
+	}
+	if count > 0 {
+		Logc(ctx).WithFields(logFields).WithField("namespaceCount", count).Warn(
+			"Per-namespace subsystem still has namespaces; not deleting it.")
+		return nil
+	}
+	if err = client.NVMeSubsystemDelete(ctx, ss.UUID); err != nil {
+		return fmt.Errorf("failed to delete per-namespace subsystem %s: %w", ssName, err)
+	}
+	Logc(ctx).WithFields(logFields).Info("Deleted per-namespace subsystem.")
+
+	return nil
+}
+
 // getSuperSubsystemName finds or allocates a SuperSubsystem for the given NVMe namespace.
 //
 // The function uses an approach with the following priority:

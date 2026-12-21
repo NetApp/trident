@@ -5,6 +5,7 @@ package ontap
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -55,6 +56,7 @@ type NVMeStorageDriver struct {
 	AWSAPI                         awsapi.AWSAPI
 	telemetry                      *Telemetry
 	maxNamespacesPerSuperSubsystem int64
+	alternateNVMeSubsystemMapping  bool
 
 	managedPool   storage.Pool
 	physicalPools map[string]storage.Pool
@@ -210,6 +212,12 @@ func (d *NVMeStorageDriver) Initialize(
 
 	if d.maxNamespacesPerSuperSubsystem, err = parseMaxNamespacesPerSuperSubsystem(
 		ctx, d.Config.MaxNamespacesPerSuperSubsystem,
+	); err != nil {
+		return fmt.Errorf("error initializing %s driver: %w", d.Name(), err)
+	}
+
+	if d.alternateNVMeSubsystemMapping, err = parseAlternateNVMeSubsystemMapping(
+		d.Config.AlternateNVMeSubsystemMapping, d.Config.DriverContext,
 	); err != nil {
 		return fmt.Errorf("error initializing %s driver: %w", d.Name(), err)
 	}
@@ -1129,6 +1137,14 @@ func (d *NVMeStorageDriver) Destroy(ctx context.Context, volConfig *storage.Volu
 		skipRecoveryQueue = skipRecoveryQueueValue
 	}
 
+	// Remove a per-namespace subsystem left behind by a failed or skipped unpublish. This runs whatever
+	// the alternateNVMeSubsystemMapping value is now, since it may have been on at publish time. It runs before the
+	// FSx delete, which returns early on success, so FSx volumes are covered too.
+	if err = cleanupPerNamespaceSubsystem(ctx, d.API, getNamespaceSpecificSubsystemName(name, volConfig.Name),
+		volConfig.AccessInfo.NVMeNamespaceUUID); err != nil {
+		return err
+	}
+
 	// If volume exists and this is FSx, try the FSx SDK first so that any backup mirror relationship
 	// is cleaned up.  If the volume isn't found, then FSx may not know about it yet, so just try the
 	// underlying ONTAP delete call.  Any race condition with FSx will be resolved on a retry.
@@ -1242,9 +1258,19 @@ func (d *NVMeStorageDriver) Publish(
 
 	// When FS type is RAW, we create a new super subsystem where we can add multiple NQNs and NS,
 	// else we use the subsystem created for that particular node
-	var ssName string
+	var ssName, ssComment string
 	var completeSSName string
-	if volConfig.FileSystem == filesystem.Raw {
+	if d.alternateNVMeSubsystemMapping {
+		// One subsystem per namespace. Volumes still mapped to a shared subsystem stay there until fully detached.
+		ownName := getNamespaceSpecificSubsystemName(name, pvName)
+		if ssName, err = selectPerNamespaceSubsystem(ctx, d.API, nsUUID, ownName,
+			publishInfo.HostName, publishInfo.TridentUUID, nvmeSubsystemPrefix); err != nil {
+			return err
+		}
+		ssComment = pvName
+		Logc(ctx).WithFields(LogFields{"volume": name, "subsystem": ssName}).Info(
+			"Using per-namespace subsystem selection.")
+	} else if volConfig.FileSystem == filesystem.Raw {
 		// Check if per-volume subsystem already exists for this volume
 		perVolumeSSName := getNamespaceSpecificSubsystemName(name, pvName)
 		perVolumeSS, err := d.API.NVMeSubsystemGetByName(ctx, perVolumeSSName)
@@ -1281,11 +1307,12 @@ func (d *NVMeStorageDriver) Publish(
 	}
 
 	// Update the subsystem comment
-	var ssComment string
-	if completeSSName == "" {
-		ssComment = ssName
-	} else {
-		ssComment = completeSSName
+	if ssComment == "" {
+		if completeSSName == "" {
+			ssComment = ssName
+		} else {
+			ssComment = completeSSName
+		}
 	}
 
 	// If 2 concurrent requests try to create the same subsystem, one will succeed and ONTAP is guaranteed to return
@@ -2248,6 +2275,14 @@ func getNamespaceSpecificSubsystemName(name, pvName string) string {
 		// Truncate the storagePrefix so that the entire subsystem doesn't exceed 64 chars
 		// The -2 at the end is done to account for two additional "_" in the subsystem name
 		truncatedStoragePrefixIndex := maximumSubsystemNameLength - len(subSystemPrefix) - len(pvName) - 2
+		if truncatedStoragePrefixIndex < 0 || truncatedStoragePrefixIndex > len(name) {
+			// pvName alone is too long to fit; fall back to a stable hash of the internal name.
+			hashedName := fmt.Sprintf("%s_%x", subSystemPrefix, sha256.Sum256([]byte(name)))
+			if len(hashedName) > maximumSubsystemNameLength {
+				hashedName = hashedName[:maximumSubsystemNameLength]
+			}
+			return hashedName
+		}
 
 		storagePrefix := name[:truncatedStoragePrefixIndex]
 

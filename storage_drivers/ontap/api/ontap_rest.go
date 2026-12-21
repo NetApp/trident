@@ -7945,7 +7945,8 @@ func (c *RestClient) NVMeSubsystemGetByName(
 	}
 
 	if result != nil && result.Payload != nil {
-		if *result.Payload.NumRecords == 1 && result.Payload.NvmeSubsystemResponseInlineRecords != nil {
+		if result.Payload.NumRecords != nil && *result.Payload.NumRecords == 1 &&
+			result.Payload.NvmeSubsystemResponseInlineRecords != nil {
 			return result.Payload.NvmeSubsystemResponseInlineRecords[0], nil
 		}
 	}
