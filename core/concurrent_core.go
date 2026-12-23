@@ -8117,6 +8117,7 @@ func (o *ConcurrentTridentOrchestrator) DeleteNode(ctx context.Context, nodeName
 	upsertNode := results[1].Node.Upsert
 
 	if node == nil {
+		unlocker()
 		return errors.NotFoundError("node %v was not found", nodeName)
 	}
 

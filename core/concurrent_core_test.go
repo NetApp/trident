@@ -15902,12 +15902,31 @@ func TestDeleteNodeConcurrentCore(t *testing.T) {
 				mockBackend1 := getMockBackend(mockCtrl, "backend1", "uuid1")
 				mockBackend2 := getMockBackend(mockCtrl, "backend2", "uuid2")
 				addBackendsToCache(t, mockBackend1, mockBackend2)
+
+				// Invalidated by the follow-up AddNode in verifyBehavior.
+				mockBackend1.EXPECT().InvalidateNodeAccess().Times(1)
+				mockBackend2.EXPECT().InvalidateNodeAccess().Times(1)
 			},
 			verifyError: func(err error) {
+				assert.True(t, errors.IsNotFoundError(err))
 				assert.ErrorContains(t, err, "node nonExistentNode was not found")
 			},
 			verifyBehavior: func(t *testing.T, o *ConcurrentTridentOrchestrator) {
-				// No behavior to verify
+				// db.Lock does not honor ctx while waiting, so a leaked node lock would block AddNode forever.
+				o.storeClient.(*mockpersistentstore.MockStoreClient).EXPECT().
+					AddOrUpdateNode(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				done := make(chan error, 1)
+				go func() {
+					done <- o.AddNode(testCtx, &models.Node{Name: "nonExistentNode"}, func(_, _, _ string) {})
+				}()
+				select {
+				case err := <-done:
+					assert.NoError(t, err)
+				// An unblocked AddNode returns in milliseconds; 5s leaves headroom for slow or -race CI runs
+				// while still failing fast instead of hanging until the go test timeout.
+				case <-time.After(5 * time.Second):
+					t.Fatal("AddNode blocked; DeleteNode leaked the node lock")
+				}
 			},
 		},
 		{
