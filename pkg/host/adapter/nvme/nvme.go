@@ -96,6 +96,15 @@ type Adapter interface {
 	//   - wrapped os/exec error if nvme could not be executed.
 	DisconnectPath(ctx context.Context, controller string) error
 
+	// RescanNamespaces asks the kernel to scan the namespaces of one path (controller), by writing to its
+	// rescan_controller file in sysfs. controller is the controller name, for example nvme0, as reported by
+	// Path.Name. The scan runs in the background: read the subsystem again to see its result.
+	//
+	// Errors:
+	//   - an error if controller is not a controller name.
+	//   - wrapped filesystem error if the file cannot be written, for example because the path is gone.
+	RescanNamespaces(ctx context.Context, controller string) error
+
 	// Flush asks the controller to commit the device's volatile write cache to media:
 	//
 	//	nvme flush <devicePath>

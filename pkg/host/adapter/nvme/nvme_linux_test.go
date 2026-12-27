@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
 	mockexec "github.com/netapp/trident/mocks/mock_utils/mock_exec"
@@ -489,6 +490,40 @@ func TestDisconnect(t *testing.T) {
 	t.Run("empty_nqn", func(t *testing.T) {
 		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
 		assert.Error(t, ad.Disconnect(ctx, ""))
+	})
+}
+
+func TestRescanNamespaces(t *testing.T) {
+	const rescanFile = "/sys/class/nvme/nvme0/rescan_controller"
+	ctx := context.Background()
+
+	t.Run("writes_the_sysfs_file", func(t *testing.T) {
+		fs := afero.NewMemMapFs()
+		require.NoError(t, afero.WriteFile(fs, rescanFile, nil, 0o200))
+
+		require.NoError(t, New(fs, mockexec.NewMockCommand(gomock.NewController(t))).RescanNamespaces(ctx, "nvme0"))
+
+		content, err := afero.ReadFile(fs, rescanFile)
+		require.NoError(t, err)
+		assert.Equal(t, "1", string(content))
+	})
+
+	t.Run("a_removed_path_is_an_error_and_is_not_created", func(t *testing.T) {
+		fs := afero.NewMemMapFs()
+
+		err := New(fs, mockexec.NewMockCommand(gomock.NewController(t))).RescanNamespaces(ctx, "nvme0")
+
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		exists, err := afero.Exists(fs, rescanFile)
+		require.NoError(t, err)
+		assert.False(t, exists)
+	})
+
+	t.Run("invalid_controller", func(t *testing.T) {
+		ad := New(afero.NewMemMapFs(), mockexec.NewMockCommand(gomock.NewController(t)))
+		for _, controller := range []string{"", "nvme0n1", "../nvme0"} {
+			assert.ErrorContains(t, ad.RescanNamespaces(ctx, controller), "invalid controller name")
+		}
 	})
 }
 

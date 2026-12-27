@@ -51,6 +51,12 @@ func (a *adapter) DisconnectPath(ctx context.Context, controller string) error {
 	return errors.UnsupportedError("nvme is not supported on windows")
 }
 
+func (a *adapter) RescanNamespaces(ctx context.Context, controller string) error {
+	Logc(ctx).Trace(">>>> nvme_windows.RescanNamespaces")
+	defer Logc(ctx).Trace("<<<< nvme_windows.RescanNamespaces")
+	return errors.UnsupportedError("nvme is not supported on windows")
+}
+
 func (a *adapter) Flush(ctx context.Context, devicePath string) error {
 	Logc(ctx).Trace(">>>> nvme_windows.Flush")
 	defer Logc(ctx).Trace("<<<< nvme_windows.Flush")

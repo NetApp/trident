@@ -5,6 +5,7 @@ package nvme
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -683,6 +684,56 @@ func TestEnsureDevice(t *testing.T) {
 		_, err := s.EnsureDevice(withTimeout(t, 30*time.Millisecond), testNQN, testUUID)
 
 		assert.ErrorIs(t, err, boom)
+	})
+}
+
+// rescanFs runs onRescan for every write to a controller's rescan_controller file.
+type rescanFs struct {
+	afero.Fs
+	onRescan func(controller string)
+}
+
+func (r rescanFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
+	if controller, ok := strings.CutSuffix(name, "/rescan_controller"); ok {
+		r.onRescan(controller)
+	}
+	return r.Fs.OpenFile(name, flag, perm)
+}
+
+func TestEnsureDevice_Rescan(t *testing.T) {
+	newService := func(h *fakeHost, interval time.Duration, onRescan func(controller string)) Service {
+		return New(nvme.New(rescanFs{h.fs, onRescan}, h), block.New(h.fs, tridentexec.NewCommand()),
+			WithDeviceInterval(time.Millisecond), WithRescanInterval(interval))
+	}
+
+	// The kernel dropped the old namespace with the same ID and adds the new one only on the next scan.
+	t.Run("a namespace that needs a rescan is found", func(t *testing.T) {
+		h := newFakeHost()
+		h.addController(testIP1, "live")
+		h.addController(testIP2, "connecting")
+		h.write("/sys/class/nvme/nvme0/rescan_controller", "")
+		var scanned []string
+		s := newService(h, 5*time.Millisecond, func(controller string) {
+			scanned = append(scanned, controller)
+			h.addNamespace("nvme0n1", testUUID, 1<<30)
+		})
+
+		dev, err := s.EnsureDevice(withTimeout(t, 5*time.Second), testNQN, testUUID)
+
+		require.NoError(t, err)
+		assert.Equal(t, testUUID, dev.ID())
+		assert.Equal(t, []string{"/sys/class/nvme/nvme0"}, scanned, "only the live path is scanned")
+	})
+
+	t.Run("a namespace that appears in time is not rescanned", func(t *testing.T) {
+		h := newFakeHost()
+		h.addController(testIP1, "live")
+		time.AfterFunc(30*time.Millisecond, func() { h.addNamespace("nvme0n1", testUUID, 1<<30) })
+		s := newService(h, time.Minute, func(string) { t.Error("unexpected rescan") })
+
+		_, err := s.EnsureDevice(withTimeout(t, 5*time.Second), testNQN, testUUID)
+
+		require.NoError(t, err)
 	})
 }
 
