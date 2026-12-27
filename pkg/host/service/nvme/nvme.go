@@ -36,10 +36,13 @@ const (
 	ensureConnectionsTimeout  = 20 * time.Second
 	ensureDeviceInterval      = 500 * time.Millisecond
 	ensureDeviceTimeout       = 20 * time.Second
-	ensureSizeInterval        = 1 * time.Second
-	ensureSizeTimeout         = 60 * time.Second
-	ensureSizeStableReads     = 3
-	flushTimeout              = 30 * time.Second
+	// rescanInterval is how long a namespace may stay invisible before the kernel is asked to scan for it, and
+	// the pause between such scans. The kernel normally finds a new namespace much sooner.
+	rescanInterval        = 2 * time.Second
+	ensureSizeInterval    = 1 * time.Second
+	ensureSizeTimeout     = 60 * time.Second
+	ensureSizeStableReads = 3
+	flushTimeout          = 30 * time.Second
 )
 
 // Fault injection points. They are typed as the interface so that tests can replace them in both fiji and
@@ -79,7 +82,7 @@ type Service interface {
 
 	// EnsureDevice polls until the namespace is visible on the subsystem and returns its device.
 	// It connects nothing: call EnsureConnections first. A context without a deadline is bounded to
-	// 20 seconds.
+	// 20 seconds. While the namespace stays invisible, the live paths are rescanned every 2 seconds.
 	//
 	// On timeout it returns the last attempt's error, which is a NotFoundError when the namespace never
 	// appeared. A concurrent Disconnect can remove the subsystem while this waits; the caller then
@@ -153,6 +156,7 @@ type service struct {
 	connectInterval time.Duration
 	deviceInterval  time.Duration
 	resizeInterval  time.Duration
+	rescanInterval  time.Duration
 }
 
 type Option func(*service)
@@ -160,6 +164,7 @@ type Option func(*service)
 func WithConnectInterval(d time.Duration) Option { return func(s *service) { s.connectInterval = d } }
 func WithDeviceInterval(d time.Duration) Option  { return func(s *service) { s.deviceInterval = d } }
 func WithResizeInterval(d time.Duration) Option  { return func(s *service) { s.resizeInterval = d } }
+func WithRescanInterval(d time.Duration) Option  { return func(s *service) { s.rescanInterval = d } }
 
 // New requires all structural dependencies for the Service.
 // If any required dependency is nil, the constructor panics.
@@ -176,6 +181,7 @@ func New(n nvme.Adapter, b block.Adapter, opts ...Option) Service {
 		connectInterval: ensureConnectionsInterval,
 		deviceInterval:  ensureDeviceInterval,
 		resizeInterval:  ensureSizeInterval,
+		rescanInterval:  rescanInterval,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -342,6 +348,7 @@ func (s *service) waitForDevice(ctx context.Context, nqn, nsUUID string) (*Devic
 
 	ticker := time.NewTicker(s.deviceInterval)
 	defer ticker.Stop()
+	nextRescan := time.Now().Add(s.rescanInterval)
 
 	for {
 		select {
@@ -353,7 +360,39 @@ func (s *service) waitForDevice(ctx context.Context, nqn, nsUUID string) (*Devic
 				return dev, nil
 			}
 			Logc(ctx).WithFields(fields).WithError(err).Debug("NVMe namespace is not yet visible; retrying.")
+			if errors.IsNotFoundError(err) && !time.Now().Before(nextRescan) {
+				s.rescanNamespaces(ctx, nqn)
+				nextRescan = time.Now().Add(s.rescanInterval)
+			}
 		}
+	}
+}
+
+// rescanNamespaces asks the kernel to scan the namespaces of the subsystem's live paths. It is best effort:
+// the caller keeps polling either way.
+//
+// The kernel scans on its own when the target reports a change or when a path reconnects. That is not enough
+// when a namespace ID was given to another namespace in the meantime, for example when the host was unmapped
+// from the subsystem and mapped again before it reconnected. The scan then finds different identifiers under a
+// known ID ("identifiers changed for nsid"), removes the old device and does not add the new one. Only the next
+// scan adds it, and nothing else would start one.
+func (s *service) rescanNamespaces(ctx context.Context, nqn string) {
+	sub, err := s.readSubsystem(ctx, nqn)
+	if err != nil || sub == nil {
+		return
+	}
+
+	for _, path := range sub.Paths() {
+		// A path that is not live is scanned by the kernel once it reconnects.
+		if !path.IsLive() {
+			continue
+		}
+		fields := LogFields{"subsystem": nqn, "path": path.Name()}
+		if err := s.nvme.RescanNamespaces(ctx, path.Name()); err != nil {
+			Logc(ctx).WithFields(fields).WithError(err).Warn("Could not rescan NVMe namespaces.")
+			continue
+		}
+		Logc(ctx).WithFields(fields).Debug("Asked the kernel to rescan NVMe namespaces.")
 	}
 }
 

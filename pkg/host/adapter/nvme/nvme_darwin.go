@@ -51,6 +51,12 @@ func (a *adapter) DisconnectPath(ctx context.Context, controller string) error {
 	return errors.UnsupportedError("nvme is not supported on darwin")
 }
 
+func (a *adapter) RescanNamespaces(ctx context.Context, controller string) error {
+	Logc(ctx).Trace(">>>> nvme_darwin.RescanNamespaces")
+	defer Logc(ctx).Trace("<<<< nvme_darwin.RescanNamespaces")
+	return errors.UnsupportedError("nvme is not supported on darwin")
+}
+
 func (a *adapter) Flush(ctx context.Context, devicePath string) error {
 	Logc(ctx).Trace(">>>> nvme_darwin.Flush")
 	defer Logc(ctx).Trace("<<<< nvme_darwin.Flush")

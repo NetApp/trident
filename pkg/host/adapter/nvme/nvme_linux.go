@@ -69,6 +69,9 @@ const (
 	sysfsAddressFileName   = "address"
 	sysfsTransportFileName = "transport"
 	sysfsNamespaceUUIDFile = "uuid"
+
+	sysfsControllerDir     = "/sys/class/nvme"
+	sysfsRescanControlFile = "rescan_controller"
 )
 
 // commandTimeout returns the bound to give ExecuteWithTimeout for a command that the caller's context governs:
@@ -429,6 +432,35 @@ func (a *adapter) DisconnectPath(ctx context.Context, controller string) error {
 	if out, err := a.cmd.ExecuteWithTimeout(ctx, nvmeCLI, min(disconnectPathTimeout, commandTimeout(ctx)), true,
 		"disconnect", "-d", controller); err != nil {
 		return parseExecError("disconnect", out, err)
+	}
+
+	return nil
+}
+
+// RescanNamespaces starts a namespace scan on one path.
+//
+// Errors:
+//   - an error if controller is not a controller name.
+//   - wrapped filesystem error if the sysfs file cannot be written. It is never created: a path that has just
+//     been removed is an error.
+func (a *adapter) RescanNamespaces(ctx context.Context, controller string) error {
+	fields := LogFields{"controller": controller}
+	Logc(ctx).WithFields(fields).Trace(">>>> nvme_linux.RescanNamespaces")
+	defer Logc(ctx).WithFields(fields).Trace("<<<< nvme_linux.RescanNamespaces")
+
+	if !controllerRegex.MatchString(controller) {
+		return fmt.Errorf("invalid controller name %q", controller)
+	}
+
+	path := filepath.Join(a.chrt, sysfsControllerDir, controller, sysfsRescanControlFile)
+	file, err := a.fs.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return fmt.Errorf("failed to open %s; %w", path, err)
+	}
+
+	_, writeErr := file.WriteString("1")
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("failed to write %s; %w", path, err)
 	}
 
 	return nil
