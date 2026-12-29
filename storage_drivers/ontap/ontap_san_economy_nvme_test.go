@@ -32,6 +32,7 @@ const (
 	nvmeEcoPath    = "/vol/" + nvmeEcoBucket + "/" + nvmeEcoVolume
 	nvmeEcoAnyPath = "/vol/" + nvmeEcoPrefix + "*/" + nvmeEcoVolume
 	nvmeEcoAll     = "/vol/" + nvmeEcoBucket + "/*"
+	nvmeEcoAllVols = "/vol/" + nvmeEcoPrefix + "*/*"
 	nvmeEcoSize    = 1073741824
 )
 
@@ -310,6 +311,7 @@ func TestNVMeEconomy_Create_NamespaceCreateFails(t *testing.T) {
 				mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Return(
 					api.Volumes{nvmeEcoFlexvol(nvmeEcoSize)}, nil)
 				mockAPI.EXPECT().VolumeExists(ctx, nvmeEcoBucket).Return(true, nil)
+				mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoAllVols).AnyTimes().Return(api.NVMeNamespaces{other}, nil)
 				mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoAll).AnyTimes().Return(api.NVMeNamespaces{other}, nil)
 			}
 			mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(nvmeEcoFlexvol(nvmeEcoSize), nil)
@@ -339,30 +341,38 @@ func TestNVMeEconomy_FindFlexvolForNamespace(t *testing.T) {
 
 	tests := []struct {
 		name       string
+		counted    api.NVMeNamespaces
+		countErr   error
+		locked     bool
 		exists     bool
 		namespaces api.NVMeNamespaces
 		listErr    error
 		found      bool
 	}{
-		{"Has room", true, full[1:], nil, true},
-		{"Snapshots do not count", true, withSnapshots, nil, true},
-		{"Full", true, full, nil, false},
-		{"Deleted while waiting for the lock", false, nil, nil, false},
-		{"List error", true, nil, errors.New("failed"), false},
+		{"Has room", full[1:], nil, true, true, full[1:], nil, true},
+		{"Snapshots do not count", withSnapshots, nil, true, true, withSnapshots, nil, true},
+		{"Full", full, nil, false, true, nil, nil, false},
+		{"Filled while waiting for the lock", full[1:], nil, true, true, full, nil, false},
+		{"Deleted while waiting for the lock", full[1:], nil, true, false, nil, nil, false},
+		{"Count error", nil, errors.New("failed"), false, true, nil, nil, false},
+		{"List error", full[1:], nil, true, true, nil, errors.New("failed"), false},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 			mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Return(api.Volumes{nvmeEcoFlexvol(nvmeEcoSize)}, nil)
-			mockAPI.EXPECT().VolumeExists(ctx, nvmeEcoBucket).Return(test.exists, nil)
-			if test.exists {
+			mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoAllVols).Return(test.counted, test.countErr)
+			if test.locked {
+				mockAPI.EXPECT().VolumeExists(ctx, nvmeEcoBucket).Return(test.exists, nil)
+			}
+			if test.locked && test.exists {
 				mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoAll).Return(test.namespaces, test.listErr)
 			}
 
 			locked, err := d.findFlexvolForNamespace(ctx, &api.Volume{}, nvmeEcoSize, false, 0)
 
-			assert.Equal(t, test.listErr != nil, err != nil)
+			assert.Equal(t, test.countErr != nil || test.listErr != nil, err != nil)
 			if test.found {
 				assert.Equal(t, nvmeEcoBucket, locked.Name())
 				locked.Unlock()

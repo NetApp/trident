@@ -1153,6 +1153,16 @@ func (d *NVMeEconomyStorageDriver) findFlexvolForNamespace(
 		return nil, fmt.Errorf("error listing volumes; %w", err)
 	}
 
+	if len(volumes) == 0 {
+		return nil, nil
+	}
+
+	// Count without locks first, so that requests don't wait for each other just to find that a FlexVol is full
+	namespaceCounts, err := d.countNamespacesByFlexvol(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	// Shuffle the candidate FlexVols to distribute load and avoid thundering herd
 	for i := len(volumes) - 1; i > 0; i-- {
 		j := crypto.RandomNumber(i + 1)
@@ -1161,6 +1171,10 @@ func (d *NVMeEconomyStorageDriver) findFlexvolForNamespace(
 
 	for _, volume := range volumes {
 		volName := volume.Name
+
+		if namespaceCounts[volName] >= d.namespacesPerFlexvol {
+			continue
+		}
 
 		// Lock this FlexVol before checking capacity/namespace count
 		lockedFlexvol := d.lockFlexvol(volName)
@@ -1219,6 +1233,23 @@ func (d *NVMeEconomyStorageDriver) findFlexvolForNamespace(
 
 	// No suitable FlexVol found (no lock held)
 	return nil, nil
+}
+
+// countNamespacesByFlexvol returns how many volumes each FlexVol of this backend holds, not counting snapshots. No lock
+// is held, so a count may be out of date and must be checked again once the FlexVol is locked.
+func (d *NVMeEconomyStorageDriver) countNamespacesByFlexvol(ctx context.Context) (map[string]int, error) {
+	namespaces, err := d.listFlexvolNamespaces(ctx, d.FlexvolNamePrefix()+"*")
+	if err != nil {
+		return nil, err
+	}
+
+	counts := make(map[string]int)
+	for _, ns := range namespaces {
+		if !isSnapshotNamespace(ns.Name) {
+			counts[ns.VolumeName]++
+		}
+	}
+	return counts, nil
 }
 
 func (d *NVMeEconomyStorageDriver) listFlexvolNamespaces(
