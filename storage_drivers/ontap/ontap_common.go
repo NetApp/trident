@@ -184,6 +184,9 @@ var (
 	namespaceMutex = locks.NewGCNamedMutex()
 	subsystemMutex = locks.NewGCNamedMutex()
 
+	// publishedNamespaces records the namespaces this process has mapped for each host.
+	publishedNamespaces = &hostNamespaces{namespaces: make(map[string]map[string]struct{})}
+
 	duringVolCloneAfterSnapCreation1 = fiji.Register("duringVolCloneAfterSnapCreation1", "ontap_common")
 	duringVolCloneAfterSnapCreation2 = fiji.Register("duringVolCloneAfterSnapCreation2", "ontap_common")
 )
@@ -7582,6 +7585,52 @@ func lockNamespaceAndSubsystem(nsUUID, ssUUID string) func() {
 	}
 }
 
+// hostNamespaces tracks which namespaces are published to which host, keyed by host NQN and namespace UUID.
+//
+// The core records a volume publication only after the driver's Publish returns, and an unpublish reads the host's
+// publications before it takes the subsystem lock. An unpublish may therefore not know about a namespace that was just
+// published to the same host, and would remove the host from the subsystem that namespace relies on. Publish adds to
+// this map, and unpublish reads it, while holding the subsystem lock. The map starts empty after a restart, when every
+// earlier publication is already known to the core.
+type hostNamespaces struct {
+	mutex      sync.Mutex
+	namespaces map[string]map[string]struct{}
+}
+
+// add records that a namespace is published to a host.
+func (h *hostNamespaces) add(hostNQN, nsUUID string) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	if h.namespaces[hostNQN] == nil {
+		h.namespaces[hostNQN] = make(map[string]struct{})
+	}
+	h.namespaces[hostNQN][nsUUID] = struct{}{}
+}
+
+// remove records that a namespace is no longer published to a host.
+func (h *hostNamespaces) remove(hostNQN, nsUUID string) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	delete(h.namespaces[hostNQN], nsUUID)
+	if len(h.namespaces[hostNQN]) == 0 {
+		delete(h.namespaces, hostNQN)
+	}
+}
+
+// list returns the UUIDs of the namespaces published to a host.
+func (h *hostNamespaces) list(hostNQN string) []string {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+
+	nsUUIDs := make([]string, 0, len(h.namespaces[hostNQN]))
+	for nsUUID := range h.namespaces[hostNQN] {
+		nsUUIDs = append(nsUUIDs, nsUUID)
+	}
+	return nsUUIDs
+}
+
 func parseMaxNamespacesPerSuperSubsystem(ctx context.Context, value string) (int64, error) {
 	if value == "" {
 		return defaultNamespacesPerSuperSubsystem, nil
@@ -8113,13 +8162,18 @@ func unpublishNVMeNamespaceFromSubsystem(
 		return nvmeSubsystemUnpublishResult{}, err
 	}
 
+	// Include namespaces published to this host since the core listed its publications
+	publishedNamespaces.remove(publishInfo.HostNQN, namespaceUUID)
+	namespacesPublishedToNode := append(
+		slices.Clone(publishInfo.HostNVMeNamespaceUUIDs), publishedNamespaces.list(publishInfo.HostNQN)...)
+
 	// Remove host from subsystem if it has no other published volumes from this subsystem
 	if _, err := RemoveHostFromSubsystem(
 		ctx,
 		ontapAPI,
 		publishInfo.HostNQN,
 		subsystemUUID,
-		publishInfo.HostNVMeNamespaceUUIDs,
+		namespacesPublishedToNode,
 	); err != nil {
 		if errors.IsNotFoundError(err) {
 			return gone()

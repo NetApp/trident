@@ -1344,6 +1344,7 @@ func (d *NVMeStorageDriver) Publish(
 	if err := d.API.NVMeEnsureNamespaceMapped(ctx, subsystem.UUID, nsUUID); err != nil {
 		return err
 	}
+	publishedNamespaces.add(publishInfo.HostNQN, nsUUID)
 
 	publishInfo.VolumeAccessInfo.NVMeTargetIPs = d.DataLIFs()
 

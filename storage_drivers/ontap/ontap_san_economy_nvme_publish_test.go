@@ -418,3 +418,83 @@ func TestSANEcoNVMe_Unpublish_SharedFlexvol(t *testing.T) {
 	require.NoError(t, driver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
 	assert.False(t, ss.exists)
 }
+
+// TestSANEcoNVMe_Unpublish_ConcurrentPublish covers a volume that is published to a host after the core listed the
+// host's publications for the unpublish of another volume. The host must keep its access to the new volume.
+func TestSANEcoNVMe_Unpublish_ConcurrentPublish(t *testing.T) {
+	ctx := context.Background()
+	driver, mockAPI := newSANEcoNVMePublishDriver(t)
+	ss := newFakeSubsystemAPI(mockAPI)
+	vol1, vol2 := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
+	expectSANEcoNamespaces(mockAPI, vol1, vol2)
+	require.NoError(t, driver.Publish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+
+	// The core lists the publications of node1 for the unpublish of volume 1. Volume 2 is not in the list yet.
+	publishInfo := newSANEcoNVMePublishInfo("node1")
+	publishInfo.HostNVMeNamespaceUUIDs = []string{}
+
+	require.NoError(t, driver.Publish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Unpublish(ctx, vol1, publishInfo))
+
+	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
+	assert.Equal(t, []string{"ns-uuid-2"}, ss.namespaces)
+
+	require.NoError(t, driver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	assert.False(t, ss.exists)
+}
+
+// TestSANEcoNVMe_Publish_Parallel publishes and unpublishes many namespaces of one FlexVol on one host at once.
+func TestSANEcoNVMe_Publish_Parallel(t *testing.T) {
+	const volumes = 40
+	ctx := context.Background()
+	driver, mockAPI := newSANEcoNVMePublishDriver(t)
+	ss := newFakeSubsystemAPI(mockAPI)
+	volConfigs := make([]*storage.VolumeConfig, 0, volumes)
+	for i := range volumes {
+		volConfigs = append(volConfigs, newSANEcoNVMePublishVolume(fmt.Sprint(i)))
+	}
+	expectSANEcoNamespaces(mockAPI, volConfigs...)
+
+	// An extra volume stays published, so that the subsystem is never empty.
+	require.NoError(t, driver.Publish(ctx, volConfigs[0], newSANEcoNVMePublishInfo("node1")))
+
+	var wg sync.WaitGroup
+	for i := 1; i < volumes; i++ {
+		wg.Go(func() {
+			volConfig := volConfigs[i]
+			assert.NoError(t, driver.Publish(ctx, volConfig, newSANEcoNVMePublishInfo("node1")))
+			if i%2 == 0 {
+				assert.NoError(t, driver.Unpublish(ctx, volConfig, newSANEcoNVMePublishInfo("node1")))
+			}
+		})
+	}
+	wg.Wait()
+
+	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
+	assert.Len(t, ss.namespaces, volumes/2+1)
+	for i := 1; i < volumes; i += 2 {
+		assert.Contains(t, ss.namespaces, fmt.Sprintf("ns-uuid-%d", i))
+	}
+}
+
+// TestNVMe_Unpublish_ConcurrentPublish covers the same case when the new volume belongs to an ontap-san backend on the
+// same SVM. Both drivers use the same per-node subsystem.
+func TestNVMe_Unpublish_ConcurrentPublish(t *testing.T) {
+	ctx := context.Background()
+	driver, mockAPI := newSANEcoNVMePublishDriver(t)
+	ss := newFakeSubsystemAPI(mockAPI)
+	sanDriver := newNVMeDriver(mockAPI, nil, nil)
+	vol1, vol2 := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
+	expectSANEcoNamespaces(mockAPI, vol1)
+	mockAPI.EXPECT().VolumeInfo(gomock.Any(), vol2.InternalName).Return(&api.Volume{AccessType: VolTypeRW}, nil)
+	require.NoError(t, driver.Publish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+
+	require.NoError(t, sanDriver.Publish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Unpublish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+
+	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
+	assert.Equal(t, []string{"ns-uuid-2"}, ss.namespaces)
+
+	require.NoError(t, sanDriver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	assert.False(t, ss.exists)
+}
