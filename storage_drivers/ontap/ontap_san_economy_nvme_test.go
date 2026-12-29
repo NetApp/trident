@@ -441,17 +441,21 @@ func TestNVMeEconomy_Destroy(t *testing.T) {
 
 	tests := []struct {
 		name       string
+		internalID string
 		namespaces api.NVMeNamespaces
 		deleteErr  error
 		deleted    []string
 		remaining  int
 		destroyed  bool
 	}{
-		{"Shared FlexVol is kept", api.NVMeNamespaces{ns, other}, nil, []string{ns.Name}, 1, false},
-		{"Only this volume's snapshots are deleted", api.NVMeNamespaces{ns, snapshot, other, otherSnapshot}, nil,
-			[]string{snapshot.Name, ns.Name}, 2, false},
-		{"Last volume", api.NVMeNamespaces{ns, snapshot}, nil, []string{snapshot.Name, ns.Name}, 0, true},
-		{"Delete fails", api.NVMeNamespaces{ns}, errors.New("failed"), nil, 1, false},
+		{"Shared FlexVol is kept", nvmeEcoPath, api.NVMeNamespaces{ns, other}, nil, []string{ns.Name}, 1, false},
+		{"Only this volume's snapshots are deleted", nvmeEcoPath,
+			api.NVMeNamespaces{ns, snapshot, other, otherSnapshot}, nil, []string{snapshot.Name, ns.Name}, 2, false},
+		{"Last volume", nvmeEcoPath, api.NVMeNamespaces{ns, snapshot}, nil, []string{snapshot.Name, ns.Name}, 0, true},
+		{"Delete fails", nvmeEcoPath, api.NVMeNamespaces{ns}, errors.New("failed"), nil, 1, false},
+		{"No internal ID", "", api.NVMeNamespaces{ns, other}, nil, []string{ns.Name}, 1, false},
+		{"Malformed internal ID", "/lun/unknown/" + nvmeEcoVolume, api.NVMeNamespaces{ns, other}, nil,
+			[]string{ns.Name}, 1, false},
 	}
 
 	for _, test := range tests {
@@ -491,7 +495,9 @@ func TestNVMeEconomy_Destroy(t *testing.T) {
 				mockAPI.EXPECT().VolumeDestroy(ctx, nvmeEcoBucket, true, false).Return(nil)
 			}
 
-			err := d.Destroy(ctx, nvmeEcoVolConfig())
+			volConfig := nvmeEcoVolConfig()
+			volConfig.InternalID = test.internalID
+			err := d.Destroy(ctx, volConfig)
 
 			assert.Equal(t, test.deleteErr != nil, err != nil)
 			assert.Equal(t, test.deleted, deleted)

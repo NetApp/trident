@@ -552,7 +552,7 @@ func (p *nvmeEcoPublications) unpublish(
 	assert.NoError(t, driver.Unpublish(ctx, volConfig, publishInfo))
 }
 
-// TestNVMeEconomy_Publish_ConcurrentSameNodes verifies that a node keeps access to its volumes while other volumes on the
+// TestNVMeEconomy_Publish_ConcurrentSameNodes checks that a node keeps access to its volumes while other volumes on the
 // same FlexVol are attached to and detached from that node
 func TestNVMeEconomy_Publish_ConcurrentSameNodes(t *testing.T) {
 	const numVolumes = 30
@@ -662,7 +662,7 @@ func TestNVMeEconomy_VolumeLifecycle(t *testing.T) {
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEconomy_GroupSnapshot_BesideOtherCalls verifies that the snapshots of a group hold the data of the same moment
+// TestNVMeEconomy_GroupSnapshot_BesideOtherCalls checks that the snapshots of a group hold the data of the same moment
 // while other volumes on the same FlexVols are created and deleted
 func TestNVMeEconomy_GroupSnapshot_BesideOtherCalls(t *testing.T) {
 	const numVolumes = 6
