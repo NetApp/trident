@@ -255,6 +255,21 @@ func TestUnmountGeneric_NotDir_UsesIsMounted(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestUnmountGeneric_NotDir_Mounted_UnmountsBeforeRemovingTarget(t *testing.T) {
+	core, mocks := newTestCore(t)
+
+	mocks.OsUtils.EXPECT().IsLikelyDir("/target").Return(false, nil)
+	mocks.Mount.EXPECT().IsMounted(gomock.Any(), "", "/target", "").Return(true, nil)
+	gomock.InOrder(
+		mocks.Mount.EXPECT().Umount(gomock.Any(), "/target").Return(nil),
+		mocks.OsUtils.EXPECT().DeleteResourceAtPath(gomock.Any(), "/target").Return(nil),
+	)
+	mocks.NodeHelper.EXPECT().RemovePublishedPath(gomock.Any(), "vol1", "/target").Return(nil)
+
+	err := core.unmountGeneric(context.Background(), "vol1", "/target")
+	assert.NoError(t, err)
+}
+
 func TestUnmountGeneric_IsDir_MountCheckErrorIsNotExist_ReturnsTargetPathNotFound(t *testing.T) {
 	core, mocks := newTestCore(t)
 

@@ -564,8 +564,7 @@ func parseProcMountInfo(content []byte) ([]models.MountInfo, error) {
 			return nil, err
 		}
 
-		if mp == nil {
-			// For the case, where err == nil && mp == nil, this can happen when root is marked as deleted.
+		if isRootDeleted(mp) {
 			continue
 		}
 
@@ -682,9 +681,15 @@ func (client *LinuxClient) ConsistentReadMount(ctx context.Context, filename, mo
 
 			// Parsing the line that we retrieved to models.MountInfo struct
 			parsedEntry, err = parseProcMount(currentMount)
-			if err != nil || parsedEntry == nil {
+			if err != nil {
 				// We'll keep continuing ranging over remaining lines.
 				Logc(ctx).WithField("line", currentMount).WithError(err).Warn("Unable to parse the entry.")
+				continue
+			}
+
+			// A mount with a deleted root is never matched by device, but it still exists and has to be found
+			// by its mountpoint to be unmounted.
+			if sourceDevice != "" && isRootDeleted(parsedEntry) {
 				continue
 			}
 
@@ -736,11 +741,6 @@ func parseProcMount(line string) (*models.MountInfo, error) {
 		return nil, fmt.Errorf("malformed mountinfo (could not find separator): %s", line)
 	}
 
-	// If root value is marked deleted, skip the entry
-	if strings.Contains(fields[3], "deleted") {
-		return nil, nil
-	}
-
 	mp := models.MountInfo{
 		DeviceId:     fields[2],
 		Root:         fields[3],
@@ -765,6 +765,11 @@ func parseProcMount(line string) (*models.MountInfo, error) {
 	mp.SuperOptions = strings.Split(fields[numFields-1], ",")
 
 	return &mp, nil
+}
+
+// isRootDeleted reports whether the kernel marked the root of the mount as deleted.
+func isRootDeleted(mount *models.MountInfo) bool {
+	return strings.Contains(mount.Root, "deleted")
 }
 
 // compareMount compares the given mountpoint and sourceDevice with the retrieved entry from /proc/self/mountinfo
