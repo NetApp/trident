@@ -206,6 +206,7 @@ func TestInitialize_Success(t *testing.T) {
 	assert.NoError(t, result, "Expected nil in initialize, got error")
 	assert.True(t, driver.initialized, "Driver not initialized")
 	assert.Equal(t, "trident_qtree_pool_t_e_s_t_", driver.flexvolNamePrefix, "Invalid FlexvolNamePrefix")
+	assert.Same(t, nasQtreeFlexvolLocks, driver.flexvolLocks, "FlexVol locks are not shared between backends")
 }
 
 func TestInitializeWithNameTemplate_Success(t *testing.T) {
@@ -2028,13 +2029,12 @@ func TestCreateFlexvolForQtree_Success_NasTypeNFS(t *testing.T) {
 	driver.Config.NASType = sa.NFS
 	addExpectForCreateFlexvolForQtree(mockAPI)
 
-	resultFlexvol, result := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snap-policy-1",
+	result := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snap-policy-1",
 		"", false, new(false), "10", "export-policy-1",
 	)
 
 	assert.NoError(t, result, "Expected no error in create flexvol for qtree, got error")
-	assert.NotNil(t, resultFlexvol, "Expected non-nil volume name, got nil")
 }
 
 func TestCreateFlexvolForQtree_Success_NasTypeSMB(t *testing.T) {
@@ -2043,13 +2043,12 @@ func TestCreateFlexvolForQtree_Success_NasTypeSMB(t *testing.T) {
 	driver.Config.NASType = sa.SMB
 	addExpectForCreateFlexvolForQtree(mockAPI)
 
-	resultFlexvol, result := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snap-policy-1",
+	result := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snap-policy-1",
 		"", false, new(false), "10", "export-policy-1",
 	)
 
 	assert.NoError(t, result, "Expected no error in create flexvol for qtree, got error")
-	assert.NotNil(t, resultFlexvol, "Expected non-nil volume name, got nil")
 }
 
 func TestCreateFlexvolForQtree_UsesCreatedVolumeUUIDToModifySnapshotDirectory(t *testing.T) {
@@ -2067,13 +2066,12 @@ func TestCreateFlexvolForQtree_UsesCreatedVolumeUUIDToModifySnapshotDirectory(t 
 		mockAPI.EXPECT().QuotaStatus(ctx, gomock.Any()).Return("on", nil),
 	)
 
-	resultFlexvol, result := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snap-policy-1",
+	result := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snap-policy-1",
 		"", false, new(false), "10", "export-policy-1",
 	)
 
 	assert.NoError(t, result)
-	assert.NotEmpty(t, resultFlexvol)
 }
 
 func TestCreateFlexvolForQtree_WithInvalidSnapshotReserve(t *testing.T) {
@@ -2085,79 +2083,77 @@ func TestCreateFlexvolForQtree_WithInvalidSnapshotReserve(t *testing.T) {
 	mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 	mockAPI.EXPECT().QuotaSetEntry(ctx, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 
-	resultFlexvol, result := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snap-policy-1",
+	result := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snap-policy-1",
 		"", false, new(false), "invalid", "export-policy-1",
 	)
 
 	assert.Error(t, result, "Expected error when invalid snapshot reserve, got error")
-	assert.Emptyf(t, resultFlexvol, "Expected empty volume name, got non-empty")
 }
 
 func TestCreateFlexvolForQtree_WithErrorInApiOperation(t *testing.T) {
 	// CASE 1: Error in creating volume
 	mockAPI, driver := newMockOntapNasQtreeDriver(t)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).AnyTimes().Return("", mockError)
-	resultFlexvol1, result1 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result1 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result1, "Expected error, got nil")
-	assert.Emptyf(t, resultFlexvol1, "Expected empty volume name, got non-empty")
 
 	// CASE 2: Error in disabling snapshot directory
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).AnyTimes().Return("", nil)
 	mockAPI.EXPECT().VolumeModifySnapshotDirectoryAccess(ctx, gomock.Any(), gomock.Any(), false).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(nil)
 
-	resultFlexvol2, result2 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result2 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result2, "Expected error when api failed to disable snapshot directory, got nil")
-	assert.Emptyf(t, resultFlexvol2, "Expected empty volume name, got non-empty")
 
 	// CASE 3: Error in destroying volume after error in disabling snapshot directory
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).AnyTimes().Return("", nil)
 	mockAPI.EXPECT().VolumeModifySnapshotDirectoryAccess(ctx, gomock.Any(), gomock.Any(), false).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(mockError)
 
-	resultFlexvol3, result3 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result3 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result3, "Expected error when api failed to destroy volume, got nil")
-	assert.Emptyf(t, resultFlexvol3, "Expected empty volume name, got non-empty")
 
 	// CASE 4: Error in mounting volume
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).AnyTimes().Return("", nil)
 	mockAPI.EXPECT().VolumeModifySnapshotDirectoryAccess(ctx, gomock.Any(), gomock.Any(), false).AnyTimes().Return(nil)
 	mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(nil)
 
-	resultFlexvol4, result4 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result4 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result4, "Expected error when api failed to mount volume, got nil")
-	assert.Emptyf(t, resultFlexvol4, "Expected empty volume name, got non-empty")
 
 	// CASE 5: Error in destroying volume after error in mounting volume
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).AnyTimes().Return("", nil)
 	mockAPI.EXPECT().VolumeModifySnapshotDirectoryAccess(ctx, gomock.Any(), gomock.Any(), false).AnyTimes().Return(nil)
 	mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(mockError)
 
-	resultFlexvol5, result5 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result5 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result5, "Expected error when api failed to destroy volume, got nil")
-	assert.Emptyf(t, resultFlexvol5, "Expected empty volume name, got non-empty")
 
 	// CASE 6: Error in adding quota entry
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
@@ -2166,14 +2162,14 @@ func TestCreateFlexvolForQtree_WithErrorInApiOperation(t *testing.T) {
 	mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 	mockAPI.EXPECT().QuotaSetEntry(ctx, gomock.Any(), gomock.Any(), gomock.Any(),
 		gomock.Any()).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(nil)
 
-	resultFlexvol6, result6 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result6 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result6, "Expected error when api failed to add quota entry, got nil")
-	assert.Emptyf(t, resultFlexvol6, "Expected empty volume name, got non-empty")
 
 	// CASE 7: Error in destorying volume after error in adding quota entry
 	mockAPI, driver = newMockOntapNasQtreeDriver(t)
@@ -2182,14 +2178,14 @@ func TestCreateFlexvolForQtree_WithErrorInApiOperation(t *testing.T) {
 	mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 	mockAPI.EXPECT().QuotaSetEntry(ctx, gomock.Any(), gomock.Any(), gomock.Any(),
 		gomock.Any()).AnyTimes().Return(mockError)
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).AnyTimes().Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), gomock.Any(), true).AnyTimes().Return(mockError)
 
-	resultFlexvol7, result7 := driver.createFlexvolForQtree(
-		ctx, "aggr1", "none", "snapshotPolicy",
+	result7 := driver.createFlexvolForQtree(
+		ctx, flexvol, "aggr1", "none", "snapshotPolicy",
 		"", false, new(false), "10", "export-policy-1")
 
 	assert.Error(t, result7, "Expected error when api failed to destroy volume, got nil")
-	assert.Emptyf(t, resultFlexvol7, "Expected empty volume name, got non-empty")
 }
 
 func TestCleanupFailedFlexvolCreate_DetachesFromCallerCancellation(t *testing.T) {
@@ -2197,6 +2193,7 @@ func TestCleanupFailedFlexvolCreate_DetachesFromCallerCancellation(t *testing.T)
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
+	mockAPI.EXPECT().QtreeCount(gomock.Any(), "pool").Return(0, nil)
 	mockAPI.EXPECT().VolumeDestroy(gomock.Any(), "pool", true, true).
 		DoAndReturn(func(cleanupCtx context.Context, _ string, _, _ bool) error {
 			assert.NoError(t, cleanupCtx.Err())
@@ -2206,6 +2203,166 @@ func TestCleanupFailedFlexvolCreate_DetachesFromCallerCancellation(t *testing.T)
 		})
 
 	driver.cleanupFailedFlexvolCreate(canceledCtx, "pool")
+}
+
+func TestCleanupFailedFlexvolCreate_KeepsFlexvol(t *testing.T) {
+	tests := []struct {
+		name       string
+		qtreeCount int
+		countError error
+	}{
+		{"FlexVol has qtrees", 1, nil},
+		{"qtree count failed", 0, mockError},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockAPI, driver := newMockOntapNasQtreeDriver(t)
+
+			// VolumeDestroy is not expected
+			mockAPI.EXPECT().QtreeCount(gomock.Any(), "pool").Return(test.qtreeCount, test.countError)
+
+			driver.cleanupFailedFlexvolCreate(ctx, "pool")
+		})
+	}
+}
+
+// TestCreate_FlexvolCreateFailed_ConcurrentCreate verifies that a create that finds a FlexVol another create has just
+// mounted cannot place its qtree there and then lose it when the first create fails.
+func TestCreate_FlexvolCreateFailed_ConcurrentCreate(t *testing.T) {
+	type mockFlexvol struct {
+		junctionPath string
+		qtrees       []string
+	}
+
+	tests := []struct {
+		name      string
+		failMount bool
+	}{
+		{"default quota failed", false},
+		{"mount failed after it took effect", true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mockAPI, driver := newMockOntapNasQtreeDriver(t)
+			driver.Config.NASType = sa.NFS
+			pool1 := storage.NewStoragePool(nil, "pool1")
+			pool1.SetInternalAttributes(map[string]string{
+				SpaceReserve:    "none",
+				SnapshotPolicy:  "none",
+				SnapshotReserve: "0",
+				SnapshotDir:     "true",
+				UnixPermissions: "0755",
+				ExportPolicy:    "fake-export-policy",
+				SecurityStyle:   "unix",
+				Encryption:      "false",
+				TieringPolicy:   "none",
+			})
+			driver.physicalPools = map[string]storage.Pool{"pool1": pool1}
+
+			var (
+				mutex     sync.Mutex
+				flexvols  = make(map[string]*mockFlexvol)
+				secondErr error
+			)
+			secondDone := make(chan struct{})
+
+			// Start the second create while the first one is still busy, and give it time to use the new FlexVol
+			startSecondCreate := func() {
+				go func() {
+					defer close(secondDone)
+					volConfig := &storage.VolumeConfig{InternalName: "second", Size: "1g"}
+					secondErr = driver.Create(ctx, volConfig, pool1, map[string]sa.Request{})
+				}()
+				select {
+				case <-secondDone:
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+
+			mockAPI.EXPECT().QtreeExists(ctx, gomock.Any(), gomock.Any()).Return(false, "", nil).Times(2)
+			mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).DoAndReturn(
+				func(context.Context, *api.Volume) (api.Volumes, error) {
+					mutex.Lock()
+					defer mutex.Unlock()
+					volumes := api.Volumes{}
+					for name, volume := range flexvols {
+						volumes = append(volumes, &api.Volume{Name: name, JunctionPath: volume.junctionPath})
+					}
+					return volumes, nil
+				}).AnyTimes()
+			mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).DoAndReturn(
+				func(_ context.Context, volume api.Volume) (string, error) {
+					mutex.Lock()
+					defer mutex.Unlock()
+					flexvols[volume.Name] = &mockFlexvol{}
+					return "", nil
+				}).Times(1)
+			mockAPI.EXPECT().VolumeMount(ctx, gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, name, junctionPath string) error {
+					mutex.Lock()
+					flexvols[name].junctionPath = junctionPath
+					mutex.Unlock()
+					if test.failMount {
+						startSecondCreate()
+						return mockError
+					}
+					return nil
+				}).Times(1)
+			mockAPI.EXPECT().QuotaSetEntry(ctx, gomock.Any(), gomock.Any(), "tree", gomock.Any()).DoAndReturn(
+				func(_ context.Context, qtreeName, _, _, _ string) error {
+					if qtreeName == "" {
+						startSecondCreate()
+						return mockError
+					}
+					return nil
+				}).AnyTimes()
+			mockAPI.EXPECT().QtreeCount(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, name string) (int, error) {
+					mutex.Lock()
+					defer mutex.Unlock()
+					if volume, ok := flexvols[name]; ok {
+						return len(volume.qtrees), nil
+					}
+					return 0, nil
+				}).AnyTimes()
+			mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Return(&api.Volume{}, nil).AnyTimes()
+			mockAPI.EXPECT().QuotaEntryList(ctx, gomock.Any()).Return(api.QuotaEntries{}, nil).AnyTimes()
+			mockAPI.EXPECT().VolumeSetSize(ctx, gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, name, _ string) error {
+					mutex.Lock()
+					defer mutex.Unlock()
+					if _, ok := flexvols[name]; !ok {
+						return errors.New("volume not found")
+					}
+					return nil
+				}).AnyTimes()
+			mockAPI.EXPECT().QtreeCreate(ctx, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+				gomock.Any()).DoAndReturn(
+				func(_ context.Context, name, flexvolName, _, _, _, _ string) error {
+					mutex.Lock()
+					defer mutex.Unlock()
+					flexvols[flexvolName].qtrees = append(flexvols[flexvolName].qtrees, name)
+					return nil
+				}).AnyTimes()
+			mockAPI.EXPECT().VolumeDestroy(gomock.Any(), gomock.Any(), true, true).DoAndReturn(
+				func(_ context.Context, name string, _, _ bool) error {
+					mutex.Lock()
+					defer mutex.Unlock()
+					assert.Empty(t, flexvols[name].qtrees, "destroyed a FlexVol that holds qtrees")
+					delete(flexvols, name)
+					return nil
+				}).Times(1)
+
+			volConfig := &storage.VolumeConfig{InternalName: "first", Size: "1g"}
+			result := driver.Create(ctx, volConfig, pool1, map[string]sa.Request{})
+			<-secondDone
+
+			assert.Error(t, result)
+			// The second create waited for a FlexVol that is gone, so it fails and the orchestrator retries it
+			assert.Error(t, secondErr)
+			assert.Empty(t, flexvols)
+		})
+	}
 }
 
 func addExpectForCreateFlexvolForQtree(mockAPI *mockapi.MockOntapAPI) {
