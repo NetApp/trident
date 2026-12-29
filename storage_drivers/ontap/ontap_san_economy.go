@@ -221,6 +221,10 @@ func (o *LUNHelper) GetBucketName(lunPath string) string {
 	return ""
 }
 
+// sanEconomyFlexvolLocks is shared by all backends, because two backends on one SVM that have the same storage
+// prefix place LUNs in the same FlexVols.
+var sanEconomyFlexvolLocks = locks.NewGCNamedMutex()
+
 // SANEconomyStorageDriver is for iSCSI storage provisioning of LUNs
 type SANEconomyStorageDriver struct {
 	initialized         bool
@@ -437,7 +441,7 @@ func (d *SANEconomyStorageDriver) Initialize(
 	d.telemetry.Start(ctx)
 
 	// Initialize FlexVol-level locks for concurrency protection
-	d.flexvolLocks = locks.NewGCNamedMutex()
+	d.flexvolLocks = sanEconomyFlexvolLocks
 
 	d.initialized = true
 	return nil
@@ -675,7 +679,7 @@ func (d *SANEconomyStorageDriver) Create(
 			}
 
 			// Lock Hierarchy Rule: Never hold per-FlexVol lock while trying to acquire flexvolCreationMux lock
-			// ensureFlexvolForLUN() releases flexvolCreationMux lock BEFORE acquiring per-FlexVol lock
+			// ensureFlexvolForLUN() may acquire a per-FlexVol lock while holding flexvolCreationMux lock, never the reverse
 			// Caller receives per-FlexVol lock already acquired
 			// Caller NEVER tries to call ensureFlexvolForLUN() again while holding per-FlexVol lock
 			// In retry scenario (TooManyLunsError), caller explicitly unlocks per-FlexVol lock BEFORE calling ensureFlexvolForLUN() again
@@ -706,7 +710,7 @@ func (d *SANEconomyStorageDriver) Create(
 
 				// Don't leave the new Flexvol around if we just created it
 				if newVol {
-					if err := d.API.VolumeDestroy(ctx, bucketVol, true, true); err != nil {
+					if err := d.deleteBucketIfEmpty(ctx, bucketVol, 0, nil); err != nil {
 						Logc(ctx).WithField("volume", bucketVol).WithError(err).Error("Could not clean up volume.")
 					} else {
 						Logc(ctx).WithField("volume", name).Debugf("Cleaned up volume after resize error.")
@@ -751,7 +755,7 @@ func (d *SANEconomyStorageDriver) Create(
 
 				// Don't leave the new Flexvol around if we just created it
 				if newVol {
-					if err := d.API.VolumeDestroy(ctx, bucketVol, true, true); err != nil {
+					if err := d.deleteBucketIfEmpty(ctx, bucketVol, 0, nil); err != nil {
 						Logc(ctx).WithField("volume", bucketVol).WithError(err).Error("Could not clean up volume.")
 					} else {
 						Logc(ctx).WithField("volume", name).Debugf("Cleaned up volume after LUN create error.")
@@ -774,7 +778,7 @@ func (d *SANEconomyStorageDriver) Create(
 					Logc(ctx).WithField("volume", name).Debugf("Cleaned up LUN after wait error.")
 				}
 				if newVol {
-					if err := d.API.VolumeDestroy(ctx, bucketVol, true, true); err != nil {
+					if err := d.deleteBucketIfEmpty(ctx, bucketVol, 0, nil); err != nil {
 						Logc(ctx).WithField("volume", bucketVol).WithError(err).Error("Could not clean up volume.")
 					} else {
 						Logc(ctx).WithField("volume", name).Debugf("Cleaned up volume after LUN wait error.")
@@ -827,7 +831,7 @@ func (d *SANEconomyStorageDriver) Create(
 
 			// Don't leave the new Flexvol around if we just created it
 			if newVol {
-				if err := d.API.VolumeDestroy(ctx, bucketVol, true, true); err != nil {
+				if err := d.deleteBucketIfEmpty(ctx, bucketVol, 0, nil); err != nil {
 					Logc(ctx).WithField("volume", bucketVol).WithError(err).Error("Could not clean up volume.")
 				} else {
 					Logc(ctx).WithField("volume", name).Debugf("Cleaned up volume after set attribute error.")
@@ -2431,17 +2435,16 @@ func (d *SANEconomyStorageDriver) ensureFlexvolForLUN(
 	}
 
 	// Nothing found, so create a suitable Flexvol
-	flexvol, err := d.createFlexvolForLUN(ctx, volAttrs, opts, storagePool)
-	if err != nil {
+	// Lock the new FlexVol before it exists, so that no other request can place a LUN in it before this one does
+	lockedFlexvol = d.lockFlexvol(d.FlexvolNamePrefix() + crypto.RandomString(10))
+	if err = d.createFlexvolForLUN(ctx, lockedFlexvol.Name(), volAttrs, opts, storagePool); err != nil {
+		lockedFlexvol.Unlock()
 		d.flexvolCreationLock.Unlock()
 		return nil, false, fmt.Errorf("error creating Flexvol for LUN: %w", err)
 	}
 
-	// Release global lock BEFORE acquiring per-FlexVol lock to maintain proper lock hierarchy
+	// Release global lock and return with the per-FlexVol lock held
 	d.flexvolCreationLock.Unlock()
-
-	// Now lock the newly created FlexVol and return
-	lockedFlexvol = d.lockFlexvol(flexvol)
 	return lockedFlexvol, true, nil
 }
 
@@ -2449,10 +2452,9 @@ func (d *SANEconomyStorageDriver) ensureFlexvolForLUN(
 // the purpose of containing LUN supplied as container volumes by this driver.
 // Once this method returns, the Flexvol exists, is mounted
 func (d *SANEconomyStorageDriver) createFlexvolForLUN(
-	ctx context.Context, volumeAttributes *api.Volume, opts map[string]string, storagePool storage.Pool,
-) (string, error) {
+	ctx context.Context, flexvol string, volumeAttributes *api.Volume, opts map[string]string, storagePool storage.Pool,
+) error {
 	var (
-		flexvol         = d.FlexvolNamePrefix() + crypto.RandomString(10)
 		size            = "1g"
 		unixPermissions = collection.GetV(opts, "unixPermissions", storagePool.InternalAttributes()[UnixPermissions])
 		exportPolicy    = collection.GetV(opts, "exportPolicy", storagePool.InternalAttributes()[ExportPolicy])
@@ -2463,7 +2465,7 @@ func (d *SANEconomyStorageDriver) createFlexvolForLUN(
 	snapshotReserveInt, err := GetSnapshotReserve(volumeAttributes.SnapshotPolicy,
 		storagePool.InternalAttributes()[SnapshotReserve])
 	if err != nil {
-		return "", fmt.Errorf("invalid value for snapshotReserve: %w", err)
+		return fmt.Errorf("invalid value for snapshotReserve: %w", err)
 	}
 
 	Logc(ctx).WithFields(
@@ -2504,10 +2506,10 @@ func (d *SANEconomyStorageDriver) createFlexvolForLUN(
 			DPVolume:        false,
 		})
 	if err != nil {
-		return "", fmt.Errorf("error creating volume: %w", err)
+		return fmt.Errorf("error creating volume: %w", err)
 	}
 
-	return flexvol, nil
+	return nil
 }
 
 // findFlexvolForLUN returns a locked FlexVol (from the set of existing Flexvols) that

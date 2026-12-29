@@ -12,7 +12,9 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/stretchr/testify/assert"
@@ -20,6 +22,7 @@ import (
 
 	tridentconfig "github.com/netapp/trident/config"
 	. "github.com/netapp/trident/logging"
+	"github.com/netapp/trident/mocks/mock_pkg/mock_locks"
 	mockapi "github.com/netapp/trident/mocks/mock_storage_drivers/mock_ontap"
 	"github.com/netapp/trident/mocks/mock_utils/mock_iscsi"
 	"github.com/netapp/trident/pkg/locks"
@@ -1439,8 +1442,8 @@ func TestOntapSanEconomyVolumeCreate_ResizeFailed(t *testing.T) {
 			// 3. findFlexvolForLUN #2 (double-check) - VolumeListByAttrs #2 returns empty
 			// 4. createFlexvolForLUN - VolumeCreate
 			// 5. resizeFlexvol - VolumeInfo, LunList #2, VolumeSetSize (fails)
-			// 6. VolumeDestroy (cleanup on error)
-			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Return(api.Luns{}, nil).Times(2)
+			// 6. deleteBucketIfEmpty - LunList #3, VolumeDestroy (cleanup on error)
+			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Return(api.Luns{}, nil).Times(3)
 			mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil)
 			mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Times(1).Return("", nil)
 			mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Times(1).Return(&api.Volume{}, nil)
@@ -1486,8 +1489,8 @@ func TestOntapSanEconomyVolumeCreate_LUNCreateFailed(t *testing.T) {
 			// 4. createFlexvolForLUN - VolumeCreate
 			// 5. resizeFlexvol - VolumeInfo, LunList #2, VolumeSetSize
 			// 6. LunCreate (fails)
-			// 7. VolumeDestroy (cleanup on error)
-			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(2).Return(api.Luns{}, nil)
+			// 7. deleteBucketIfEmpty - LunList #3, VolumeDestroy (cleanup on error)
+			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(3).Return(api.Luns{}, nil)
 			mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil)
 			mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Times(1).Return("", nil)
 			mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Times(1).Return(&api.Volume{}, nil)
@@ -1504,6 +1507,139 @@ func TestOntapSanEconomyVolumeCreate_LUNCreateFailed(t *testing.T) {
 			assert.Error(t, result)
 		})
 	}
+}
+
+func TestOntapSanEconomyVolumeCreate_LUNCreateFailed_FlexvolInUse(t *testing.T) {
+	mockAPI, d := newMockOntapSanEcoDriver(t)
+	pool1 := storage.NewStoragePool(nil, "pool1")
+	pool1.InternalAttributes()[TieringPolicy] = "none"
+	d.physicalPools = map[string]storage.Pool{"pool1": pool1}
+	volConfig := &storage.VolumeConfig{
+		Size:       "1g",
+		Encryption: "false",
+		FileSystem: "xfs",
+	}
+	volAttrs := map[string]sa.Request{}
+	otherLUN := api.Lun{Size: "1073741824", Name: "otherLUN"}
+
+	// Another Trident instance places a LUN in the new FlexVol before LunCreate fails, so the cleanup must resize
+	// the FlexVol instead of destroying it. VolumeDestroy is not expected.
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(2).Return(api.Luns{}, nil)
+	mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil)
+	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Times(1).Return("", nil)
+	mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Times(2).Return(&api.Volume{}, nil)
+	mockAPI.EXPECT().VolumeSetSize(ctx, gomock.Any(), gomock.Any()).Times(2).Return(nil)
+	mockAPI.EXPECT().LunCreate(ctx, gomock.Any()).Times(1).Return(errors.New("failed to create lun"))
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(1).Return(api.Luns{otherLUN}, nil)
+
+	result := d.Create(ctx, volConfig, pool1, volAttrs)
+
+	assert.Error(t, result)
+}
+
+// TestOntapSanEconomyVolumeCreate_LUNCreateFailed_ConcurrentCreate verifies that a create that finds a FlexVol
+// another create has just made cannot place its LUN there and then lose it when the first create fails.
+func TestOntapSanEconomyVolumeCreate_LUNCreateFailed_ConcurrentCreate(t *testing.T) {
+	mockAPI, d := newMockOntapSanEcoDriver(t)
+	d.helper = NewTestLUNHelper("test_", tridentconfig.ContextCSI)
+	d.lunsPerFlexvol = 100
+	pool1 := storage.NewStoragePool(nil, "pool1")
+	pool1.InternalAttributes()[TieringPolicy] = "none"
+	d.physicalPools = map[string]storage.Pool{"pool1": pool1}
+
+	var (
+		mutex     sync.Mutex
+		flexvols  = make(map[string]api.Luns)
+		secondErr error
+	)
+	secondDone := make(chan struct{})
+
+	mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).DoAndReturn(
+		func(context.Context, *api.Volume) (api.Volumes, error) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			volumes := api.Volumes{}
+			for name := range flexvols {
+				volumes = append(volumes, &api.Volume{Name: name})
+			}
+			return volumes, nil
+		}).AnyTimes()
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).DoAndReturn(
+		func(_ context.Context, pattern string) (api.Luns, error) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			return flexvols[strings.Split(pattern, "/")[2]], nil
+		}).AnyTimes()
+	mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).DoAndReturn(
+		func(_ context.Context, name string) (*api.Volume, error) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			if _, ok := flexvols[name]; !ok {
+				return nil, errors.New("volume not found")
+			}
+			return &api.Volume{Name: name}, nil
+		}).AnyTimes()
+	mockAPI.EXPECT().VolumeSetSize(ctx, gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, name, _ string) error {
+			mutex.Lock()
+			defer mutex.Unlock()
+			if _, ok := flexvols[name]; !ok {
+				return errors.New("volume not found")
+			}
+			return nil
+		}).AnyTimes()
+	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).DoAndReturn(
+		func(_ context.Context, volume api.Volume) (string, error) {
+			mutex.Lock()
+			flexvols[volume.Name] = api.Luns{}
+			mutex.Unlock()
+
+			// Start the second create while the first one is still busy, and give it time to use the new FlexVol
+			go func() {
+				defer close(secondDone)
+				volConfig := &storage.VolumeConfig{InternalName: "test_second", Size: "1g", FileSystem: "xfs"}
+				secondErr = d.Create(ctx, volConfig, pool1, map[string]sa.Request{})
+			}()
+			select {
+			case <-secondDone:
+			case <-time.After(100 * time.Millisecond):
+			}
+			return "", nil
+		}).Times(1)
+	mockAPI.EXPECT().LunCreate(ctx, gomock.Any()).DoAndReturn(
+		func(_ context.Context, lun api.Lun) error {
+			if strings.HasSuffix(lun.Name, "test_first") {
+				return errors.New("failed to create lun")
+			}
+			mutex.Lock()
+			defer mutex.Unlock()
+			flexvol := strings.Split(lun.Name, "/")[2]
+			if _, ok := flexvols[flexvol]; !ok {
+				return errors.New("volume not found")
+			}
+			flexvols[flexvol] = append(flexvols[flexvol], lun)
+			return nil
+		}).AnyTimes()
+	mockAPI.EXPECT().LunGetByName(ctx, gomock.Any()).Return(&api.Lun{Size: "1073741824"}, nil).AnyTimes()
+	mockAPI.EXPECT().LunSetAttribute(ctx, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+		gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true, true).DoAndReturn(
+		func(_ context.Context, name string, _, _ bool) error {
+			mutex.Lock()
+			defer mutex.Unlock()
+			assert.Empty(t, flexvols[name], "destroyed a FlexVol that holds LUNs")
+			delete(flexvols, name)
+			return nil
+		}).Times(1)
+
+	volConfig := &storage.VolumeConfig{InternalName: "test_first", Size: "1g", FileSystem: "xfs"}
+	result := d.Create(ctx, volConfig, pool1, map[string]sa.Request{})
+	<-secondDone
+
+	assert.Error(t, result)
+	// The second create waited for a FlexVol that is gone, so it fails and the orchestrator retries it
+	assert.Error(t, secondErr)
+	assert.Empty(t, flexvols)
 }
 
 func TestOntapSanEconomyVolumeCreate_TooManyLUNs(t *testing.T) {
@@ -1558,7 +1694,7 @@ func TestOntapSanEconomyVolumeCreate_GetLUNFailed(t *testing.T) {
 	volAttrs := map[string]sa.Request{}
 
 	// Double-check locking pattern: VolumeListByAttrs called twice when no FlexVol found
-	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(2).Return(api.Luns{}, nil)
+	mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(3).Return(api.Luns{}, nil)
 	mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil)
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Times(1).Return("", nil)
 	mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Times(1).Return(&api.Volume{}, nil)
@@ -1596,7 +1732,7 @@ func TestOntapSanEconomyVolumeCreate_LUNSetAttributeFailed(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.message, func(t *testing.T) {
 			// Double-check locking pattern: VolumeListByAttrs called twice when no FlexVol found
-			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(2).Return(api.Luns{}, nil)
+			mockAPI.EXPECT().LunList(ctx, gomock.Any()).Times(3).Return(api.Luns{}, nil)
 			mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil)
 			mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Times(1).Return("", nil)
 			mockAPI.EXPECT().VolumeInfo(ctx, gomock.Any()).Times(1).Return(&api.Volume{}, nil)
@@ -4854,6 +4990,42 @@ func TestOntapSanEconomyEnsureFlexvolForLUN_FlexvolNotFound(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestOntapSanEconomyEnsureFlexvolForLUN_NewFlexvolLockedBeforeCreate(t *testing.T) {
+	mockAPI, d := newMockOntapSanEcoDriver(t)
+	mockLocker := mock_locks.NewMockNamedLocker(gomock.NewController(t))
+	d.flexvolLocks = mockLocker
+	opts := make(map[string]string)
+	pool1 := storage.NewStoragePool(nil, "pool1")
+	vol := &api.Volume{
+		Name:       "",
+		Aggregates: []string{"data"},
+	}
+	flexvolLocks := locks.NewGCNamedMutex()
+	var lockedName string
+
+	gomock.InOrder(
+		mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(api.Volumes{}, nil),
+		mockLocker.EXPECT().LockWithGuard(gomock.Any()).DoAndReturn(func(name string) locks.Guard {
+			lockedName = name
+			return flexvolLocks.LockWithGuard(name)
+		}),
+		mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).DoAndReturn(
+			func(_ context.Context, volume api.Volume) (string, error) {
+				assert.Equal(t, lockedName, volume.Name)
+				return "", nil
+			}),
+	)
+
+	flexVol, newly, err := d.ensureFlexvolForLUN(ctx, vol, uint64(1073741824), opts, &d.Config, pool1, make(map[string]struct{}))
+
+	assert.NoError(t, err)
+	assert.True(t, newly)
+	if assert.NotNil(t, flexVol) {
+		assert.Equal(t, lockedName, flexVol.Name())
+		flexVol.Unlock()
+	}
+}
+
 func TestOntapSanEconomyEnsureFlexvolForLUN_NewFlexvolNotPermitted(t *testing.T) {
 	mockAPI, d := newMockOntapSanEcoDriver(t)
 	d.Config.CommonStorageDriverConfig = nil
@@ -6016,6 +6188,7 @@ func TestOntapSanEconomyInitialize(t *testing.T) {
 
 	assert.NoError(t, result)
 	assert.Equal(t, "trident_lun_pool_san_eco_", d.flexvolNamePrefix, "Invalid FlexvolNamePrefix")
+	assert.Same(t, sanEconomyFlexvolLocks, d.flexvolLocks, "FlexVol locks are not shared between backends")
 }
 
 func TestOntapSanEconomyInitialize_WithNameTemplate(t *testing.T) {
@@ -6614,10 +6787,9 @@ func TestOntapSanEconomyInitialize_CreateFlexvolForLUN_InvalidSnapshotReserve(t 
 	pool1.InternalAttributes()[SnapshotReserve] = "invalid"
 	d.physicalPools = map[string]storage.Pool{"pool1": pool1}
 
-	volName, err := d.createFlexvolForLUN(ctx, vol, opts, pool1)
+	err := d.createFlexvolForLUN(ctx, "flexvol", vol, opts, pool1)
 
 	assert.Error(t, err)
-	assert.Equal(t, "", volName)
 }
 
 func TestOntapSanEconomyInitialize_CreateFlexvolForLUN_Failed(t *testing.T) {
@@ -6632,10 +6804,9 @@ func TestOntapSanEconomyInitialize_CreateFlexvolForLUN_Failed(t *testing.T) {
 
 	mockAPI.EXPECT().VolumeCreate(ctx, gomock.Any()).Return("", errors.New("failed to create volume"))
 
-	volName, err := d.createFlexvolForLUN(ctx, vol, opts, pool1)
+	err := d.createFlexvolForLUN(ctx, "flexvol", vol, opts, pool1)
 
 	assert.Error(t, err)
-	assert.Equal(t, "", volName)
 }
 
 // func TestOntapSanEconomyInitialize_CreateFlexvolForLUN_VolumeModifySnapshotDirectoryAccessFailed(t *testing.T) {
@@ -6653,10 +6824,9 @@ func TestOntapSanEconomyInitialize_CreateFlexvolForLUN_Failed(t *testing.T) {
 //		gomock.Any(), gomock.Any(), false).Return(errors.New("failed to disable snapshot directory access"))
 //	mockAPI.EXPECT().VolumeDestroy(ctx, gomock.Any(), true).Return(errors.New("failed to destroy volume"))
 //
-//	volName, err := d.createFlexvolForLUN(ctx, vol, opts, pool1)
+//	err := d.createFlexvolForLUN(ctx, "flexvol", vol, opts, pool1)
 //
 //	assert.Error(t, err)
-//	assert.Equal(t, "", volName)
 // }
 
 func TestOntapSanEconomyGetSnapshotEconomy_LUNDoesNotExist(t *testing.T) {
