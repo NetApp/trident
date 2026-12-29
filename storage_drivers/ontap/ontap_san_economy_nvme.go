@@ -405,6 +405,11 @@ func (d *NVMeEconomyStorageDriver) Create(
 		return fmt.Errorf("volume %s name exceeds the limit of %d characters", name, maxLunNameLength)
 	}
 
+	// A volume with such a name could not be told apart from a snapshot of another volume.
+	if isSnapshotNamespace(name + "_") {
+		return fmt.Errorf("volume name %s is reserved for snapshots", name)
+	}
+
 	// Get options
 	opts := d.GetVolumeOpts(ctx, volConfig, volAttributes)
 
@@ -684,7 +689,7 @@ func (d *NVMeEconomyStorageDriver) Import(
 	namespaceName := pathElements[1]
 
 	// Snapshots of this driver are namespaces too, and they are told apart by name only.
-	if isSnapshotNamespace(namespaceName) {
+	if isSnapshotNamespace(namespaceName + "_") {
 		return fmt.Errorf("could not import namespace %s, its name is reserved for snapshots", originalName)
 	}
 

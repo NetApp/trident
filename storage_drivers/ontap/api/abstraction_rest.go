@@ -705,6 +705,11 @@ func namespaceInfoFromRestAttrsHelper(namespaceGetResponse *models.NvmeNamespace
 		comment = *namespaceGetResponse.Comment
 	}
 
+	createTime := ""
+	if namespaceGetResponse.CreateTime != nil {
+		createTime = namespaceGetResponse.CreateTime.String()
+	}
+
 	nsInfo := &NVMeNamespace{
 		UUID:       nsUUID,
 		Name:       name,
@@ -714,6 +719,7 @@ func namespaceInfoFromRestAttrsHelper(namespaceGetResponse *models.NvmeNamespace
 		BlockSize:  blockSize,
 		State:      state,
 		Comment:    comment,
+		CreateTime: createTime,
 	}
 
 	return nsInfo, nil
@@ -3511,6 +3517,48 @@ func (d OntapAPIREST) NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace)
 	return nil
 }
 
+// NVMeNamespaceCloneCreate creates the namespace clonePath as a clone of sourcePath, which must be in the same volume
+// or in one of that volume's snapshots.
+func (d OntapAPIREST) NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error {
+	fields := LogFields{
+		"Method":     "NVMeNamespaceCloneCreate",
+		"Type":       "OntapAPIREST",
+		"clonePath":  clonePath,
+		"sourcePath": sourcePath,
+	}
+	Logd(ctx, d.driverName,
+		d.api.ClientConfig().DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> NVMeNamespaceCloneCreate")
+	defer Logd(ctx, d.driverName,
+		d.api.ClientConfig().DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< NVMeNamespaceCloneCreate")
+
+	if err := d.api.NVMeNamespaceCloneCreate(ctx, clonePath, sourcePath); err != nil {
+		if IsCreateTargetExistsRESTError(err) {
+			return errors.WrapWithAlreadyExistsError(err,
+				"NVMe namespace %s already exists or is being created", clonePath)
+		}
+		return fmt.Errorf("failed to clone NVMe namespace %s from %s: %w", clonePath, sourcePath, err)
+	}
+
+	return nil
+}
+
+// NVMeNamespaceRestoreFromClone overwrites the data of an existing namespace with a clone of sourcePath. The namespace
+// keeps its UUID and subsystem map.
+func (d OntapAPIREST) NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error {
+	fields := LogFields{
+		"Method":     "NVMeNamespaceRestoreFromClone",
+		"Type":       "OntapAPIREST",
+		"Namespace":  nsUUID,
+		"sourcePath": sourcePath,
+	}
+	Logd(ctx, d.driverName,
+		d.api.ClientConfig().DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> NVMeNamespaceRestoreFromClone")
+	defer Logd(ctx, d.driverName,
+		d.api.ClientConfig().DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< NVMeNamespaceRestoreFromClone")
+
+	return d.api.NVMeNamespaceRestoreFromClone(ctx, nsUUID, sourcePath)
+}
+
 // NVMeNamespaceSetSize updates the namespace size to newSize.
 func (d OntapAPIREST) NVMeNamespaceSetSize(ctx context.Context, nsUUID string, newSize int64) error {
 	fields := LogFields{
@@ -3613,6 +3661,7 @@ func (d OntapAPIREST) NVMeNamespaceGetByName(ctx context.Context, name string) (
 		"space.block_size",
 		"status.state",
 		"comment",
+		"create_time",
 	}
 	nsResponse, err := d.api.NVMeNamespaceGetByName(ctx, name, fields)
 	if err != nil {
@@ -3660,6 +3709,7 @@ func (d OntapAPIREST) NVMeNamespaceList(ctx context.Context, pattern string) (NV
 		"space.block_size",
 		"status.state",
 		"comment",
+		"create_time",
 	}
 	nsResponse, err := d.api.NVMeNamespaceList(ctx, pattern, fields)
 	if err != nil {

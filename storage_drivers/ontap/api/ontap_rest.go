@@ -7539,6 +7539,53 @@ func (c *RestClient) NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace) 
 
 	params.SetInfo(nsInfo)
 
+	return c.nvmeNamespaceCreate(ctx, params, ns.Name)
+}
+
+// NVMeNamespaceCloneCreate creates the namespace clonePath as a clone of sourcePath. Both must be in the same volume.
+// The source may be a namespace inside a volume snapshot ("/vol/<volume>/.snapshot/<snapshot>/<namespace>"), which
+// ONTAP only accepts by name, never by UUID. ONTAP takes the size, OS type and block size from the source and rejects
+// requests that set them.
+func (c *RestClient) NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error {
+	params := nvme.NewNvmeNamespaceCreateParamsWithTimeout(c.httpClient.Timeout)
+	params.Context = ctx
+	params.HTTPClient = c.httpClient
+	params.ReturnRecords = new(true)
+	params.SetInfo(&models.NvmeNamespace{
+		Name: new(clonePath),
+		Clone: &models.NvmeNamespaceInlineClone{
+			Source: &models.NvmeNamespaceInlineCloneInlineSource{Name: new(sourcePath)},
+		},
+		Svm: &models.NvmeNamespaceInlineSvm{UUID: new(c.svmUUID)},
+	})
+
+	return c.nvmeNamespaceCreate(ctx, params, clonePath)
+}
+
+// NVMeNamespaceRestoreFromClone overwrites the data of an existing namespace with a clone of sourcePath, which must be
+// in the same volume. ONTAP preserves the UUID and the subsystem map of the overwritten namespace.
+func (c *RestClient) NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error {
+	if nsUUID == "" {
+		return fmt.Errorf("no namespace UUID provided")
+	}
+
+	params := nvme.NewNvmeNamespaceModifyParamsWithTimeout(c.httpClient.Timeout)
+	params.Context = ctx
+	params.HTTPClient = c.httpClient
+	params.UUID = nsUUID
+	params.Info = &models.NvmeNamespace{
+		Clone: &models.NvmeNamespaceInlineClone{
+			Source: &models.NvmeNamespaceInlineCloneInlineSource{Name: new(sourcePath)},
+		},
+	}
+
+	return c.nvmeNamespaceModify(ctx, params, "namespace restore failed")
+}
+
+// nvmeNamespaceCreate sends a namespace create or clone request and waits for it to finish.
+func (c *RestClient) nvmeNamespaceCreate(
+	ctx context.Context, params *nvme.NvmeNamespaceCreateParams, name string,
+) error {
 	nsCreateCreated, nsCreateAccepted, err := c.api.NvMe.NvmeNamespaceCreate(params, c.authInfo)
 	if err != nil {
 		return err
@@ -7554,7 +7601,7 @@ func (c *RestClient) NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace) 
 			nsResponse := nsCreateCreated.GetPayload()
 			// Verify that the created namespace is the same as the one we requested.
 			if nsResponse != nil && nsResponse.NumRecords != nil && *nsResponse.NumRecords == 1 &&
-				*nsResponse.NvmeNamespaceResponseInlineRecords[0].Name == ns.Name {
+				*nsResponse.NvmeNamespaceResponseInlineRecords[0].Name == name {
 				return nil
 			}
 			return fmt.Errorf("namespace create call succeeded but newly created namespace not found")

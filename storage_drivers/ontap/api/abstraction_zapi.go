@@ -3031,6 +3031,16 @@ func (d OntapAPIZAPI) NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace)
 	return errors.UnsupportedError("ZAPI call is not supported yet")
 }
 
+// NVMeNamespaceCloneCreate creates a namespace as a clone of another namespace.
+func (d OntapAPIZAPI) NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error {
+	return errors.UnsupportedError("ZAPI call is not supported yet")
+}
+
+// NVMeNamespaceRestoreFromClone overwrites a namespace with a clone of another namespace.
+func (d OntapAPIZAPI) NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error {
+	return errors.UnsupportedError("ZAPI call is not supported yet")
+}
+
 // NVMeNamespaceSetSize updates the namespace size to newSize.
 func (d OntapAPIZAPI) NVMeNamespaceSetSize(ctx context.Context, nsUUID string, newSize int64) error {
 	return errors.UnsupportedError("ZAPI call is not supported yet")
