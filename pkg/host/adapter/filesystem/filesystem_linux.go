@@ -295,8 +295,9 @@ func isMountedFromReader(r io.Reader, source, target string) (bool, error) {
 			continue
 		}
 
-		// Skip entries whose root is marked deleted.
-		if strings.Contains(mi.root, "deleted") {
+		// A mount with a deleted root is never matched by source, but it still exists and has to be found
+		// by its target to be unmounted.
+		if source != "" && strings.Contains(mi.root, "deleted") {
 			continue
 		}
 

@@ -427,6 +427,21 @@ func TestIsMountedFromReader_DeletedRootSkipped(t *testing.T) {
 	assert.True(t, mounted)
 }
 
+func TestIsMountedFromReader_DeletedRootMatchedByTargetOnly(t *testing.T) {
+	const target = "/publish/pvc-1/pod-1"
+	content := "40 22 0:7 /nvme1n10//deleted " + target + " rw,nosuid shared:2 - devtmpfs udev rw\n"
+
+	mounted, err := isMountedFromReader(strings.NewReader(content), "", target)
+	assert.NoError(t, err)
+	assert.True(t, mounted, "a mount whose device is gone still has to be unmounted")
+
+	for _, source := range []string{"udev", "0:7", "/dev/nvme1n10"} {
+		mounted, err = isMountedFromReader(strings.NewReader(content), source, target)
+		assert.NoError(t, err)
+		assert.False(t, mounted, "source %s must not match a deleted device", source)
+	}
+}
+
 func TestIsMountedFromReader_ShortLine(t *testing.T) {
 	// Lines with fewer than 10 fields should be skipped gracefully.
 	shortMountinfo := `22 1 8:1 / / rw
