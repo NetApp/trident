@@ -1825,7 +1825,8 @@ func (d *NVMeEconomyStorageDriver) ReconcileVolumeNodeAccess(
 		"Type":   "NVMeEconomyStorageDriver",
 	}
 	Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> ReconcileVolumeNodeAccess")
-	defer Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< ReconcileVolumeNodeAccess")
+	defer Logd(ctx, d.Name(),
+		d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< ReconcileVolumeNodeAccess")
 
 	return nil
 }
@@ -1860,7 +1861,7 @@ func (d *NVMeEconomyStorageDriver) GetBackendState(ctx context.Context) (string,
 func (d *NVMeEconomyStorageDriver) String() string {
 	snapshot, ips := copyDriverWithDataLIFs(d, &d.ips)
 	snapshot.ips = ips
-	snapshot.helper = nil // The helper holds its own copy of the config, including the credentials
+	snapshot.helper = nil
 	return convert.ToStringRedacted(&snapshot, GetOntapDriverRedactList(), d.GetExternalConfig(context.Background()))
 }
 

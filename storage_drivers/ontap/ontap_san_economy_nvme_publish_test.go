@@ -498,3 +498,18 @@ func TestNVMe_Unpublish_ConcurrentPublish(t *testing.T) {
 	require.NoError(t, sanDriver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
 	assert.False(t, ss.exists)
 }
+
+// TestSANEcoNVMe_Unpublish_ForgetsPublication covers an unpublish that finds the namespace mapped nowhere.
+func TestSANEcoNVMe_Unpublish_ForgetsPublication(t *testing.T) {
+	driver, mockAPI := newSANEcoNVMePublishDriver(t)
+	volConfig := newSANEcoNVMePublishVolume("1")
+	volConfig.AccessInfo.NVMeSubsystemUUID = ""
+	volConfig.AccessInfo.NVMeNamespaceUUID = "ns-uuid-forgotten"
+	publishInfo := newSANEcoNVMePublishInfo("node-forgotten")
+	publishedNamespaces.add(publishInfo.HostNQN, "ns-uuid-forgotten")
+	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(gomock.Any(), "ns-uuid-forgotten").Return(nil, nil)
+
+	require.NoError(t, driver.Unpublish(context.Background(), volConfig, publishInfo))
+
+	assert.Empty(t, publishedNamespaces.list(publishInfo.HostNQN))
+}

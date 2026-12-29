@@ -7971,6 +7971,9 @@ func unpublishNVMeVolume(
 		defer namespaceMutex.Unlock(namespaceUUID)
 	}
 
+	// Forget the publication here, because not every path below reaches the subsystem
+	publishedNamespaces.remove(publishInfo.HostNQN, namespaceUUID)
+
 	if subsystemUUID != "" {
 		result, err := func() (nvmeSubsystemUnpublishResult, error) {
 			subsystemMutex.Lock(subsystemUUID)
@@ -8163,7 +8166,6 @@ func unpublishNVMeNamespaceFromSubsystem(
 	}
 
 	// Include namespaces published to this host since the core listed its publications
-	publishedNamespaces.remove(publishInfo.HostNQN, namespaceUUID)
 	namespacesPublishedToNode := append(
 		slices.Clone(publishInfo.HostNVMeNamespaceUUIDs), publishedNamespaces.list(publishInfo.HostNQN)...)
 
