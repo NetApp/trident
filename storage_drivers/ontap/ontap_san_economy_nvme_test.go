@@ -5,6 +5,8 @@ package ontap
 import (
 	"context"
 	"fmt"
+	"path"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -263,6 +265,20 @@ func TestNVMeEconomyCreate_ExistingNamespaceTooLarge(t *testing.T) {
 	assert.False(t, drivers.IsVolumeExistsError(err))
 }
 
+func TestNVMeEconomyCreate_QosPolicyRefused(t *testing.T) {
+	for _, volConfig := range []*storage.VolumeConfig{
+		{InternalName: nvmeEcoVolume, Size: "1Gi", QosPolicy: "gold"},
+		{InternalName: nvmeEcoVolume, Size: "1Gi", AdaptiveQosPolicy: "gold"},
+	} {
+		d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
+		mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoAnyPath).Return(nil, nil)
+
+		err := d.Create(ctx, volConfig, d.physicalPools["pool1"], map[string]sa.Request{})
+
+		assert.True(t, errors.IsUnsupportedError(err))
+	}
+}
+
 func TestNVMeEconomyCreate_NamespaceCreateFails(t *testing.T) {
 	other := nvmeEcoNamespace("test_pvc_2", nvmeEcoSize)
 
@@ -413,6 +429,73 @@ func TestNVMeEconomyDeleteBucketIfEmpty(t *testing.T) {
 			err := d.deleteBucketIfEmpty(ctx, nvmeEcoBucket, nvmeEcoSize, test.preDeleteVol)
 
 			assert.Equal(t, test.expectedError, err != nil)
+		})
+	}
+}
+
+func TestNVMeEconomyDestroy(t *testing.T) {
+	other := nvmeEcoNamespace("test_pvc_2", nvmeEcoSize)
+	ns := nvmeEcoNamespace(nvmeEcoVolume, nvmeEcoSize)
+	otherSnapshot := nvmeEcoNamespace("test_pvc_2_snapshot_a", nvmeEcoSize)
+	snapshot := nvmeEcoNamespace(nvmeEcoVolume+"_snapshot_a", nvmeEcoSize)
+
+	tests := []struct {
+		name       string
+		namespaces api.NVMeNamespaces
+		deleteErr  error
+		deleted    []string
+		remaining  int
+		destroyed  bool
+	}{
+		{"Shared FlexVol is kept", api.NVMeNamespaces{ns, other}, nil, []string{ns.Name}, 1, false},
+		{"Only this volume's snapshots are deleted", api.NVMeNamespaces{ns, snapshot, other, otherSnapshot}, nil,
+			[]string{snapshot.Name, ns.Name}, 2, false},
+		{"Last volume", api.NVMeNamespaces{ns, snapshot}, nil, []string{snapshot.Name, ns.Name}, 0, true},
+		{"Delete fails", api.NVMeNamespaces{ns}, errors.New("failed"), nil, 1, false},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
+			namespaces := append(api.NVMeNamespaces{}, test.namespaces...)
+			var deleted []string
+
+			mockAPI.EXPECT().NVMeNamespaceList(ctx, gomock.Any()).AnyTimes().DoAndReturn(
+				func(_ context.Context, pattern string) (api.NVMeNamespaces, error) {
+					matches := make(api.NVMeNamespaces, 0)
+					for _, namespace := range namespaces {
+						if ok, _ := path.Match(pattern, namespace.Name); ok {
+							matches = append(matches, namespace)
+						}
+					}
+					return matches, nil
+				})
+			mockAPI.EXPECT().NVMeNamespaceDelete(ctx, gomock.Any(), false).MinTimes(1).DoAndReturn(
+				func(_ context.Context, name string, _ bool) error {
+					if test.deleteErr != nil {
+						return test.deleteErr
+					}
+					deleted = append(deleted, name)
+					namespaces = slices.DeleteFunc(namespaces, func(namespace *api.NVMeNamespace) bool {
+						return namespace.Name == name
+					})
+					return nil
+				})
+			mockAPI.EXPECT().NVMeSubsystemGetByName(ctx, gomock.Any()).Return(nil, nil)
+			mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, ns.UUID).Return([]api.NVMeSubsystem{{UUID: "ss1"}}, nil)
+			mockAPI.EXPECT().NVMeSubsystemRemoveNamespace(ctx, "ss1", ns.UUID).Return(nil)
+			mockAPI.EXPECT().VolumeInfo(ctx, nvmeEcoBucket).AnyTimes().Return(nvmeEcoFlexvol(10*nvmeEcoSize), nil)
+			mockAPI.EXPECT().VolumeSetSize(ctx, nvmeEcoBucket, gomock.Any()).AnyTimes().Return(nil)
+			if test.destroyed {
+				mockAPI.EXPECT().LunList(ctx, nvmeEcoAll).Return(nil, nil)
+				mockAPI.EXPECT().VolumeDestroy(ctx, nvmeEcoBucket, true, false).Return(nil)
+			}
+
+			err := d.Destroy(ctx, nvmeEcoVolConfig())
+
+			assert.Equal(t, test.deleteErr != nil, err != nil)
+			assert.Equal(t, test.deleted, deleted)
+			assert.Len(t, namespaces, test.remaining)
 		})
 	}
 }

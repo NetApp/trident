@@ -413,6 +413,11 @@ func (d *NVMeEconomyStorageDriver) Create(
 	// Get options
 	opts := d.GetVolumeOpts(ctx, volConfig, volAttributes)
 
+	// ONTAP has no QoS policy at the namespace layer, and one on the Flexvol would affect every volume in it.
+	if opts["qosPolicy"] != "" || opts["adaptiveQosPolicy"] != "" {
+		return errors.UnsupportedError("QoS policies are not supported for NVMe volumes by backend type " + d.Name())
+	}
+
 	// Get Flexvol options with default fallback values
 	// see also: ontap_common.go#PopulateConfigurationDefaults
 	var (
