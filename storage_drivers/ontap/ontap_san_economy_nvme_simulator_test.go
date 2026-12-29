@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1110,9 +1109,4 @@ func (s *nvmeEcoSimulator) assertConsistent(t *testing.T) {
 		assert.NotEmpty(t, volume.namespaces, "FlexVol %s should not be left empty", name)
 		assert.GreaterOrEqual(t, volume.size, volume.used(), "FlexVol %s should fit its namespaces", name)
 	}
-}
-
-// sizeString formats a size the way a volume config holds it.
-func sizeString(size int64) string {
-	return strconv.FormatInt(size, 10)
 }

@@ -25,18 +25,18 @@ import (
 )
 
 const (
-	ecoPubTridentUUID = "11111111-2222-3333-4444-555555555555"
-	ecoPubSubsystem   = "node1_" + ecoPubTridentUUID
+	nvmeEcoTridentUUID   = "11111111-2222-3333-4444-555555555555"
+	nvmeEcoNodeSubsystem = "node1_" + nvmeEcoTridentUUID
 )
 
-func newSANEcoNVMePublishDriver(t *testing.T) (*NVMeEconomyStorageDriver, *mockapi.MockOntapAPI) {
+func newNVMeEcoPublishDriver(t *testing.T) (*NVMeEconomyStorageDriver, *mockapi.MockOntapAPI) {
 	driver, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	driver.ips = []string{"10.0.0.1", "10.0.0.2"}
 	return driver, mockAPI
 }
 
-// newSANEcoNVMePublishVolume returns the config of a volume whose namespace is in the shared FlexVol.
-func newSANEcoNVMePublishVolume(id string) *storage.VolumeConfig {
+// newNVMeEcoPublishVolume returns the config of a volume whose namespace is in the shared FlexVol.
+func newNVMeEcoPublishVolume(id string) *storage.VolumeConfig {
 	volConfig := &storage.VolumeConfig{
 		Name:          "pvc-" + id,
 		InternalName:  "test_pvc_" + id,
@@ -47,12 +47,12 @@ func newSANEcoNVMePublishVolume(id string) *storage.VolumeConfig {
 	return volConfig
 }
 
-func newSANEcoNVMePublishInfo(node string) *models.VolumePublishInfo {
-	return &models.VolumePublishInfo{HostName: node, HostNQN: "nqn." + node, TridentUUID: ecoPubTridentUUID}
+func newNVMeEcoPublishInfo(node string) *models.VolumePublishInfo {
+	return &models.VolumePublishInfo{HostName: node, HostNQN: "nqn." + node, TridentUUID: nvmeEcoTridentUUID}
 }
 
-// expectSANEcoNamespaces makes the namespaces of the given volumes exist in the shared, writable FlexVol.
-func expectSANEcoNamespaces(mockAPI *mockapi.MockOntapAPI, volConfigs ...*storage.VolumeConfig) {
+// expectNVMeEcoNamespaces makes the namespaces of the given volumes exist in the shared, writable FlexVol.
+func expectNVMeEcoNamespaces(mockAPI *mockapi.MockOntapAPI, volConfigs ...*storage.VolumeConfig) {
 	namespaces := make(api.NVMeNamespaces, 0, len(volConfigs))
 	for _, volConfig := range volConfigs {
 		namespaces = append(namespaces, &api.NVMeNamespace{
@@ -66,9 +66,9 @@ func expectSANEcoNamespaces(mockAPI *mockapi.MockOntapAPI, volConfigs ...*storag
 	mockAPI.EXPECT().VolumeInfo(gomock.Any(), nvmeEcoBucket).Return(&api.Volume{AccessType: VolTypeRW}, nil).AnyTimes()
 }
 
-func TestSANEcoNVMe_Publish(t *testing.T) {
+func TestNVMeEconomy_Publish(t *testing.T) {
 	ownSubsystem := getNamespaceSpecificSubsystemName("test_pvc_1", "pvc-1")
-	superSubsystem := fmt.Sprintf("%s%s_1", superSubsystemNamePrefix, ecoPubTridentUUID)
+	superSubsystem := fmt.Sprintf("%s%s_1", superSubsystemNamePrefix, nvmeEcoTridentUUID)
 
 	tests := []struct {
 		name          string
@@ -83,15 +83,15 @@ func TestSANEcoNVMe_Publish(t *testing.T) {
 			name:          "filesystem volume uses the per-node subsystem",
 			fileSystem:    filesystem.Ext4,
 			setupMocks:    func(*mockapi.MockOntapAPI) {},
-			wantSubsystem: ecoPubSubsystem,
-			wantComment:   ecoPubSubsystem,
+			wantSubsystem: nvmeEcoNodeSubsystem,
+			wantComment:   nvmeEcoNodeSubsystem,
 		},
 		{
 			name:          "xfs volume is mounted with nouuid",
 			fileSystem:    filesystem.Xfs,
 			setupMocks:    func(*mockapi.MockOntapAPI) {},
-			wantSubsystem: ecoPubSubsystem,
-			wantComment:   ecoPubSubsystem,
+			wantSubsystem: nvmeEcoNodeSubsystem,
+			wantComment:   nvmeEcoNodeSubsystem,
 			wantOptions:   drivers.MountOptionNoUUID,
 		},
 		{
@@ -129,14 +129,14 @@ func TestSANEcoNVMe_Publish(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			driver, mockAPI := newSANEcoNVMePublishDriver(t)
+			driver, mockAPI := newNVMeEcoPublishDriver(t)
 			driver.alternateNVMeSubsystemMapping = tt.alternate
-			volConfig := newSANEcoNVMePublishVolume("1")
+			volConfig := newNVMeEcoPublishVolume("1")
 			volConfig.FileSystem = tt.fileSystem
 			volConfig.LUKSEncryption = "true"
-			publishInfo := newSANEcoNVMePublishInfo("node1")
+			publishInfo := newNVMeEcoPublishInfo("node1")
 
-			expectSANEcoNamespaces(mockAPI, volConfig)
+			expectNVMeEcoNamespaces(mockAPI, volConfig)
 			tt.setupMocks(mockAPI)
 			mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), tt.wantSubsystem, tt.wantComment).Return(
 				&api.NVMeSubsystem{Name: tt.wantSubsystem, UUID: "ss-uuid", NQN: "nqn.ss"}, nil)
@@ -159,34 +159,34 @@ func TestSANEcoNVMe_Publish(t *testing.T) {
 	}
 }
 
-// TestSANEcoNVMe_Publish_UsesReportedNamespaceUUID verifies that a stale UUID on the volume config, such as one copied
+// TestNVMeEconomy_Publish_UsesReportedNamespaceUUID verifies that a stale UUID on the volume config, such as one copied
 // from a clone source, never maps another namespace of the shared FlexVol.
-func TestSANEcoNVMe_Publish_UsesReportedNamespaceUUID(t *testing.T) {
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	source, clone := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
-	expectSANEcoNamespaces(mockAPI, source, clone)
+func TestNVMeEconomy_Publish_UsesReportedNamespaceUUID(t *testing.T) {
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
+	source, clone := newNVMeEcoPublishVolume("1"), newNVMeEcoPublishVolume("2")
+	expectNVMeEcoNamespaces(mockAPI, source, clone)
 	clone.AccessInfo.NVMeNamespaceUUID = source.AccessInfo.NVMeNamespaceUUID
-	mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), ecoPubSubsystem, ecoPubSubsystem).Return(
+	mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), nvmeEcoNodeSubsystem, nvmeEcoNodeSubsystem).Return(
 		&api.NVMeSubsystem{UUID: "ss-uuid"}, nil)
 	mockAPI.EXPECT().NVMeAddHostToSubsystem(gomock.Any(), "nqn.node1", "ss-uuid").Return(nil)
 	mockAPI.EXPECT().NVMeEnsureNamespaceMapped(gomock.Any(), "ss-uuid", "ns-uuid-2").Return(nil)
 
-	require.NoError(t, driver.Publish(context.Background(), clone, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Publish(context.Background(), clone, newNVMeEcoPublishInfo("node1")))
 	assert.Equal(t, "ns-uuid-2", clone.AccessInfo.NVMeNamespaceUUID)
 }
 
-func TestSANEcoNVMe_Publish_Docker(t *testing.T) {
+func TestNVMeEconomy_Publish_Docker(t *testing.T) {
 	originalContext := tridentconfig.CurrentDriverContext
 	defer func() { tridentconfig.CurrentDriverContext = originalContext }()
 	tridentconfig.CurrentDriverContext = tridentconfig.ContextDocker
 
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
 	driver.Config.DriverContext = tridentconfig.ContextDocker
-	volConfig := newSANEcoNVMePublishVolume("1")
+	volConfig := newNVMeEcoPublishVolume("1")
 	volConfig.FileSystem = ""
-	publishInfo := newSANEcoNVMePublishInfo("node1")
+	publishInfo := newNVMeEcoPublishInfo("node1")
 
-	expectSANEcoNamespaces(mockAPI, volConfig)
+	expectNVMeEcoNamespaces(mockAPI, volConfig)
 	mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), "test__subsystem", "test__subsystem").Return(
 		&api.NVMeSubsystem{UUID: "ss-uuid"}, nil)
 	mockAPI.EXPECT().NVMeAddHostToSubsystem(gomock.Any(), "nqn.node1", "ss-uuid").Return(nil)
@@ -197,7 +197,7 @@ func TestSANEcoNVMe_Publish_Docker(t *testing.T) {
 	assert.Equal(t, "false", publishInfo.LUKSEncryption)
 }
 
-func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
+func TestNVMeEconomy_Publish_Errors(t *testing.T) {
 	apiErr := errors.New("api error")
 	subsystem := &api.NVMeSubsystem{UUID: "ss-uuid"}
 
@@ -224,14 +224,14 @@ func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
 			name: "shared FlexVol lookup fails",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
 				mockAPI.EXPECT().VolumeInfo(gomock.Any(), nvmeEcoBucket).Return(nil, apiErr)
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 			},
 		},
 		{
 			name: "shared FlexVol is a mirror destination",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
 				mockAPI.EXPECT().VolumeInfo(gomock.Any(), nvmeEcoBucket).Return(&api.Volume{AccessType: VolTypeDP}, nil)
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 			},
 		},
 		{
@@ -240,27 +240,27 @@ func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
 				publishInfo.HostNQN = ""
 			},
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 			},
 		},
 		{
 			name: "subsystem create fails",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 				mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, apiErr)
 			},
 		},
 		{
 			name: "subsystem create returns nothing",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 				mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, nil)
 			},
 		},
 		{
 			name: "adding the host fails",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 				mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), gomock.Any(), gomock.Any()).Return(subsystem, nil)
 				mockAPI.EXPECT().NVMeAddHostToSubsystem(gomock.Any(), gomock.Any(), "ss-uuid").Return(apiErr)
 			},
@@ -268,7 +268,7 @@ func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
 		{
 			name: "mapping the namespace fails",
 			setupMocks: func(mockAPI *mockapi.MockOntapAPI, volConfig *storage.VolumeConfig) {
-				expectSANEcoNamespaces(mockAPI, volConfig)
+				expectNVMeEcoNamespaces(mockAPI, volConfig)
 				mockAPI.EXPECT().NVMeSubsystemCreate(gomock.Any(), gomock.Any(), gomock.Any()).Return(subsystem, nil)
 				mockAPI.EXPECT().NVMeAddHostToSubsystem(gomock.Any(), gomock.Any(), "ss-uuid").Return(nil)
 				mockAPI.EXPECT().NVMeEnsureNamespaceMapped(gomock.Any(), "ss-uuid", gomock.Any()).Return(apiErr)
@@ -278,9 +278,9 @@ func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			driver, mockAPI := newSANEcoNVMePublishDriver(t)
-			volConfig := newSANEcoNVMePublishVolume("1")
-			publishInfo := newSANEcoNVMePublishInfo("node1")
+			driver, mockAPI := newNVMeEcoPublishDriver(t)
+			volConfig := newNVMeEcoPublishVolume("1")
+			publishInfo := newNVMeEcoPublishInfo("node1")
 			if tt.setup != nil {
 				tt.setup(volConfig, publishInfo)
 			}
@@ -295,17 +295,17 @@ func TestSANEcoNVMe_Publish_Errors(t *testing.T) {
 	}
 }
 
-// ecoSubsystem is an in-memory ONTAP subsystem, for tests that check what is left after a series of calls.
-type ecoSubsystem struct {
+// nvmeEcoSubsystem is an in-memory ONTAP subsystem, for tests that check what is left after a series of calls.
+type nvmeEcoSubsystem struct {
 	mutex      sync.Mutex
 	exists     bool
 	hosts      []string
 	namespaces []string
 }
 
-// newFakeSubsystemAPI backs the subsystem calls of a mock API with a single in-memory subsystem.
-func newFakeSubsystemAPI(mockAPI *mockapi.MockOntapAPI) *ecoSubsystem {
-	ss := &ecoSubsystem{}
+// newNVMeEcoSubsystem backs the subsystem calls of a mock API with a single in-memory subsystem.
+func newNVMeEcoSubsystem(mockAPI *mockapi.MockOntapAPI) *nvmeEcoSubsystem {
+	ss := &nvmeEcoSubsystem{}
 	remove := func(list []string, item string) []string {
 		return slices.DeleteFunc(slices.Clone(list), func(s string) bool { return s == item })
 	}
@@ -389,18 +389,18 @@ func newFakeSubsystemAPI(mockAPI *mockapi.MockOntapAPI) *ecoSubsystem {
 	return ss
 }
 
-// TestSANEcoNVMe_Unpublish_SharedFlexvol verifies that unpublishing one namespace leaves the other namespaces of its
+// TestNVMeEconomy_Unpublish_SharedFlexvol verifies that unpublishing one namespace leaves the other namespaces of its
 // FlexVol mapped and reachable, and that the last one removes the subsystem. The mock fails on any FlexVol call.
-func TestSANEcoNVMe_Unpublish_SharedFlexvol(t *testing.T) {
+func TestNVMeEconomy_Unpublish_SharedFlexvol(t *testing.T) {
 	ctx := context.Background()
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	ss := newFakeSubsystemAPI(mockAPI)
-	vol1, vol2 := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
-	expectSANEcoNamespaces(mockAPI, vol1, vol2)
-	require.NoError(t, driver.Publish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
-	require.NoError(t, driver.Publish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
+	ss := newNVMeEcoSubsystem(mockAPI)
+	vol1, vol2 := newNVMeEcoPublishVolume("1"), newNVMeEcoPublishVolume("2")
+	expectNVMeEcoNamespaces(mockAPI, vol1, vol2)
+	require.NoError(t, driver.Publish(ctx, vol1, newNVMeEcoPublishInfo("node1")))
+	require.NoError(t, driver.Publish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
 
-	publishInfo := newSANEcoNVMePublishInfo("node1")
+	publishInfo := newNVMeEcoPublishInfo("node1")
 	publishInfo.HostNVMeNamespaceUUIDs = []string{"ns-uuid-2"}
 	require.NoError(t, driver.Unpublish(ctx, vol1, publishInfo))
 
@@ -415,97 +415,63 @@ func TestSANEcoNVMe_Unpublish_SharedFlexvol(t *testing.T) {
 	require.NoError(t, driver.Unpublish(ctx, vol1, publishInfo))
 	assert.Equal(t, []string{"ns-uuid-2"}, ss.namespaces)
 
-	require.NoError(t, driver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Unpublish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
 	assert.False(t, ss.exists)
 }
 
-// TestSANEcoNVMe_Unpublish_ConcurrentPublish covers a volume that is published to a host after the core listed the
+// TestNVMeEconomy_Unpublish_ConcurrentPublish covers a volume that is published to a host after the core listed the
 // host's publications for the unpublish of another volume. The host must keep its access to the new volume.
-func TestSANEcoNVMe_Unpublish_ConcurrentPublish(t *testing.T) {
+func TestNVMeEconomy_Unpublish_ConcurrentPublish(t *testing.T) {
 	ctx := context.Background()
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	ss := newFakeSubsystemAPI(mockAPI)
-	vol1, vol2 := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
-	expectSANEcoNamespaces(mockAPI, vol1, vol2)
-	require.NoError(t, driver.Publish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
+	ss := newNVMeEcoSubsystem(mockAPI)
+	vol1, vol2 := newNVMeEcoPublishVolume("1"), newNVMeEcoPublishVolume("2")
+	expectNVMeEcoNamespaces(mockAPI, vol1, vol2)
+	require.NoError(t, driver.Publish(ctx, vol1, newNVMeEcoPublishInfo("node1")))
 
 	// The core lists the publications of node1 for the unpublish of volume 1. Volume 2 is not in the list yet.
-	publishInfo := newSANEcoNVMePublishInfo("node1")
+	publishInfo := newNVMeEcoPublishInfo("node1")
 	publishInfo.HostNVMeNamespaceUUIDs = []string{}
 
-	require.NoError(t, driver.Publish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Publish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
 	require.NoError(t, driver.Unpublish(ctx, vol1, publishInfo))
 
 	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
 	assert.Equal(t, []string{"ns-uuid-2"}, ss.namespaces)
 
-	require.NoError(t, driver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Unpublish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
 	assert.False(t, ss.exists)
-}
-
-// TestSANEcoNVMe_Publish_Parallel publishes and unpublishes many namespaces of one FlexVol on one host at once.
-func TestSANEcoNVMe_Publish_Parallel(t *testing.T) {
-	const volumes = 40
-	ctx := context.Background()
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	ss := newFakeSubsystemAPI(mockAPI)
-	volConfigs := make([]*storage.VolumeConfig, 0, volumes)
-	for i := range volumes {
-		volConfigs = append(volConfigs, newSANEcoNVMePublishVolume(fmt.Sprint(i)))
-	}
-	expectSANEcoNamespaces(mockAPI, volConfigs...)
-
-	// An extra volume stays published, so that the subsystem is never empty.
-	require.NoError(t, driver.Publish(ctx, volConfigs[0], newSANEcoNVMePublishInfo("node1")))
-
-	var wg sync.WaitGroup
-	for i := 1; i < volumes; i++ {
-		wg.Go(func() {
-			volConfig := volConfigs[i]
-			assert.NoError(t, driver.Publish(ctx, volConfig, newSANEcoNVMePublishInfo("node1")))
-			if i%2 == 0 {
-				assert.NoError(t, driver.Unpublish(ctx, volConfig, newSANEcoNVMePublishInfo("node1")))
-			}
-		})
-	}
-	wg.Wait()
-
-	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
-	assert.Len(t, ss.namespaces, volumes/2+1)
-	for i := 1; i < volumes; i += 2 {
-		assert.Contains(t, ss.namespaces, fmt.Sprintf("ns-uuid-%d", i))
-	}
 }
 
 // TestNVMe_Unpublish_ConcurrentPublish covers the same case when the new volume belongs to an ontap-san backend on the
 // same SVM. Both drivers use the same per-node subsystem.
 func TestNVMe_Unpublish_ConcurrentPublish(t *testing.T) {
 	ctx := context.Background()
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	ss := newFakeSubsystemAPI(mockAPI)
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
+	ss := newNVMeEcoSubsystem(mockAPI)
 	sanDriver := newNVMeDriver(mockAPI, nil, nil)
-	vol1, vol2 := newSANEcoNVMePublishVolume("1"), newSANEcoNVMePublishVolume("2")
-	expectSANEcoNamespaces(mockAPI, vol1)
+	vol1, vol2 := newNVMeEcoPublishVolume("1"), newNVMeEcoPublishVolume("2")
+	expectNVMeEcoNamespaces(mockAPI, vol1)
 	mockAPI.EXPECT().VolumeInfo(gomock.Any(), vol2.InternalName).Return(&api.Volume{AccessType: VolTypeRW}, nil)
-	require.NoError(t, driver.Publish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, driver.Publish(ctx, vol1, newNVMeEcoPublishInfo("node1")))
 
-	require.NoError(t, sanDriver.Publish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
-	require.NoError(t, driver.Unpublish(ctx, vol1, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, sanDriver.Publish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
+	require.NoError(t, driver.Unpublish(ctx, vol1, newNVMeEcoPublishInfo("node1")))
 
 	assert.Equal(t, []string{"nqn.node1"}, ss.hosts)
 	assert.Equal(t, []string{"ns-uuid-2"}, ss.namespaces)
 
-	require.NoError(t, sanDriver.Unpublish(ctx, vol2, newSANEcoNVMePublishInfo("node1")))
+	require.NoError(t, sanDriver.Unpublish(ctx, vol2, newNVMeEcoPublishInfo("node1")))
 	assert.False(t, ss.exists)
 }
 
-// TestSANEcoNVMe_Unpublish_ForgetsPublication covers an unpublish that finds the namespace mapped nowhere.
-func TestSANEcoNVMe_Unpublish_ForgetsPublication(t *testing.T) {
-	driver, mockAPI := newSANEcoNVMePublishDriver(t)
-	volConfig := newSANEcoNVMePublishVolume("1")
+// TestNVMeEconomy_Unpublish_ForgetsPublication covers an unpublish that finds the namespace mapped nowhere.
+func TestNVMeEconomy_Unpublish_ForgetsPublication(t *testing.T) {
+	driver, mockAPI := newNVMeEcoPublishDriver(t)
+	volConfig := newNVMeEcoPublishVolume("1")
 	volConfig.AccessInfo.NVMeSubsystemUUID = ""
 	volConfig.AccessInfo.NVMeNamespaceUUID = "ns-uuid-forgotten"
-	publishInfo := newSANEcoNVMePublishInfo("node-forgotten")
+	publishInfo := newNVMeEcoPublishInfo("node-forgotten")
 	publishedNamespaces.add(publishInfo.HostNQN, "ns-uuid-forgotten")
 	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(gomock.Any(), "ns-uuid-forgotten").Return(nil, nil)
 

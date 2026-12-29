@@ -5,6 +5,7 @@ package ontap
 import (
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,7 @@ import (
 )
 
 const (
-	nvmeEcoTestVolumeSize = 1073741824
-	nvmeEcoTestTimeout    = 60 * time.Second
+	nvmeEcoTestTimeout = 60 * time.Second
 	// nvmeEcoTestPublishAttempts is how often a publish is tried before it counts as failed.
 	nvmeEcoTestPublishAttempts = 10
 )
@@ -32,18 +32,18 @@ const (
 // Test helpers
 // ============================================================================
 
-// newNVMeEcoVolConfig returns the config of a 1 GiB volume.
-func newNVMeEcoVolConfig(id int) *storage.VolumeConfig {
+// nvmeEcoSimVolConfig returns the config of a 1 GiB volume.
+func nvmeEcoSimVolConfig(id int) *storage.VolumeConfig {
 	return &storage.VolumeConfig{
 		Name:         fmt.Sprintf("pvc-%d", id),
 		InternalName: fmt.Sprintf("test_pvc_%d", id),
-		Size:         sizeString(nvmeEcoTestVolumeSize),
+		Size:         strconv.FormatInt(nvmeEcoSize, 10),
 		FileSystem:   "ext4",
 	}
 }
 
-// newNVMeEcoSnapshotConfig returns the config of a snapshot of volConfig.
-func newNVMeEcoSnapshotConfig(volConfig *storage.VolumeConfig, id int) *storage.SnapshotConfig {
+// nvmeEcoSimSnapConfig returns the config of a snapshot of volConfig.
+func nvmeEcoSimSnapConfig(volConfig *storage.VolumeConfig, id int) *storage.SnapshotConfig {
 	name := fmt.Sprintf("snap-%d", id)
 	return &storage.SnapshotConfig{
 		Name:               name,
@@ -146,7 +146,7 @@ func createNVMeEcoVolumes(
 
 	volConfigs := make([]*storage.VolumeConfig, count)
 	for i := range volConfigs {
-		volConfigs[i] = newNVMeEcoVolConfig(i)
+		volConfigs[i] = nvmeEcoSimVolConfig(i)
 		require.NoError(t, driver.Create(ctx, volConfigs[i], pool, nil))
 	}
 	return volConfigs
@@ -167,9 +167,9 @@ func assertNVMeEcoVolumeExists(
 // Create and delete
 // ============================================================================
 
-// TestNVMeEco_Create_ConcurrentSharedFlexvols verifies that parallel creates share FlexVols
+// TestNVMeEconomy_Create_ConcurrentSharedFlexvols verifies that parallel creates share FlexVols
 // without going over the namespace limit
-func TestNVMeEco_Create_ConcurrentSharedFlexvols(t *testing.T) {
+func TestNVMeEconomy_Create_ConcurrentSharedFlexvols(t *testing.T) {
 	const numVolumes = 40
 	const namespacesPerFlexvol = 10
 
@@ -178,7 +178,7 @@ func TestNVMeEco_Create_ConcurrentSharedFlexvols(t *testing.T) {
 
 	volConfigs := make([]*storage.VolumeConfig, numVolumes)
 	runConcurrently(t, numVolumes, func(id int) {
-		volConfigs[id] = newNVMeEcoVolConfig(id)
+		volConfigs[id] = nvmeEcoSimVolConfig(id)
 		assert.NoError(t, driver.Create(ctx, volConfigs[id], pool, nil))
 	})
 
@@ -196,9 +196,9 @@ func TestNVMeEco_Create_ConcurrentSharedFlexvols(t *testing.T) {
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_Destroy_ConcurrentSameFlexvol verifies that parallel deletes remove only their own
+// TestNVMeEconomy_Destroy_ConcurrentSameFlexvol verifies that parallel deletes remove only their own
 // namespaces while the FlexVol is in use, and remove the FlexVol once with its last namespace
-func TestNVMeEco_Destroy_ConcurrentSameFlexvol(t *testing.T) {
+func TestNVMeEconomy_Destroy_ConcurrentSameFlexvol(t *testing.T) {
 	const numVolumes = 20
 	const numDeleted = 15
 
@@ -230,16 +230,16 @@ func TestNVMeEco_Destroy_ConcurrentSameFlexvol(t *testing.T) {
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_Destroy_RacingCreate verifies that a volume created while the last namespace of
+// TestNVMeEconomy_Destroy_RacingCreate verifies that a volume created while the last namespace of
 // the only FlexVol is deleted is never lost with that FlexVol
-func TestNVMeEco_Destroy_RacingCreate(t *testing.T) {
+func TestNVMeEconomy_Destroy_RacingCreate(t *testing.T) {
 	const numRounds = 20
 
 	for round := 0; round < numRounds; round++ {
 		sim := newNVMeEcoSimulator(t)
 		driver, pool := newNVMeEcoSimulatorDriver(t, sim, 10)
 		oldVolume := createNVMeEcoVolumes(t, driver, pool, 1)[0]
-		newVolume := newNVMeEcoVolConfig(1)
+		newVolume := nvmeEcoSimVolConfig(1)
 
 		runConcurrently(t, 2, func(id int) {
 			if id == 0 {
@@ -256,9 +256,9 @@ func TestNVMeEco_Destroy_RacingCreate(t *testing.T) {
 	}
 }
 
-// TestNVMeEco_Create_FailureKeepsOtherVolumes verifies that a failed create does not destroy a new
+// TestNVMeEconomy_Create_FailureKeepsOtherVolumes verifies that a failed create does not destroy a new
 // FlexVol after another create has put its namespace there
-func TestNVMeEco_Create_FailureKeepsOtherVolumes(t *testing.T) {
+func TestNVMeEconomy_Create_FailureKeepsOtherVolumes(t *testing.T) {
 	const numVolumes = 20
 
 	sim := newNVMeEcoSimulator(t)
@@ -273,19 +273,19 @@ func TestNVMeEco_Create_FailureKeepsOtherVolumes(t *testing.T) {
 	sim.fail = func(r *http.Request) int {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/storage/volumes" {
 			locker.set(func() {
-				assert.NoError(t, driver.Create(ctx, newNVMeEcoVolConfig(1), pool, nil))
+				assert.NoError(t, driver.Create(ctx, nvmeEcoSimVolConfig(1), pool, nil))
 			})
 		}
 		return 0
 	}
-	assert.Error(t, driver.Create(ctx, newNVMeEcoVolConfig(0), pool, nil))
+	assert.Error(t, driver.Create(ctx, nvmeEcoSimVolConfig(0), pool, nil))
 	sim.fail = nil
 	locker.set(nil)
 	sim.assertConsistent(t)
 
 	// Then mix failing and working creates without a fixed order.
 	runConcurrently(t, numVolumes, func(id int) {
-		err := driver.Create(ctx, newNVMeEcoVolConfig(100+id), pool, nil)
+		err := driver.Create(ctx, nvmeEcoSimVolConfig(100+id), pool, nil)
 		if id%5 == 0 {
 			assert.Error(t, err)
 		} else {
@@ -294,15 +294,15 @@ func TestNVMeEco_Create_FailureKeepsOtherVolumes(t *testing.T) {
 	})
 	for id := 0; id < numVolumes; id++ {
 		if id%5 != 0 {
-			assertNVMeEcoVolumeExists(t, sim, newNVMeEcoVolConfig(100+id))
+			assertNVMeEcoVolumeExists(t, sim, nvmeEcoSimVolConfig(100+id))
 		}
 	}
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_Destroy_ListErrorKeepsFlexvol verifies that a FlexVol is kept when its namespaces
+// TestNVMeEconomy_Destroy_ListErrorKeepsFlexvol verifies that a FlexVol is kept when its namespaces
 // cannot be listed, and that a retry finishes the delete
-func TestNVMeEco_Destroy_ListErrorKeepsFlexvol(t *testing.T) {
+func TestNVMeEconomy_Destroy_ListErrorKeepsFlexvol(t *testing.T) {
 	sim := newNVMeEcoSimulator(t)
 	driver, pool := newNVMeEcoSimulatorDriver(t, sim, 10)
 	volConfigs := createNVMeEcoVolumes(t, driver, pool, 2)
@@ -336,9 +336,9 @@ func TestNVMeEco_Destroy_ListErrorKeepsFlexvol(t *testing.T) {
 // Resize
 // ============================================================================
 
-// TestNVMeEco_Resize_ConcurrentSameFlexvol verifies that parallel resizes on one FlexVol leave
+// TestNVMeEconomy_Resize_ConcurrentSameFlexvol verifies that parallel resizes on one FlexVol leave
 // it large enough for all of its namespaces
-func TestNVMeEco_Resize_ConcurrentSameFlexvol(t *testing.T) {
+func TestNVMeEconomy_Resize_ConcurrentSameFlexvol(t *testing.T) {
 	const numVolumes = 15
 
 	sim := newNVMeEcoSimulator(t)
@@ -346,12 +346,12 @@ func TestNVMeEco_Resize_ConcurrentSameFlexvol(t *testing.T) {
 	volConfigs := createNVMeEcoVolumes(t, driver, pool, numVolumes)
 
 	runConcurrently(t, numVolumes, func(id int) {
-		assert.NoError(t, driver.Resize(ctx, volConfigs[id], uint64(id+2)*nvmeEcoTestVolumeSize))
+		assert.NoError(t, driver.Resize(ctx, volConfigs[id], uint64(id+2)*nvmeEcoSize))
 	})
 
 	for id, volConfig := range volConfigs {
 		namespace := assertNVMeEcoVolumeExists(t, sim, volConfig)
-		assert.Equal(t, int64(id+2)*nvmeEcoTestVolumeSize, namespace.size)
+		assert.Equal(t, int64(id+2)*nvmeEcoSize, namespace.size)
 	}
 	sim.assertConsistent(t)
 }
@@ -360,9 +360,9 @@ func TestNVMeEco_Resize_ConcurrentSameFlexvol(t *testing.T) {
 // Snapshots
 // ============================================================================
 
-// TestNVMeEco_Snapshot_ConcurrentSameVolume verifies that snapshots of one volume can be created
+// TestNVMeEconomy_Snapshot_ConcurrentSameVolume verifies that snapshots of one volume can be created
 // and deleted in parallel without touching the volume
-func TestNVMeEco_Snapshot_ConcurrentSameVolume(t *testing.T) {
+func TestNVMeEconomy_Snapshot_ConcurrentSameVolume(t *testing.T) {
 	const numSnapshots = 10
 
 	sim := newNVMeEcoSimulator(t)
@@ -371,7 +371,7 @@ func TestNVMeEco_Snapshot_ConcurrentSameVolume(t *testing.T) {
 	before := assertNVMeEcoVolumeExists(t, sim, volConfig)
 
 	runConcurrently(t, numSnapshots, func(id int) {
-		_, err := driver.CreateSnapshot(ctx, newNVMeEcoSnapshotConfig(volConfig, id), volConfig)
+		_, err := driver.CreateSnapshot(ctx, nvmeEcoSimSnapConfig(volConfig, id), volConfig)
 		assert.NoError(t, err)
 	})
 	snapshots, err := driver.GetSnapshots(ctx, volConfig)
@@ -379,7 +379,7 @@ func TestNVMeEco_Snapshot_ConcurrentSameVolume(t *testing.T) {
 	assert.Len(t, snapshots, numSnapshots)
 
 	runConcurrently(t, numSnapshots, func(id int) {
-		assert.NoError(t, driver.DeleteSnapshot(ctx, newNVMeEcoSnapshotConfig(volConfig, id), volConfig))
+		assert.NoError(t, driver.DeleteSnapshot(ctx, nvmeEcoSimSnapConfig(volConfig, id), volConfig))
 	})
 	snapshots, err = driver.GetSnapshots(ctx, volConfig)
 	assert.NoError(t, err)
@@ -391,9 +391,9 @@ func TestNVMeEco_Snapshot_ConcurrentSameVolume(t *testing.T) {
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_Restore_KeepsUUIDBesideOtherCalls verifies that a restore keeps the namespace UUID
+// TestNVMeEconomy_Restore_KeepsUUIDBesideOtherCalls verifies that a restore keeps the namespace UUID
 // while other volumes on the same FlexVol are created and deleted
-func TestNVMeEco_Restore_KeepsUUIDBesideOtherCalls(t *testing.T) {
+func TestNVMeEconomy_Restore_KeepsUUIDBesideOtherCalls(t *testing.T) {
 	const numVolumes = 5
 
 	sim := newNVMeEcoSimulator(t)
@@ -401,7 +401,7 @@ func TestNVMeEco_Restore_KeepsUUIDBesideOtherCalls(t *testing.T) {
 	volConfigs := createNVMeEcoVolumes(t, driver, pool, numVolumes*2)
 	data := make([]string, numVolumes)
 	for id, volConfig := range volConfigs[:numVolumes] {
-		_, err := driver.CreateSnapshot(ctx, newNVMeEcoSnapshotConfig(volConfig, 0), volConfig)
+		_, err := driver.CreateSnapshot(ctx, nvmeEcoSimSnapConfig(volConfig, 0), volConfig)
 		require.NoError(t, err)
 		data[id] = sim.write(t, volConfig.InternalName)
 	}
@@ -409,11 +409,11 @@ func TestNVMeEco_Restore_KeepsUUIDBesideOtherCalls(t *testing.T) {
 	runConcurrently(t, numVolumes*3, func(id int) {
 		switch id / numVolumes {
 		case 0:
-			assert.NoError(t, driver.RestoreSnapshot(ctx, newNVMeEcoSnapshotConfig(volConfigs[id], 0), volConfigs[id]))
+			assert.NoError(t, driver.RestoreSnapshot(ctx, nvmeEcoSimSnapConfig(volConfigs[id], 0), volConfigs[id]))
 		case 1:
 			assert.NoError(t, driver.Destroy(ctx, volConfigs[id]))
 		default:
-			assert.NoError(t, driver.Create(ctx, newNVMeEcoVolConfig(100+id), pool, nil))
+			assert.NoError(t, driver.Create(ctx, nvmeEcoSimVolConfig(100+id), pool, nil))
 		}
 	})
 
@@ -429,22 +429,22 @@ func TestNVMeEco_Restore_KeepsUUIDBesideOtherCalls(t *testing.T) {
 // Mixed calls
 // ============================================================================
 
-// TestNVMeEco_MixedOperationsNoDataLoss runs each volume through its life in parallel with the others
-func TestNVMeEco_MixedOperationsNoDataLoss(t *testing.T) {
+// TestNVMeEconomy_MixedOperationsNoDataLoss runs each volume through its life in parallel with the others
+func TestNVMeEconomy_MixedOperationsNoDataLoss(t *testing.T) {
 	const numVolumes = 30
 
 	sim := newNVMeEcoSimulator(t)
 	driver, pool := newNVMeEcoSimulatorDriver(t, sim, 5)
 
 	runConcurrently(t, numVolumes, func(id int) {
-		volConfig := newNVMeEcoVolConfig(id)
-		snapConfig := newNVMeEcoSnapshotConfig(volConfig, 0)
+		volConfig := nvmeEcoSimVolConfig(id)
+		snapConfig := nvmeEcoSimSnapConfig(volConfig, 0)
 		if !assert.NoError(t, driver.Create(ctx, volConfig, pool, nil)) {
 			return
 		}
 		_, err := driver.CreateSnapshot(ctx, snapConfig, volConfig)
 		assert.NoError(t, err)
-		assert.NoError(t, driver.Resize(ctx, volConfig, 2*nvmeEcoTestVolumeSize))
+		assert.NoError(t, driver.Resize(ctx, volConfig, 2*nvmeEcoSize))
 		assert.NoError(t, driver.RestoreSnapshot(ctx, snapConfig, volConfig))
 		if id%2 == 0 {
 			// Destroy also deletes the snapshot.
@@ -456,18 +456,18 @@ func TestNVMeEco_MixedOperationsNoDataLoss(t *testing.T) {
 
 	for id := 0; id < numVolumes; id++ {
 		if id%2 == 0 {
-			found := sim.find(newNVMeEcoVolConfig(id).InternalName)
+			found := sim.find(nvmeEcoSimVolConfig(id).InternalName)
 			assert.Empty(t, found)
 		} else {
-			assertNVMeEcoVolumeExists(t, sim, newNVMeEcoVolConfig(id))
+			assertNVMeEcoVolumeExists(t, sim, nvmeEcoSimVolConfig(id))
 		}
 	}
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_TwoBackendsSameFlexvols verifies that two backends with the same SVM and storage
+// TestNVMeEconomy_TwoBackendsSameFlexvols verifies that two backends with the same SVM and storage
 // prefix do not destroy each other's volumes
-func TestNVMeEco_TwoBackendsSameFlexvols(t *testing.T) {
+func TestNVMeEconomy_TwoBackendsSameFlexvols(t *testing.T) {
 	const numRounds = 20
 
 	for round := 0; round < numRounds; round++ {
@@ -475,7 +475,7 @@ func TestNVMeEco_TwoBackendsSameFlexvols(t *testing.T) {
 		driver1, pool1 := newNVMeEcoSimulatorDriver(t, sim, 10)
 		driver2, pool2 := newNVMeEcoSimulatorDriver(t, sim, 10)
 		oldVolume := createNVMeEcoVolumes(t, driver1, pool1, 1)[0]
-		newVolume := newNVMeEcoVolConfig(1)
+		newVolume := nvmeEcoSimVolConfig(1)
 
 		runConcurrently(t, 2, func(id int) {
 			if id == 0 {
@@ -552,9 +552,9 @@ func (p *nvmeEcoPublications) unpublish(
 	assert.NoError(t, driver.Unpublish(ctx, volConfig, publishInfo))
 }
 
-// TestNVMeEco_Publish_ConcurrentSameNodes verifies that a node keeps access to its volumes while other volumes on the
+// TestNVMeEconomy_Publish_ConcurrentSameNodes verifies that a node keeps access to its volumes while other volumes on the
 // same FlexVol are attached to and detached from that node
-func TestNVMeEco_Publish_ConcurrentSameNodes(t *testing.T) {
+func TestNVMeEconomy_Publish_ConcurrentSameNodes(t *testing.T) {
 	const numVolumes = 30
 	const numNodes = 3
 
@@ -600,8 +600,8 @@ func TestNVMeEco_Publish_ConcurrentSameNodes(t *testing.T) {
 // Whole life of a volume
 // ============================================================================
 
-// TestNVMeEco_VolumeLifecycle runs every operation once, in the order in which a user would
-func TestNVMeEco_VolumeLifecycle(t *testing.T) {
+// TestNVMeEconomy_VolumeLifecycle runs every operation once, in the order in which a user would
+func TestNVMeEconomy_VolumeLifecycle(t *testing.T) {
 	sim := newNVMeEcoSimulator(t)
 	driver, pool := newNVMeEcoSimulatorDriver(t, sim, 10)
 	core := newNVMeEcoPublications()
@@ -613,16 +613,16 @@ func TestNVMeEco_VolumeLifecycle(t *testing.T) {
 	// Attach, then snapshot the volume while it is in use.
 	core.publish(t, driver, volConfig, "node0")
 	assert.True(t, sim.hasAccess("nqn.node0", created.uuid))
-	snapConfig := newNVMeEcoSnapshotConfig(volConfig, 0)
+	snapConfig := nvmeEcoSimSnapConfig(volConfig, 0)
 	snapshot, err := driver.CreateSnapshot(ctx, snapConfig, volConfig)
 	require.NoError(t, err)
-	assert.Equal(t, int64(nvmeEcoTestVolumeSize), snapshot.SizeBytes)
+	assert.Equal(t, int64(nvmeEcoSize), snapshot.SizeBytes)
 	assert.NotEmpty(t, snapshot.Created)
 	sim.write(t, volConfig.InternalName)
-	require.NoError(t, driver.Resize(ctx, volConfig, 2*nvmeEcoTestVolumeSize))
+	require.NoError(t, driver.Resize(ctx, volConfig, 2*nvmeEcoSize))
 
 	// A clone gets the data of the snapshot, its own UUID, and no attachments.
-	cloneConfig := newNVMeEcoVolConfig(2)
+	cloneConfig := nvmeEcoSimVolConfig(2)
 	cloneConfig.CloneSourceVolumeInternal = volConfig.InternalName
 	cloneConfig.CloneSourceSnapshotInternal = snapConfig.InternalName
 	cloneConfig.AccessInfo = volConfig.AccessInfo
@@ -640,7 +640,7 @@ func TestNVMeEco_VolumeLifecycle(t *testing.T) {
 	assert.Equal(t, created.data, restored.data)
 	assert.Equal(t, created.uuid, restored.uuid, "Restore should keep the UUID")
 	assert.Equal(t, created.comment, restored.comment, "Restore should keep the comment")
-	assert.Equal(t, int64(2*nvmeEcoTestVolumeSize), restored.size, "Restore should keep the size")
+	assert.Equal(t, int64(2*nvmeEcoSize), restored.size, "Restore should keep the size")
 	assert.True(t, sim.hasAccess("nqn.node0", restored.uuid), "Restore should keep the attachment")
 
 	// Deleting the volume also deletes its snapshot, but nothing else.
@@ -662,9 +662,9 @@ func TestNVMeEco_VolumeLifecycle(t *testing.T) {
 	sim.assertConsistent(t)
 }
 
-// TestNVMeEco_GroupSnapshot_BesideOtherCalls verifies that the snapshots of a group hold the data of the same moment
+// TestNVMeEconomy_GroupSnapshot_BesideOtherCalls verifies that the snapshots of a group hold the data of the same moment
 // while other volumes on the same FlexVols are created and deleted
-func TestNVMeEco_GroupSnapshot_BesideOtherCalls(t *testing.T) {
+func TestNVMeEconomy_GroupSnapshot_BesideOtherCalls(t *testing.T) {
 	const numVolumes = 6
 
 	sim := newNVMeEcoSimulator(t)
@@ -698,7 +698,7 @@ func TestNVMeEco_GroupSnapshot_BesideOtherCalls(t *testing.T) {
 		case id <= numVolumes:
 			assert.NoError(t, driver.Destroy(ctx, volConfigs[numVolumes+id-1]))
 		default:
-			assert.NoError(t, driver.Create(ctx, newNVMeEcoVolConfig(100+id), pool, nil))
+			assert.NoError(t, driver.Create(ctx, nvmeEcoSimVolConfig(100+id), pool, nil))
 		}
 	})
 

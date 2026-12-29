@@ -32,7 +32,7 @@ const (
 	nvmeEcoPath    = "/vol/" + nvmeEcoBucket + "/" + nvmeEcoVolume
 	nvmeEcoAnyPath = "/vol/" + nvmeEcoPrefix + "*/" + nvmeEcoVolume
 	nvmeEcoAll     = "/vol/" + nvmeEcoBucket + "/*"
-	nvmeEcoSize    = uint64(1073741824)
+	nvmeEcoSize    = 1073741824
 )
 
 func newNVMeEconomyDriver(apiOverride api.OntapAPI) *NVMeEconomyStorageDriver {
@@ -119,7 +119,7 @@ func nvmeEcoFlexvol(size uint64) *api.Volume {
 	}
 }
 
-func TestNVMeEconomyBackendName(t *testing.T) {
+func TestNVMeEconomy_BackendName(t *testing.T) {
 	d := newNVMeEconomyDriver(nil)
 
 	d.Config.BackendName = "eco-nvme-backend"
@@ -135,7 +135,7 @@ func TestNVMeEconomyBackendName(t *testing.T) {
 	assert.Equal(t, "pinned", d.BackendName())
 }
 
-func TestNVMeEconomyInitialize(t *testing.T) {
+func TestNVMeEconomy_Initialize(t *testing.T) {
 	upLIFs := api.DataLIFs{{Address: "1.1.1.1", State: "up"}}
 
 	tests := []struct {
@@ -194,7 +194,7 @@ func TestNVMeEconomyInitialize(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyCreate_NewFlexvol(t *testing.T) {
+func TestNVMeEconomy_Create_NewFlexvol(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	volConfig := nvmeEcoVolConfig()
 	volConfig.InternalID = ""
@@ -234,7 +234,7 @@ func TestNVMeEconomyCreate_NewFlexvol(t *testing.T) {
 	assert.Empty(t, volConfig.BackendVolumeID, "the shared FlexVol must not be recorded on the volume")
 }
 
-func TestNVMeEconomyCreate_ExistingNamespace(t *testing.T) {
+func TestNVMeEconomy_Create_ExistingNamespace(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	volConfig := nvmeEcoVolConfig()
 	volConfig.InternalID = ""
@@ -253,7 +253,7 @@ func TestNVMeEconomyCreate_ExistingNamespace(t *testing.T) {
 	assert.Equal(t, "false", volConfig.LUKSEncryption)
 }
 
-func TestNVMeEconomyCreate_ExistingNamespaceTooLarge(t *testing.T) {
+func TestNVMeEconomy_Create_ExistingNamespaceTooLarge(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoPath).Return(
@@ -265,7 +265,7 @@ func TestNVMeEconomyCreate_ExistingNamespaceTooLarge(t *testing.T) {
 	assert.False(t, drivers.IsVolumeExistsError(err))
 }
 
-func TestNVMeEconomyCreate_QosPolicyRefused(t *testing.T) {
+func TestNVMeEconomy_Create_QosPolicyRefused(t *testing.T) {
 	for _, volConfig := range []*storage.VolumeConfig{
 		{InternalName: nvmeEcoVolume, Size: "1Gi", QosPolicy: "gold"},
 		{InternalName: nvmeEcoVolume, Size: "1Gi", AdaptiveQosPolicy: "gold"},
@@ -279,7 +279,7 @@ func TestNVMeEconomyCreate_QosPolicyRefused(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyCreate_NamespaceCreateFails(t *testing.T) {
+func TestNVMeEconomy_Create_NamespaceCreateFails(t *testing.T) {
 	other := nvmeEcoNamespace("test_pvc_2", nvmeEcoSize)
 
 	tests := []struct {
@@ -328,7 +328,7 @@ func TestNVMeEconomyCreate_NamespaceCreateFails(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyFindFlexvolForNamespace(t *testing.T) {
+func TestNVMeEconomy_FindFlexvolForNamespace(t *testing.T) {
 	full := make(api.NVMeNamespaces, 0)
 	for i := range defaultLUNsPerFlexvol {
 		full = append(full, nvmeEcoNamespace(fmt.Sprintf("test_pvc_%d", i), nvmeEcoSize))
@@ -375,7 +375,7 @@ func TestNVMeEconomyFindFlexvolForNamespace(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyEnsureFlexvolForNamespace_Denied(t *testing.T) {
+func TestNVMeEconomy_EnsureFlexvolForNamespace_Denied(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	d.denyNewFlexvols = true
 	mockAPI.EXPECT().VolumeListByAttrs(ctx, gomock.Any()).Times(2).Return(nil, nil)
@@ -385,7 +385,7 @@ func TestNVMeEconomyEnsureFlexvolForNamespace_Denied(t *testing.T) {
 	assert.ErrorContains(t, err, "new Flexvol creation not permitted")
 }
 
-func TestNVMeEconomyDeleteBucketIfEmpty(t *testing.T) {
+func TestNVMeEconomy_DeleteBucketIfEmpty(t *testing.T) {
 	other := api.NVMeNamespaces{nvmeEcoNamespace("test_pvc_2", nvmeEcoSize)}
 	snapshot := api.NVMeNamespaces{nvmeEcoNamespace("test_pvc_1_snapshot_a", nvmeEcoSize)}
 	growVol := nvmeEcoFlexvol(10 * nvmeEcoSize)
@@ -433,7 +433,7 @@ func TestNVMeEconomyDeleteBucketIfEmpty(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyDestroy(t *testing.T) {
+func TestNVMeEconomy_Destroy(t *testing.T) {
 	other := nvmeEcoNamespace("test_pvc_2", nvmeEcoSize)
 	ns := nvmeEcoNamespace(nvmeEcoVolume, nvmeEcoSize)
 	otherSnapshot := nvmeEcoNamespace("test_pvc_2_snapshot_a", nvmeEcoSize)
@@ -500,7 +500,7 @@ func TestNVMeEconomyDestroy(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyDestroy_LeftoverFlexvol(t *testing.T) {
+func TestNVMeEconomy_Destroy_LeftoverFlexvol(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoPath).Return(nil, nil)
 	mockAPI.EXPECT().VolumeExists(ctx, nvmeEcoBucket).Return(true, nil)
@@ -511,7 +511,7 @@ func TestNVMeEconomyDestroy_LeftoverFlexvol(t *testing.T) {
 	assert.NoError(t, d.Destroy(ctx, nvmeEcoVolConfig()))
 }
 
-func TestNVMeEconomyDestroy_AlreadyDeleted(t *testing.T) {
+func TestNVMeEconomy_Destroy_AlreadyDeleted(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoPath).Return(nil, nil)
 	mockAPI.EXPECT().VolumeExists(ctx, nvmeEcoBucket).Return(false, nil)
@@ -519,7 +519,7 @@ func TestNVMeEconomyDestroy_AlreadyDeleted(t *testing.T) {
 	assert.NoError(t, d.Destroy(ctx, nvmeEcoVolConfig()))
 }
 
-func TestNVMeEconomyDestroy_LUNFromOlderBackend(t *testing.T) {
+func TestNVMeEconomy_Destroy_LUNFromOlderBackend(t *testing.T) {
 	d, _ := newNVMeEconomyDriverAndMockApi(t)
 	volConfig := nvmeEcoVolConfig()
 	volConfig.InternalID = "/svm/svm/flexvol/trident_lun_pool_test_ABC/lun/" + nvmeEcoVolume
@@ -527,7 +527,7 @@ func TestNVMeEconomyDestroy_LUNFromOlderBackend(t *testing.T) {
 	assert.ErrorContains(t, d.Destroy(ctx, volConfig), "is a LUN")
 }
 
-func TestNVMeEconomyUnmapNamespace(t *testing.T) {
+func TestNVMeEconomy_UnmapNamespace(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().NVMeGetSubsystemsForNamespace(ctx, "ns-uuid").Return(
 		[]api.NVMeSubsystem{{UUID: "ss1"}, {UUID: "ss2"}}, nil)
@@ -537,7 +537,7 @@ func TestNVMeEconomyUnmapNamespace(t *testing.T) {
 	assert.Error(t, d.unmapNamespace(ctx, "ns-uuid"))
 }
 
-func TestNVMeEconomyFindNamespace(t *testing.T) {
+func TestNVMeEconomy_FindNamespace(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 
 	// A name that only ends with the requested name is a different namespace
@@ -554,7 +554,7 @@ func TestNVMeEconomyFindNamespace(t *testing.T) {
 	assert.Equal(t, nvmeEcoBucket, ns.VolumeName)
 }
 
-func TestNVMeEconomyGet(t *testing.T) {
+func TestNVMeEconomy_Get(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoPath).Return(
@@ -570,7 +570,7 @@ func TestNVMeEconomyGet(t *testing.T) {
 	assert.False(t, errors.IsNotFoundError(err))
 }
 
-func TestNVMeEconomyResize(t *testing.T) {
+func TestNVMeEconomy_Resize(t *testing.T) {
 	tests := []struct {
 		name          string
 		requested     uint64
@@ -616,14 +616,14 @@ func TestNVMeEconomyResize(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyResize_NotFound(t *testing.T) {
+func TestNVMeEconomy_Resize_NotFound(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, nvmeEcoPath).Return(nil, nil)
 
 	assert.True(t, errors.IsNotFoundError(d.Resize(ctx, nvmeEcoVolConfig(), 2*nvmeEcoSize)))
 }
 
-func TestNVMeEconomyImport(t *testing.T) {
+func TestNVMeEconomy_Import(t *testing.T) {
 	tests := []struct {
 		name          string
 		originalName  string
@@ -693,7 +693,7 @@ func TestNVMeEconomyImport(t *testing.T) {
 	}
 }
 
-func TestNVMeEconomyGetVolumeForImport(t *testing.T) {
+func TestNVMeEconomy_GetVolumeForImport(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().VolumeInfo(ctx, nvmeEcoBucket).Return(nvmeEcoFlexvol(nvmeEcoSize), nil)
 	mockAPI.EXPECT().NVMeNamespaceGetByName(gomock.Any(), nvmeEcoPath).Return(
@@ -709,7 +709,7 @@ func TestNVMeEconomyGetVolumeForImport(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestNVMeEconomyGetVolumeExternalWrappers(t *testing.T) {
+func TestNVMeEconomy_GetVolumeExternalWrappers(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().VolumeListByPrefix(ctx, nvmeEcoPrefix).Return(api.Volumes{nvmeEcoFlexvol(nvmeEcoSize)}, nil)
 	mockAPI.EXPECT().NVMeNamespaceList(ctx, "/vol/"+nvmeEcoPrefix+"*/*").Return(api.NVMeNamespaces{
@@ -729,7 +729,7 @@ func TestNVMeEconomyGetVolumeExternalWrappers(t *testing.T) {
 	assert.Equal(t, []string{nvmeEcoVolume}, names)
 }
 
-func TestNVMeEconomyGetUpdateType(t *testing.T) {
+func TestNVMeEconomy_GetUpdateType(t *testing.T) {
 	d, mockAPI := newNVMeEconomyDriverAndMockApi(t)
 	mockAPI.EXPECT().GetSVMUUID().AnyTimes().Return("svm-uuid")
 
@@ -747,7 +747,7 @@ func TestNVMeEconomyGetUpdateType(t *testing.T) {
 	assert.True(t, bitmap.Contains(storage.PrefixChange))
 }
 
-func TestNVMeEconomyString(t *testing.T) {
+func TestNVMeEconomy_String(t *testing.T) {
 	d, _ := newNVMeEconomyDriverAndMockApi(t)
 	assert.NotContains(t, d.String(), "password1!")
 	assert.NotContains(t, d.GoString(), "password1!")

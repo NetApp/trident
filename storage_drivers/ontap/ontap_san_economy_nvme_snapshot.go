@@ -18,12 +18,8 @@ import (
 	"github.com/netapp/trident/utils/errors"
 )
 
-// Snapshots of an economy NVMe volume are namespace clones that live next to the volume's namespace in the same
-// Flexvol, named <volume>_snapshot_<snapshot>. This is the same layout the iSCSI economy driver uses for its snap-LUNs,
-// except that the volume name is used verbatim, so that volumes a-b and a_b never share snapshots.
-//
-// Unlike LUNs, namespaces cannot be renamed on unified ONTAP, so a restore overwrites the volume's namespace in place
-// instead of swapping a copy into its name.
+// Snapshots are namespace clones in the Flexvol of their volume, named <volume>_snapshot_<snapshot> like the snap-LUNs
+// of the iSCSI economy driver. The volume name is used verbatim, so that volumes a-b and a_b never share snapshots.
 
 // CreateClone creates a volume clone
 func (d *NVMeEconomyStorageDriver) CreateClone(
@@ -46,19 +42,12 @@ func (d *NVMeEconomyStorageDriver) CreateClone(
 	Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace(">>>> CreateClone")
 	defer Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< CreateClone")
 
-	// ONTAP has no QoS policy at the namespace layer, and one on the Flexvol would affect every volume in it.
 	if cloneVolConfig.QosPolicy != "" || cloneVolConfig.AdaptiveQosPolicy != "" {
 		return errors.UnsupportedError("QoS policies are not supported for NVMe volumes by backend type " + d.Name())
 	}
 
-	// Ensure namespace name isn't too long
-	if len(name) > maxLunNameLength {
-		return fmt.Errorf("volume %s name exceeds the limit of %d characters", name, maxLunNameLength)
-	}
-
-	// A volume with such a name could not be told apart from a snapshot of another volume.
-	if isSnapshotNamespace(name + "_") {
-		return fmt.Errorf("volume name %s is reserved for snapshots", name)
+	if err := checkNamespaceName(name); err != nil {
+		return err
 	}
 
 	sourceInternalID := ""
@@ -837,14 +826,4 @@ func (d *NVMeEconomyStorageDriver) ConstructGroupSnapshot(
 	defer Logd(ctx, d.Name(), d.Config.DebugTraceFlags["method"]).WithFields(fields).Trace("<<<< ConstructGroupSnapshot")
 
 	return ConstructGroupSnapshot(ctx, config, snapshots, &d.Config)
-}
-
-// parseEconomyNamespacePath returns the bucket volume and namespace names in a path of the form
-// /vol/<bucketVol>/<namespace>.
-func parseEconomyNamespacePath(path string) (bucketVol, namespace string, err error) {
-	elements := strings.Split(path, "/")
-	if len(elements) != 4 || elements[0] != "" || elements[1] != "vol" || elements[2] == "" || elements[3] == "" {
-		return "", "", fmt.Errorf("%s is not a valid namespace path", path)
-	}
-	return elements[2], elements[3], nil
 }

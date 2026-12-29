@@ -374,9 +374,8 @@ func (d *NVMeEconomyStorageDriver) Create(
 	// matching the policy applied to the namespace's bucket FlexVol.
 	saveOntapAutosizeOnVolConfig(volConfig, d.Config.OntapAutosizePolicy)
 
-	// An earlier attempt may have left a namespace behind. Look for it here so the create fails fast if the
-	// backend cannot be reached; it is reconciled further down, once this request's own attributes have been
-	// resolved, because Publish depends on them.
+	// An earlier attempt may have left a namespace behind. It is reconciled below, once the attributes of this
+	// request are known.
 	existingNamespace, err := d.findNamespace(ctx, name, volConfig.InternalID)
 	if err != nil {
 		return fmt.Errorf("error checking for existing volume: %w", err)
@@ -400,14 +399,8 @@ func (d *NVMeEconomyStorageDriver) Create(
 	}
 	sizeBytes = GetVolumeSize(sizeBytes, storagePool.InternalAttributes()[Size])
 
-	// Ensure namespace name isn't too long
-	if len(name) > maxLunNameLength {
-		return fmt.Errorf("volume %s name exceeds the limit of %d characters", name, maxLunNameLength)
-	}
-
-	// A volume with such a name could not be told apart from a snapshot of another volume.
-	if isSnapshotNamespace(name + "_") {
-		return fmt.Errorf("volume name %s is reserved for snapshots", name)
+	if err = checkNamespaceName(name); err != nil {
+		return err
 	}
 
 	// Get options
@@ -847,7 +840,10 @@ func (d *NVMeEconomyStorageDriver) Destroy(ctx context.Context, volConfig *stora
 	if ns == nil {
 		Logc(ctx).Warnf("Namespace %s does not exist", name)
 		// An earlier attempt may have deleted the namespace but not the FlexVol that it left empty.
-		return d.deleteLeftoverBucket(ctx, flexvolNameFromNamespacePath(volConfig.InternalID))
+		if bucketVol, _, err := parseEconomyNamespacePath(volConfig.InternalID); err == nil {
+			return d.deleteLeftoverBucket(ctx, bucketVol)
+		}
+		return nil
 	}
 	bucketVol := ns.VolumeName
 
@@ -1290,13 +1286,26 @@ func isSnapshotNamespace(name string) bool {
 	return strings.Contains(name[strings.LastIndex(name, "/")+1:], snapshotNameSeparator)
 }
 
-// flexvolNameFromNamespacePath returns the FlexVol name in a path of the form /vol/<flexvol>/<namespace>, or an
-// empty string if the path is not valid.
-func flexvolNameFromNamespacePath(nsPath string) string {
-	if pathElements := strings.Split(nsPath, "/"); len(pathElements) == 4 {
-		return pathElements[2]
+// checkNamespaceName returns an error if the name is too long, or if a volume with this name could not be told apart
+// from a snapshot of another volume.
+func checkNamespaceName(name string) error {
+	if len(name) > maxLunNameLength {
+		return fmt.Errorf("volume %s name exceeds the limit of %d characters", name, maxLunNameLength)
 	}
-	return ""
+	if isSnapshotNamespace(name + "_") {
+		return fmt.Errorf("volume name %s is reserved for snapshots", name)
+	}
+	return nil
+}
+
+// parseEconomyNamespacePath returns the bucket volume and namespace names in a path of the form
+// /vol/<bucketVol>/<namespace>.
+func parseEconomyNamespacePath(path string) (bucketVol, namespace string, err error) {
+	elements := strings.Split(path, "/")
+	if len(elements) != 4 || elements[0] != "" || elements[1] != "vol" || elements[2] == "" || elements[3] == "" {
+		return "", "", fmt.Errorf("%s is not a valid namespace path", path)
+	}
+	return elements[2], elements[3], nil
 }
 
 // findNamespace returns the namespace with the given name, or nil if it does not exist. This should be called with
@@ -1312,8 +1321,8 @@ func (d *NVMeEconomyStorageDriver) findNamespace(
 	}
 
 	flexvol := d.FlexvolNamePrefix() + "*"
-	if name := flexvolNameFromNamespacePath(internalID); name != "" {
-		flexvol = name
+	if bucketVol, _, err := parseEconomyNamespacePath(internalID); err == nil {
+		flexvol = bucketVol
 	}
 	nsPath := createNamespacePath(flexvol, name)
 

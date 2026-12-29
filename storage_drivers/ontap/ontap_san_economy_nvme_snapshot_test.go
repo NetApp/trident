@@ -26,14 +26,11 @@ import (
 )
 
 const (
-	nvmeEcoSnapTestBucket  = "trident_ns_pool_test_AAAAAAAAAA"
-	nvmeEcoSnapTestBucket2 = "trident_ns_pool_test_BBBBBBBBBB"
-	nvmeEcoSnapTestVol     = "test_pvc_1"
-	nvmeEcoSnapTestVol2    = "test_pvc_2"
-	nvmeEcoSnapTestSnap    = "snapshot-123"
-	nvmeEcoSnapTestSnapNs  = "test_pvc_1_snapshot_snapshot_123"
-	nvmeEcoSnapTestSize    = uint64(1073741824)
-	nvmeEcoSnapTestComment = `{"nsAttribute":{"LUKS":"false","com.netapp.ndvp.fstype":"xfs","driverContext":"csi"}}`
+	nvmeEcoBucket2 = "trident_ns_pool_test_BBBBBBBBBB"
+	nvmeEcoVolume2 = "test_pvc_2"
+	nvmeEcoSnap    = "snapshot-123"
+	nvmeEcoSnapNs  = "test_pvc_1_snapshot_snapshot_123"
+	nvmeEcoComment = `{"nsAttribute":{"LUKS":"false","com.netapp.ndvp.fstype":"xfs","driverContext":"csi"}}`
 )
 
 // nvmeEcoSnapNamespace is a namespace held by nvmeEcoSnapBackend. The data field stands for its contents.
@@ -248,7 +245,7 @@ func newNVMeEcoSnapTestDriver(t *testing.T) (*nvmeEcoSnapBackend, *mockapi.MockO
 
 // nvmeEcoSnapFlexvolSize returns the Flexvol size that fits the given number of namespaces.
 func nvmeEcoSnapFlexvolSize(namespaces uint64) string {
-	return strconv.FormatUint(addNamespaceMetadataBuffer(namespaces*nvmeEcoSnapTestSize), 10)
+	return strconv.FormatUint(addNamespaceMetadataBuffer(namespaces*nvmeEcoSize), 10)
 }
 
 func nvmeEcoSnapVolConfig(bucket, name string) *storage.VolumeConfig {
@@ -256,7 +253,7 @@ func nvmeEcoSnapVolConfig(bucket, name string) *storage.VolumeConfig {
 		Name:         strings.ReplaceAll(strings.TrimPrefix(name, "test_"), "_", "-"),
 		InternalName: name,
 		InternalID:   createNamespacePath(bucket, name),
-		Size:         strconv.FormatUint(nvmeEcoSnapTestSize, 10),
+		Size:         strconv.FormatUint(nvmeEcoSize, 10),
 	}
 }
 
@@ -265,7 +262,7 @@ func nvmeEcoSnapConfig(name string) *storage.SnapshotConfig {
 		Name:               name,
 		InternalName:       name,
 		VolumeName:         "pvc-1",
-		VolumeInternalName: nvmeEcoSnapTestVol,
+		VolumeInternalName: nvmeEcoVolume,
 	}
 }
 
@@ -274,22 +271,22 @@ func TestNVMeEconomy_CreateSnapshot(t *testing.T) {
 		t.Run(fmt.Sprintf("clone inherits comment %v", copyComment), func(t *testing.T) {
 			b, _, driver := newNVMeEcoSnapTestDriver(t)
 			b.copyComment = copyComment
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2, "other", nvmeEcoSnapTestSize, "")
+			b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, nvmeEcoComment)
+			b.add(nvmeEcoBucket, nvmeEcoVolume2, "other", nvmeEcoSize, "")
 
-			snapshot, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-				nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol))
+			snapshot, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+				nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume))
 
 			require.NoError(t, err)
-			assert.Equal(t, int64(nvmeEcoSnapTestSize), snapshot.SizeBytes)
+			assert.Equal(t, int64(nvmeEcoSize), snapshot.SizeBytes)
 			assert.Equal(t, "2026-12-29T00:00:00.000Z", snapshot.Created)
 			assert.Equal(t, storage.SnapshotStateOnline, snapshot.State)
 
-			snapNs := b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs)]
+			snapNs := b.namespaces[createNamespacePath(nvmeEcoBucket, nvmeEcoSnapNs)]
 			require.NotNil(t, snapNs, "the snapshot must be a namespace in the Flexvol of its volume")
 			assert.Equal(t, "v1", snapNs.data)
-			assert.Equal(t, nvmeEcoSnapTestComment, snapNs.Comment, "the snapshot must keep the volume's attributes")
-			assert.Equal(t, nvmeEcoSnapFlexvolSize(3), b.flexvolSizes[nvmeEcoSnapTestBucket],
+			assert.Equal(t, nvmeEcoComment, snapNs.Comment, "the snapshot must keep the volume's attributes")
+			assert.Equal(t, nvmeEcoSnapFlexvolSize(3), b.flexvolSizes[nvmeEcoBucket],
 				"the Flexvol must be resized to fit all of its namespaces")
 		})
 	}
@@ -297,16 +294,16 @@ func TestNVMeEconomy_CreateSnapshot(t *testing.T) {
 
 func TestNVMeEconomy_CreateSnapshot_ResumesEarlierAttempt(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v2", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v2", nvmeEcoSize, nvmeEcoComment)
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 
-	_, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol))
+	_, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume))
 
 	require.NoError(t, err)
-	snapNs := b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs)]
+	snapNs := b.namespaces[createNamespacePath(nvmeEcoBucket, nvmeEcoSnapNs)]
 	assert.Equal(t, "v1", snapNs.data, "an existing snapshot must not be taken again")
-	assert.Equal(t, nvmeEcoSnapTestComment, snapNs.Comment)
+	assert.Equal(t, nvmeEcoComment, snapNs.Comment)
 	assert.Zero(t, b.cloneCalls)
 }
 
@@ -316,11 +313,11 @@ func TestNVMeEconomy_CreateSnapshot_Errors(t *testing.T) {
 	} {
 		t.Run(method, func(t *testing.T) {
 			b, _, driver := newNVMeEcoSnapTestDriver(t)
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
+			b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, nvmeEcoComment)
 			b.errs[method] = errors.New("injected error")
 
-			snapshot, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-				nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol))
+			snapshot, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+				nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume))
 
 			assert.ErrorContains(t, err, "injected error")
 			assert.Nil(t, snapshot)
@@ -329,27 +326,27 @@ func TestNVMeEconomy_CreateSnapshot_Errors(t *testing.T) {
 
 	t.Run("volume not found", func(t *testing.T) {
 		_, _, driver := newNVMeEcoSnapTestDriver(t)
-		_, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-			nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol))
+		_, err := driver.CreateSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+			nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume))
 		assert.ErrorContains(t, err, "does not exist")
 	})
 }
 
 func TestNVMeEconomy_GetSnapshot(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnapTestSnap)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
+	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnap)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
 
 	snapshot, err := driver.GetSnapshot(ctx, snapConfig, volConfig)
 	assert.NoError(t, err, "a missing snapshot is not an error")
 	assert.Nil(t, snapshot)
 
-	snapNs := b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	snapNs := b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 	snapshot, err = driver.GetSnapshot(ctx, snapConfig, volConfig)
 	require.NoError(t, err)
 	assert.Equal(t, snapConfig, snapshot.Config)
-	assert.Equal(t, int64(nvmeEcoSnapTestSize), snapshot.SizeBytes)
+	assert.Equal(t, int64(nvmeEcoSize), snapshot.SizeBytes)
 
 	snapNs.Size = "invalid"
 	_, err = driver.GetSnapshot(ctx, snapConfig, volConfig)
@@ -362,20 +359,20 @@ func TestNVMeEconomy_GetSnapshot(t *testing.T) {
 
 func TestNVMeEconomy_GetSnapshots(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 
 	_, err := driver.GetSnapshots(ctx, volConfig)
 	assert.True(t, errors.IsNotFoundError(err), "expected NotFoundError, got %v", err)
 
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
 	snapshots, err := driver.GetSnapshots(ctx, volConfig)
 	assert.NoError(t, err)
 	assert.Empty(t, snapshots)
 
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol+"_snapshot_a", "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol+"_snapshot_b", "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2+"_snapshot_c", "other", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol+"0_snapshot_d", "other", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume+"_snapshot_a", "v1", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume+"_snapshot_b", "v1", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume2+"_snapshot_c", "other", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume+"0_snapshot_d", "other", nvmeEcoSize, "")
 
 	snapshots, err = driver.GetSnapshots(ctx, volConfig)
 	require.NoError(t, err)
@@ -396,33 +393,33 @@ func TestNVMeEconomy_RestoreSnapshot(t *testing.T) {
 		luks         string
 		expectedSize uint64
 	}{
-		{"same size", nvmeEcoSnapTestSize, "1073741824", "", nvmeEcoSnapTestSize},
-		{"no configured size", nvmeEcoSnapTestSize, "", "", nvmeEcoSnapTestSize},
-		{"volume resized since snapshot", 2 * nvmeEcoSnapTestSize, "2147483648", "", 2 * nvmeEcoSnapTestSize},
-		{"earlier restore failed before growing", nvmeEcoSnapTestSize, "2147483648", "", 2 * nvmeEcoSnapTestSize},
+		{"same size", nvmeEcoSize, "1073741824", "", nvmeEcoSize},
+		{"no configured size", nvmeEcoSize, "", "", nvmeEcoSize},
+		{"volume resized since snapshot", 2 * nvmeEcoSize, "2147483648", "", 2 * nvmeEcoSize},
+		{"earlier restore failed before growing", nvmeEcoSize, "2147483648", "", 2 * nvmeEcoSize},
 		{
-			"LUKS volume resized since snapshot", 2*nvmeEcoSnapTestSize + luks.MetadataSize, "2147483648", "true",
-			2*nvmeEcoSnapTestSize + luks.MetadataSize,
+			"LUKS volume resized since snapshot", 2*nvmeEcoSize + luks.MetadataSize, "2147483648", "true",
+			2*nvmeEcoSize + luks.MetadataSize,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			b, _, driver := newNVMeEcoSnapTestDriver(t)
-			vol := b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v2", test.currentSize, nvmeEcoSnapTestComment)
-			snap := b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
-			other := b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2, "other", nvmeEcoSnapTestSize, "")
+			vol := b.add(nvmeEcoBucket, nvmeEcoVolume, "v2", test.currentSize, nvmeEcoComment)
+			snap := b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
+			other := b.add(nvmeEcoBucket, nvmeEcoVolume2, "other", nvmeEcoSize, "")
 			volUUID, snapBefore, otherBefore := vol.UUID, *snap, *other
-			volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+			volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 			volConfig.Size, volConfig.LUKSEncryption = test.configSize, test.luks
 
-			err := driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap), volConfig)
+			err := driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap), volConfig)
 
 			require.NoError(t, err)
-			restored := b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)]
+			restored := b.namespaces[createNamespacePath(nvmeEcoBucket, nvmeEcoVolume)]
 			require.NotNil(t, restored)
 			assert.Equal(t, "v1", restored.data)
 			assert.Equal(t, volUUID, restored.UUID, "a restore must keep the namespace UUID")
-			assert.Equal(t, nvmeEcoSnapTestComment, restored.Comment)
+			assert.Equal(t, nvmeEcoComment, restored.Comment)
 			assert.Equal(t, strconv.FormatUint(test.expectedSize, 10), restored.Size)
 			assert.Equal(t, snapBefore, *snap, "a restore must keep the snapshot")
 			assert.Equal(t, otherBefore, *other, "a restore must not touch other volumes in the Flexvol")
@@ -433,28 +430,28 @@ func TestNVMeEconomy_RestoreSnapshot(t *testing.T) {
 
 func TestNVMeEconomy_RestoreSnapshot_RetryRecoversComment(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	vol := b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v2", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+	vol := b.add(nvmeEcoBucket, nvmeEcoVolume, "v2", nvmeEcoSize, nvmeEcoComment)
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, nvmeEcoComment)
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 
 	b.errs["NVMeNamespaceSetComment"] = errors.New("injected error")
-	assert.Error(t, driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap), volConfig))
+	assert.Error(t, driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap), volConfig))
 	assert.Empty(t, vol.Comment)
 	delete(b.errs, "NVMeNamespaceSetComment")
 
-	assert.NoError(t, driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap), volConfig))
-	assert.Equal(t, nvmeEcoSnapTestComment, vol.Comment)
+	assert.NoError(t, driver.RestoreSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap), volConfig))
+	assert.Equal(t, nvmeEcoComment, vol.Comment)
 }
 
 func TestNVMeEconomy_RestoreSnapshot_Errors(t *testing.T) {
 	setup := func(t *testing.T) (*nvmeEcoSnapBackend, *NVMeEconomyStorageDriver, *storage.VolumeConfig) {
 		b, _, driver := newNVMeEcoSnapTestDriver(t)
-		b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v2", 2*nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-		b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
-		return b, driver, nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+		b.add(nvmeEcoBucket, nvmeEcoVolume, "v2", 2*nvmeEcoSize, nvmeEcoComment)
+		b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
+		return b, driver, nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 	}
-	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnapTestSnap)
-	volPath := createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnap)
+	volPath := createNamespacePath(nvmeEcoBucket, nvmeEcoVolume)
 
 	for _, method := range []string{
 		"NVMeNamespaceList", "NVMeNamespaceRestoreFromClone", "NVMeNamespaceGetByName", "NVMeNamespaceSetComment",
@@ -479,7 +476,7 @@ func TestNVMeEconomy_RestoreSnapshot_Errors(t *testing.T) {
 
 	t.Run("snapshot not found", func(t *testing.T) {
 		b, driver, volConfig := setup(t)
-		delete(b.namespaces, createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs))
+		delete(b.namespaces, createNamespacePath(nvmeEcoBucket, nvmeEcoSnapNs))
 		err := driver.RestoreSnapshot(ctx, snapConfig, volConfig)
 		assert.True(t, errors.IsNotFoundError(err), "expected NotFoundError, got %v", err)
 		assert.Equal(t, "v2", b.namespaces[volPath].data)
@@ -495,14 +492,14 @@ func TestNVMeEconomy_RestoreSnapshot_Errors(t *testing.T) {
 
 func TestNVMeEconomy_DeleteSnapshot(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnapTestSnap)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2, "other", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
+	snapConfig := nvmeEcoSnapConfig(nvmeEcoSnap)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume2, "other", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 	remaining := []string{
-		createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol),
-		createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2),
+		createNamespacePath(nvmeEcoBucket, nvmeEcoVolume),
+		createNamespacePath(nvmeEcoBucket, nvmeEcoVolume2),
 	}
 
 	b.errs["NVMeNamespaceDelete"] = errors.New("injected error")
@@ -512,7 +509,7 @@ func TestNVMeEconomy_DeleteSnapshot(t *testing.T) {
 
 	assert.NoError(t, driver.DeleteSnapshot(ctx, snapConfig, volConfig))
 	assert.ElementsMatch(t, remaining, b.names(), "only the snapshot may be deleted")
-	assert.Equal(t, nvmeEcoSnapFlexvolSize(2), b.flexvolSizes[nvmeEcoSnapTestBucket])
+	assert.Equal(t, nvmeEcoSnapFlexvolSize(2), b.flexvolSizes[nvmeEcoBucket])
 
 	err := driver.DeleteSnapshot(ctx, snapConfig, volConfig)
 	assert.True(t, errors.IsNotFoundError(err), "expected NotFoundError, got %v", err)
@@ -521,47 +518,32 @@ func TestNVMeEconomy_DeleteSnapshot(t *testing.T) {
 
 func TestNVMeEconomy_DeleteSnapshot_ResizeFailureIsNotFatal(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 	b.errs["VolumeSetSize"] = errors.New("injected error")
 
-	assert.NoError(t, driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)))
+	assert.NoError(t, driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)))
 	assert.Len(t, b.namespaces, 1)
 }
 
 func TestNVMeEconomy_DeleteSnapshot_KeepsFlexvolThatLooksEmpty(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 
 	// The mock does not expect VolumeDestroy, so destroying the Flexvol would fail the test.
-	assert.NoError(t, driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap),
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)))
+	assert.NoError(t, driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)))
 	assert.Empty(t, b.namespaces)
-}
-
-func TestNVMeEconomy_DeleteAllSnapshots(t *testing.T) {
-	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol+"_snapshot_a", "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol+"_snapshot_b", "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2+"_snapshot_c", "other", nvmeEcoSnapTestSize, "")
-
-	assert.NoError(t, driver.deleteAllSnapshots(ctx, volConfig))
-	assert.ElementsMatch(t, []string{
-		createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol),
-		createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2+"_snapshot_c"),
-	}, b.names())
 }
 
 // TestNVMeEconomy_SimilarVolumeNames checks that volumes whose names differ only in '-' and '_' don't share snapshots.
 func TestNVMeEconomy_SimilarVolumeNames(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, "a-b", "dash", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, "a_b", "underscore", nvmeEcoSnapTestSize, "")
-	dash := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, "a-b")
-	underscore := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, "a_b")
+	b.add(nvmeEcoBucket, "a-b", "dash", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, "a_b", "underscore", nvmeEcoSize, "")
+	dash := nvmeEcoSnapVolConfig(nvmeEcoBucket, "a-b")
+	underscore := nvmeEcoSnapVolConfig(nvmeEcoBucket, "a_b")
 	dashSnap, underscoreSnap := nvmeEcoSnapConfig("snap-1"), nvmeEcoSnapConfig("snap-1")
 	dashSnap.VolumeInternalName, underscoreSnap.VolumeInternalName = "a-b", "a_b"
 
@@ -577,7 +559,7 @@ func TestNVMeEconomy_SimilarVolumeNames(t *testing.T) {
 
 	_, err = driver.CreateSnapshot(ctx, underscoreSnap, underscore)
 	require.NoError(t, err)
-	assert.Equal(t, "underscore", b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, "a_b_snapshot_snap_1")].data)
+	assert.Equal(t, "underscore", b.namespaces[createNamespacePath(nvmeEcoBucket, "a_b_snapshot_snap_1")].data)
 
 	assert.NoError(t, driver.deleteAllSnapshots(ctx, underscore))
 	snapshots, err = driver.GetSnapshots(ctx, dash)
@@ -592,9 +574,9 @@ func TestNVMeEconomy_ReservedVolumeNames(t *testing.T) {
 	pool := driver.physicalPools["pool1"]
 
 	for _, reserved := range []string{"test_db_snapshot_1", "test_db_snapshot"} {
-		volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, reserved)
+		volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, reserved)
 		assert.ErrorContains(t, driver.Create(ctx, volConfig, pool, make(map[string]sa.Request)), "reserved for snapshots")
-		assert.ErrorContains(t, driver.Import(ctx, volConfig, nvmeEcoSnapTestBucket+"/"+reserved),
+		assert.ErrorContains(t, driver.Import(ctx, volConfig, nvmeEcoBucket+"/"+reserved),
 			"reserved for snapshots")
 	}
 	assert.Empty(t, b.namespaces)
@@ -604,7 +586,7 @@ func nvmeEcoSnapCloneConfig(snapshot string) *storage.VolumeConfig {
 	return &storage.VolumeConfig{
 		Name:                        "clone-1",
 		InternalName:                "test_clone_1",
-		CloneSourceVolumeInternal:   nvmeEcoSnapTestVol,
+		CloneSourceVolumeInternal:   nvmeEcoVolume,
 		CloneSourceSnapshotInternal: snapshot,
 		LUKSEncryption:              "false",
 		AccessInfo: models.VolumeAccessInfo{NVMeAccessInfo: models.NVMeAccessInfo{
@@ -622,31 +604,31 @@ func TestNVMeEconomy_CreateClone(t *testing.T) {
 		expectedData string
 	}{
 		{"from volume", "", "v2"},
-		{"from snapshot", nvmeEcoSnapTestSnap, "v1"},
+		{"from snapshot", nvmeEcoSnap, "v1"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			b, _, driver := newNVMeEcoSnapTestDriver(t)
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v2", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
+			b.add(nvmeEcoBucket, nvmeEcoVolume, "v2", nvmeEcoSize, nvmeEcoComment)
+			b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, nvmeEcoComment)
 			cloneConfig := nvmeEcoSnapCloneConfig(test.snapshot)
 
-			err := driver.CreateClone(ctx, nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol), cloneConfig, nil)
+			err := driver.CreateClone(ctx, nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume), cloneConfig, nil)
 
 			require.NoError(t, err)
-			clonePath := createNamespacePath(nvmeEcoSnapTestBucket, "test_clone_1")
+			clonePath := createNamespacePath(nvmeEcoBucket, "test_clone_1")
 			clone := b.namespaces[clonePath]
 			require.NotNil(t, clone, "the clone must be in the Flexvol of its source")
 			assert.Equal(t, test.expectedData, clone.data)
-			assert.Equal(t, nvmeEcoSnapTestComment, clone.Comment)
+			assert.Equal(t, nvmeEcoComment, clone.Comment)
 			assert.Equal(t, clonePath, cloneConfig.InternalID)
 			assert.Equal(t, clone.UUID, cloneConfig.AccessInfo.NVMeNamespaceUUID)
 			assert.Empty(t, cloneConfig.AccessInfo.NVMeSubsystemNQN, "the clone must not point at the source's subsystem")
 			assert.Empty(t, cloneConfig.AccessInfo.NVMeSubsystemUUID)
 			assert.Empty(t, cloneConfig.BackendVolumeID, "the shared Flexvol must not be recorded as the clone's own")
-			assert.Equal(t, strconv.FormatUint(nvmeEcoSnapTestSize, 10), cloneConfig.Size)
-			assert.NotEqual(t, b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)].UUID, clone.UUID)
-			assert.Equal(t, nvmeEcoSnapFlexvolSize(3), b.flexvolSizes[nvmeEcoSnapTestBucket])
+			assert.Equal(t, strconv.FormatUint(nvmeEcoSize, 10), cloneConfig.Size)
+			assert.NotEqual(t, b.namespaces[createNamespacePath(nvmeEcoBucket, nvmeEcoVolume)].UUID, clone.UUID)
+			assert.Equal(t, nvmeEcoSnapFlexvolSize(3), b.flexvolSizes[nvmeEcoBucket])
 		})
 	}
 }
@@ -664,33 +646,33 @@ func TestNVMeEconomy_CreateClone_Comment(t *testing.T) {
 		{
 			"driver context differs", luksComment, "", "true",
 			`{"nsAttribute":{"LUKS":"true","com.netapp.ndvp.fstype":"xfs","driverContext":"csi"}}`,
-			nvmeEcoSnapTestSize - luks.MetadataSize,
+			nvmeEcoSize - luks.MetadataSize,
 		},
 		{
 			"LUKS only in comment", luksComment, "", "",
 			`{"nsAttribute":{"LUKS":"true","com.netapp.ndvp.fstype":"xfs","driverContext":"csi"}}`,
-			nvmeEcoSnapTestSize - luks.MetadataSize,
+			nvmeEcoSize - luks.MetadataSize,
 		},
 		{
 			"no comment", "", "ext4", "false",
 			`{"nsAttribute":{"LUKS":"false","com.netapp.ndvp.fstype":"ext4","driverContext":"csi"}}`,
-			nvmeEcoSnapTestSize,
+			nvmeEcoSize,
 		},
 		{
 			"unreadable comment", "imported", "ext4", "false",
 			`{"nsAttribute":{"LUKS":"false","com.netapp.ndvp.fstype":"ext4","driverContext":"csi"}}`,
-			nvmeEcoSnapTestSize,
+			nvmeEcoSize,
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			b, _, driver := newNVMeEcoSnapTestDriver(t)
 			b.copyComment = true
-			b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, test.sourceComment)
+			b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, test.sourceComment)
 			cloneConfig := nvmeEcoSnapCloneConfig("")
 			cloneConfig.FileSystem, cloneConfig.LUKSEncryption = test.fileSystem, test.luks
 
-			err := driver.CreateClone(ctx, nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol), cloneConfig, nil)
+			err := driver.CreateClone(ctx, nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume), cloneConfig, nil)
 
 			require.NoError(t, err)
 			assert.Equal(t, test.expected, b.namespaces[cloneConfig.InternalID].Comment)
@@ -701,8 +683,8 @@ func TestNVMeEconomy_CreateClone_Comment(t *testing.T) {
 
 func TestNVMeEconomy_CreateClone_AlreadyExists(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, nvmeEcoComment)
 
 	// The first attempt creates the clone but fails to finish it.
 	b.errs["VolumeSetSize"] = errors.New("injected error")
@@ -713,23 +695,23 @@ func TestNVMeEconomy_CreateClone_AlreadyExists(t *testing.T) {
 	err := driver.CreateClone(ctx, volConfig, cloneConfig, nil)
 
 	assert.True(t, drivers.IsVolumeExistsError(err), "expected VolumeExistsError, got %v", err)
-	clone := b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket, "test_clone_1")]
+	clone := b.namespaces[createNamespacePath(nvmeEcoBucket, "test_clone_1")]
 	assert.Equal(t, clone.UUID, cloneConfig.AccessInfo.NVMeNamespaceUUID)
 	assert.Equal(t, clone.Name, cloneConfig.InternalID)
-	assert.Equal(t, nvmeEcoSnapFlexvolSize(2), b.flexvolSizes[nvmeEcoSnapTestBucket])
+	assert.Equal(t, nvmeEcoSnapFlexvolSize(2), b.flexvolSizes[nvmeEcoBucket])
 	assert.Equal(t, 1, b.cloneCalls)
 }
 
 func TestNVMeEconomy_CreateClone_Errors(t *testing.T) {
 	setup := func(t *testing.T) (*nvmeEcoSnapBackend, *NVMeEconomyStorageDriver, *storage.VolumeConfig) {
 		b, _, driver := newNVMeEcoSnapTestDriver(t)
-		b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
-		return b, driver, nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+		b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
+		return b, driver, nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 	}
 
 	t.Run("name in use in another Flexvol", func(t *testing.T) {
 		b, driver, volConfig := setup(t)
-		b.add(nvmeEcoSnapTestBucket2, "test_clone_1", "other", nvmeEcoSnapTestSize, "")
+		b.add(nvmeEcoBucket2, "test_clone_1", "other", nvmeEcoSize, "")
 		err := driver.CreateClone(ctx, volConfig, nvmeEcoSnapCloneConfig(""), nil)
 		assert.ErrorContains(t, err, "already exists in Flexvol")
 		assert.False(t, drivers.IsVolumeExistsError(err), "a different volume must not be reported as the clone")
@@ -737,7 +719,7 @@ func TestNVMeEconomy_CreateClone_Errors(t *testing.T) {
 
 	t.Run("snapshot not found", func(t *testing.T) {
 		_, driver, volConfig := setup(t)
-		err := driver.CreateClone(ctx, volConfig, nvmeEcoSnapCloneConfig(nvmeEcoSnapTestSnap), nil)
+		err := driver.CreateClone(ctx, volConfig, nvmeEcoSnapCloneConfig(nvmeEcoSnap), nil)
 		assert.True(t, errors.IsNotFoundError(err), "expected NotFoundError, got %v", err)
 	})
 
@@ -784,8 +766,8 @@ func TestNVMeEconomy_CreateClone_Errors(t *testing.T) {
 // checks that nothing is lost and that the Flexvol ends up sized for what is left.
 func TestNVMeEconomy_ConcurrentSnapshotsAndClones(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, nvmeEcoSnapTestComment)
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, nvmeEcoComment)
 
 	const workers = 10
 	var wg sync.WaitGroup
@@ -804,19 +786,19 @@ func TestNVMeEconomy_ConcurrentSnapshotsAndClones(t *testing.T) {
 	wg.Wait()
 
 	assert.Len(t, b.namespaces, 1+workers)
-	assert.Equal(t, nvmeEcoSnapFlexvolSize((1 + workers)), b.flexvolSizes[nvmeEcoSnapTestBucket])
+	assert.Equal(t, nvmeEcoSnapFlexvolSize((1 + workers)), b.flexvolSizes[nvmeEcoBucket])
 }
 
 // TestNVMeEconomy_ConcurrentDeleteSnapshot checks that a snapshot deleted while another delete waits for the Flexvol
 // lock is reported as not found, not as a failure.
 func TestNVMeEconomy_ConcurrentDeleteSnapshot(t *testing.T) {
 	b, _, driver := newNVMeEcoSnapTestDriver(t)
-	volConfig := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "v1", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestSnapNs, "v1", nvmeEcoSnapTestSize, "")
+	volConfig := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "v1", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoSnapNs, "v1", nvmeEcoSize, "")
 
 	results := make([]error, 2)
-	lock := driver.lockFlexvol(nvmeEcoSnapTestBucket)
+	lock := driver.lockFlexvol(nvmeEcoBucket)
 	var lookups, wg sync.WaitGroup
 	lookups.Add(len(results))
 	var lookupCount int
@@ -831,7 +813,7 @@ func TestNVMeEconomy_ConcurrentDeleteSnapshot(t *testing.T) {
 	}
 	for i := range results {
 		wg.Go(func() {
-			results[i] = driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnapTestSnap), volConfig)
+			results[i] = driver.DeleteSnapshot(ctx, nvmeEcoSnapConfig(nvmeEcoSnap), volConfig)
 		})
 	}
 	lookups.Wait()
@@ -856,13 +838,13 @@ func TestNVMeEconomy_GroupSnapshot(t *testing.T) {
 	const created = "2026-12-28T00:00:00Z"
 
 	b, mockAPI, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "one", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2, "two", nvmeEcoSnapTestSize, "")
-	b.add(nvmeEcoSnapTestBucket2, "test_pvc_3", "three", nvmeEcoSnapTestSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "one", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket, nvmeEcoVolume2, "two", nvmeEcoSize, "")
+	b.add(nvmeEcoBucket2, "test_pvc_3", "three", nvmeEcoSize, "")
 	volConfigs := []*storage.VolumeConfig{
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol),
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2),
-		nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket2, "test_pvc_3"),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume2),
+		nvmeEcoSnapVolConfig(nvmeEcoBucket2, "test_pvc_3"),
 	}
 	config := &storage.GroupSnapshotConfig{Name: groupName}
 
@@ -870,14 +852,14 @@ func TestNVMeEconomy_GroupSnapshot(t *testing.T) {
 	target, err := driver.GetGroupSnapshotTarget(ctx, volConfigs)
 	require.NoError(t, err)
 	assert.Len(t, target.GetVolumes(), 2, "the target must hold each Flexvol once")
-	assert.Len(t, target.GetVolumes()[nvmeEcoSnapTestBucket], 2)
+	assert.Len(t, target.GetVolumes()[nvmeEcoBucket], 2)
 
 	mockAPI.EXPECT().ConsistencyGroupSnapshot(gomock.Any(), snapName, gomock.InAnyOrder(
-		[]string{nvmeEcoSnapTestBucket, nvmeEcoSnapTestBucket2})).Return(nil)
+		[]string{nvmeEcoBucket, nvmeEcoBucket2})).Return(nil)
 	require.NoError(t, driver.CreateGroupSnapshot(ctx, config, target))
 
 	// Each Flexvol snapshot is read once and always deleted once its namespaces are cloned out.
-	for _, bucket := range []string{nvmeEcoSnapTestBucket, nvmeEcoSnapTestBucket2} {
+	for _, bucket := range []string{nvmeEcoBucket, nvmeEcoBucket2} {
 		mockAPI.EXPECT().VolumeSnapshotInfo(gomock.Any(), snapName, bucket).Return(
 			api.Snapshot{Name: snapName, CreateTime: created}, nil)
 		mockAPI.EXPECT().VolumeSnapshotDeleteWithRetry(gomock.Any(), snapName, bucket, gomock.Any(), gomock.Any()).
@@ -896,8 +878,8 @@ func TestNVMeEconomy_GroupSnapshot(t *testing.T) {
 		assert.NoError(t, getErr)
 		assert.NotNil(t, found)
 	}
-	snapNs := b.namespaces[createNamespacePath(nvmeEcoSnapTestBucket,
-		driver.getSnapshotNamespaceName(nvmeEcoSnapTestVol, snapName))]
+	snapNs := b.namespaces[createNamespacePath(nvmeEcoBucket,
+		driver.getSnapshotNamespaceName(nvmeEcoVolume, snapName))]
 	require.NotNil(t, snapNs)
 	assert.Equal(t, "frozen one", snapNs.data, "the clone must come from the Flexvol snapshot, not the live namespace")
 
@@ -910,19 +892,19 @@ func TestNVMeEconomy_ProcessGroupSnapshot_Errors(t *testing.T) {
 	config := &storage.GroupSnapshotConfig{Name: "groupsnapshot-fd0ea6a3-4e4c-4d7b-9d4e-1e2c5a0a5c6a"}
 
 	b, mockAPI, driver := newNVMeEcoSnapTestDriver(t)
-	b.add(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol, "one", nvmeEcoSnapTestSize, "")
-	invalid := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol2)
+	b.add(nvmeEcoBucket, nvmeEcoVolume, "one", nvmeEcoSize, "")
+	invalid := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume2)
 	invalid.InternalID = "invalid"
-	missing := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, "test_pvc_missing")
-	noSnapshot := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket2, "test_pvc_3")
-	good := nvmeEcoSnapVolConfig(nvmeEcoSnapTestBucket, nvmeEcoSnapTestVol)
+	missing := nvmeEcoSnapVolConfig(nvmeEcoBucket, "test_pvc_missing")
+	noSnapshot := nvmeEcoSnapVolConfig(nvmeEcoBucket2, "test_pvc_3")
+	good := nvmeEcoSnapVolConfig(nvmeEcoBucket, nvmeEcoVolume)
 
-	mockAPI.EXPECT().VolumeSnapshotInfo(gomock.Any(), gomock.Any(), nvmeEcoSnapTestBucket).Return(
+	mockAPI.EXPECT().VolumeSnapshotInfo(gomock.Any(), gomock.Any(), nvmeEcoBucket).Return(
 		api.Snapshot{Name: "snap"}, nil)
-	mockAPI.EXPECT().VolumeSnapshotInfo(gomock.Any(), gomock.Any(), nvmeEcoSnapTestBucket2).Return(
+	mockAPI.EXPECT().VolumeSnapshotInfo(gomock.Any(), gomock.Any(), nvmeEcoBucket2).Return(
 		api.Snapshot{}, errors.New("no bucket snapshot"))
 	mockAPI.EXPECT().VolumeSnapshotDeleteWithRetry(
-		gomock.Any(), "snap", nvmeEcoSnapTestBucket, gomock.Any(), gomock.Any()).Return(errors.New("snapshot busy"))
+		gomock.Any(), "snap", nvmeEcoBucket, gomock.Any(), gomock.Any()).Return(errors.New("snapshot busy"))
 
 	snapshots, err := driver.ProcessGroupSnapshot(ctx, config,
 		[]*storage.VolumeConfig{invalid, missing, noSnapshot, good})
