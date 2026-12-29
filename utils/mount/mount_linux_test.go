@@ -196,6 +196,44 @@ func TestLinuxClient_IsMounted(t *testing.T) {
 			assertError:    assert.NoError,
 			expectedResult: true,
 		},
+		"root marked as deleted, source device not specified": {
+			mountPoint:   defaultMountPoint,
+			sourceDevice: "",
+			mountOptions: "",
+			getOSClient: func(controller *gomock.Controller) oswrapper.OS {
+				mockOsClient := mock_oswrapper.NewMockOS(controller)
+				mockOsClient.EXPECT().ReadFile(selfMountInfoPath).Return(newMountInfoEntry().
+					withRoot("/nvme1n10//deleted").withMountPoint(defaultMountPoint).withMountSource("udev").
+					bytes(), nil).Times(2)
+				return mockOsClient
+			},
+			getFilePathClient: func(controller *gomock.Controller) filepathwrapper.FilePath {
+				mockFilePathClient := mock_filepathwrapper.NewMockFilePath(controller)
+				mockFilePathClient.EXPECT().EvalSymlinks("").Return("", nil)
+				return mockFilePathClient
+			},
+			assertError:    assert.NoError,
+			expectedResult: true,
+		},
+		"root marked as deleted, source device specified": {
+			mountPoint:   defaultMountPoint,
+			sourceDevice: defaultSourceDevice,
+			mountOptions: "",
+			getOSClient: func(controller *gomock.Controller) oswrapper.OS {
+				mockOsClient := mock_oswrapper.NewMockOS(controller)
+				mockOsClient.EXPECT().ReadFile(selfMountInfoPath).Return(newMountInfoEntry().
+					withRoot("/mnt1//deleted").withMountPoint(defaultMountPoint).withMountSource(defaultSourceDevice).
+					bytes(), nil).Times(4)
+				return mockOsClient
+			},
+			getFilePathClient: func(controller *gomock.Controller) filepathwrapper.FilePath {
+				mockFilePathClient := mock_filepathwrapper.NewMockFilePath(controller)
+				mockFilePathClient.EXPECT().EvalSymlinks(defaultSourceDevice).Return(defaultDevicePath, nil)
+				return mockFilePathClient
+			},
+			assertError:    assert.NoError,
+			expectedResult: false,
+		},
 		"mount point present, source device mismatch": {
 			mountPoint:   defaultMountPoint,
 			sourceDevice: "/dev/boo",
