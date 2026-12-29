@@ -104,7 +104,15 @@ func GetStorageDriver(
 	case config.OntapNASQtreeStorageDriverName:
 		storageDriver = &NASQtreeStorageDriver{API: API, AWSAPI: AWSAPI, Config: *ontapConfig}
 	case config.OntapSANEconomyStorageDriverName:
-		storageDriver = &SANEconomyStorageDriver{API: API, AWSAPI: AWSAPI, Config: *ontapConfig}
+		if driverProtocol == sa.NVMe {
+			if API.IsSANOptimized() && API.IsDisaggregated() {
+				return nil, fmt.Errorf("driver %s with SAN protocol %s is not supported on ASA r2",
+					ontapConfig.StorageDriverName, driverProtocol)
+			}
+			storageDriver = &NVMeEconomyStorageDriver{API: API, AWSAPI: AWSAPI, Config: *ontapConfig}
+		} else {
+			storageDriver = &SANEconomyStorageDriver{API: API, AWSAPI: AWSAPI, Config: *ontapConfig}
+		}
 
 	// ontap-san uses additional system details to choose the needed driver
 	case config.OntapSANStorageDriverName:
@@ -200,7 +208,11 @@ func getEmptyStorageDriver(driverName, driverProtocol string) (storage.Driver, e
 			storageDriver = &NVMeStorageDriver{}
 		}
 	case config.OntapSANEconomyStorageDriverName:
-		storageDriver = &SANEconomyStorageDriver{}
+		if driverProtocol == sa.NVMe {
+			storageDriver = &NVMeEconomyStorageDriver{}
+		} else {
+			storageDriver = &SANEconomyStorageDriver{}
+		}
 	default:
 		return nil, fmt.Errorf("unknown storage driver: %v", driverName)
 	}
@@ -216,10 +228,15 @@ func GetDriverProtocol(driverName, configJSON string) (string, error) {
 		return "", fmt.Errorf("failed to get config values: %v", err)
 	}
 
-	if driverName == config.OntapSANStorageDriverName {
+	if driverName == config.OntapSANStorageDriverName || driverName == config.OntapSANEconomyStorageDriverName {
 		SANType := strings.ToLower(cfg.SANType)
 		switch SANType {
-		case sa.ISCSI, sa.NVMe, sa.FCP:
+		case sa.ISCSI, sa.NVMe:
+			return SANType, nil
+		case sa.FCP:
+			if driverName == config.OntapSANEconomyStorageDriverName {
+				return "", fmt.Errorf("SAN protocol %s is not supported by driver %s", SANType, driverName)
+			}
 			return SANType, nil
 		case "":
 			// Old iSCSI backends will have no value for SANType

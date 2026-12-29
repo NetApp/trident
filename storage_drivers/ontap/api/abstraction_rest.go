@@ -3666,17 +3666,19 @@ func (d OntapAPIREST) NVMeNamespaceList(ctx context.Context, pattern string) (NV
 		return nil, err
 	}
 
+	// An empty list means that a FlexVol may be deleted, so a missing payload must not look like one.
+	if nsResponse == nil || nsResponse.Payload == nil {
+		return nil, fmt.Errorf("unexpected response when listing namespaces for pattern %s", pattern)
+	}
+
 	namespaces := NVMeNamespaces{}
 
-	if nsResponse.Payload != nil {
-		payload := *nsResponse.Payload
-		for _, ns := range payload.NvmeNamespaceResponseInlineRecords {
-			nsInfo, err := namespaceInfoFromRestAttrsHelper(ns)
-			if err != nil {
-				return nil, err
-			}
-			namespaces = append(namespaces, nsInfo)
+	for _, ns := range nsResponse.Payload.NvmeNamespaceResponseInlineRecords {
+		nsInfo, err := namespaceInfoFromRestAttrsHelper(ns)
+		if err != nil {
+			return nil, err
 		}
+		namespaces = append(namespaces, nsInfo)
 	}
 
 	return namespaces, nil
