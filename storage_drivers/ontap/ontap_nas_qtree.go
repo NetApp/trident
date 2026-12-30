@@ -58,6 +58,10 @@ const (
 	resizeTask                              = "resize"
 )
 
+// nasQtreeFlexvolLocks is shared by all backends, because two backends on one SVM that have the same storage
+// prefix place qtrees in the same FlexVols.
+var nasQtreeFlexvolLocks = locks.NewGCNamedMutex()
+
 // NASQtreeStorageDriver is for NFS and SMB storage provisioning of qtrees
 type NASQtreeStorageDriver struct {
 	initialized                      bool
@@ -193,7 +197,7 @@ func (d *NASQtreeStorageDriver) Initialize(
 
 	// Set up internal driver state
 	d.quotaResizeMap = newQuotaResizeMap()
-	d.flexvolLocks = locks.NewGCNamedMutex()
+	d.flexvolLocks = nasQtreeFlexvolLocks
 	d.flexvolNamePrefix = fmt.Sprintf("%s_qtree_pool_%s_", artifactPrefix, *d.Config.StoragePrefix)
 	d.flexvolNamePrefix = strings.Replace(d.flexvolNamePrefix, "-", "_", -1)  // ONTAP disallows hyphens
 	d.flexvolNamePrefix = strings.Replace(d.flexvolNamePrefix, "__", "_", -1) // Remove any double underscores
@@ -1678,33 +1682,33 @@ func (d *NASQtreeStorageDriver) ensureFlexvolForQtree(
 	}
 
 	// Nothing found, so create a suitable Flexvol
-	flexvolName, err := d.createFlexvolForQtree(
-		ctx, aggregate, spaceReserve, snapshotPolicy, tieringPolicy, enableSnapshotDir, enableEncryption,
-		snapshotReserve, exportPolicy)
+	// Lock the new FlexVol before it exists, so that no other request can place a qtree in it before this one does
+	lockedFlexvol = d.flexvolLocks.LockWithGuard(d.FlexvolNamePrefix() + crypto.RandomString(10))
+	err = d.createFlexvolForQtree(
+		ctx, lockedFlexvol.Name(), aggregate, spaceReserve, snapshotPolicy, tieringPolicy, enableSnapshotDir,
+		enableEncryption, snapshotReserve, exportPolicy)
 	if err != nil {
+		lockedFlexvol.Unlock()
 		d.flexvolCreationLock.Unlock()
 		return nil, fmt.Errorf("error creating Flexvol for qtree: %v", err)
 	}
 
-	// Release global lock BEFORE acquiring per-FlexVol lock to maintain proper lock hierarchy
+	// Release global lock and return with the per-FlexVol lock held
 	d.flexvolCreationLock.Unlock()
-
-	// Lock the newly created FlexVol before returning
-	return d.flexvolLocks.LockWithGuard(flexvolName), nil
+	return lockedFlexvol, nil
 }
 
 // createFlexvolForQtree creates a new Flexvol matching the specified attributes for
 // the purpose of containing qtrees supplied as container volumes by this driver.
 // Once this method returns, the Flexvol exists, is mounted, and has a default tree
-// quota.
+// quota. Callers must hold the FlexVol lock before calling this method.
 func (d *NASQtreeStorageDriver) createFlexvolForQtree(
-	ctx context.Context, aggregate, spaceReserve, snapshotPolicy, tieringPolicy string, enableSnapshotDir bool,
+	ctx context.Context, flexvol, aggregate, spaceReserve, snapshotPolicy, tieringPolicy string, enableSnapshotDir bool,
 	enableEncryption *bool, snapshotReserve, exportPolicy string,
-) (string, error) {
+) error {
 	var unixPermissions string
 	var securityStyle string
 
-	flexvol := d.FlexvolNamePrefix() + crypto.RandomString(10)
 	size := "1g"
 
 	if !d.Config.AutoExportPolicy {
@@ -1723,7 +1727,7 @@ func (d *NASQtreeStorageDriver) createFlexvolForQtree(
 
 	snapshotReserveInt, err := GetSnapshotReserve(snapshotPolicy, snapshotReserve)
 	if err != nil {
-		return "", fmt.Errorf("invalid value for snapshotReserve: %v", err)
+		return fmt.Errorf("invalid value for snapshotReserve: %v", err)
 	}
 
 	Logc(ctx).WithFields(LogFields{
@@ -1760,7 +1764,7 @@ func (d *NASQtreeStorageDriver) createFlexvolForQtree(
 		DPVolume:        false,
 	})
 	if err != nil {
-		return "", fmt.Errorf("error creating Flexvol: %v", err)
+		return fmt.Errorf("error creating Flexvol: %v", err)
 	}
 
 	// Disable '.snapshot' as needed
@@ -1768,7 +1772,7 @@ func (d *NASQtreeStorageDriver) createFlexvolForQtree(
 		err := d.API.VolumeModifySnapshotDirectoryAccess(ctx, flexvol, volumeUUID, false)
 		if err != nil {
 			d.cleanupFailedFlexvolCreate(ctx, flexvol)
-			return "", fmt.Errorf("error disabling snapshot directory access: %v", err)
+			return fmt.Errorf("error disabling snapshot directory access: %v", err)
 		}
 	}
 
@@ -1776,22 +1780,36 @@ func (d *NASQtreeStorageDriver) createFlexvolForQtree(
 	err = d.API.VolumeMount(ctx, flexvol, "/"+flexvol)
 	if err != nil {
 		d.cleanupFailedFlexvolCreate(ctx, flexvol)
-		return "", fmt.Errorf("error mounting Flexvol: %w", err)
+		return fmt.Errorf("error mounting Flexvol: %w", err)
 	}
 
 	// Create the default quota rule so we can use quota-resize for new qtrees
 	err = d.addDefaultQuotaForFlexvol(ctx, flexvol)
 	if err != nil {
 		d.cleanupFailedFlexvolCreate(ctx, flexvol)
-		return "", fmt.Errorf("error adding default quota to Flexvol: %v", err)
+		return fmt.Errorf("error adding default quota to Flexvol: %v", err)
 	}
 
-	return flexvol, nil
+	return nil
 }
 
+// cleanupFailedFlexvolCreate destroys a FlexVol whose creation could not be completed, unless it holds qtrees.
+// Callers must hold the FlexVol lock before calling this method.
 func (d *NASQtreeStorageDriver) cleanupFailedFlexvolCreate(ctx context.Context, flexvol string) {
 	cleanupCtx, cancel := newCleanupContext(ctx)
 	defer cancel()
+
+	qtreeCount, err := d.API.QtreeCount(cleanupCtx, flexvol)
+	if err != nil {
+		Logc(ctx).WithField("volume", flexvol).WithError(err).Error(
+			"Could not count qtrees in FlexVol after create failed, skipping cleanup.")
+		return
+	}
+	if qtreeCount > 0 {
+		Logc(ctx).WithFields(LogFields{"volume": flexvol, "qtrees": qtreeCount}).Warning(
+			"FlexVol has qtrees after create failed, skipping cleanup.")
+		return
+	}
 
 	if err := d.API.VolumeDestroy(cleanupCtx, flexvol, true, true); err != nil {
 		Logc(ctx).WithField("volume", flexvol).WithError(err).Error("Could not clean up FlexVol after create failed.")
