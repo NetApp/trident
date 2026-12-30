@@ -13415,6 +13415,99 @@ func TestOntapREST_NVMeNamespaceCreate_RequestBodyAndJob(t *testing.T) {
 	}
 }
 
+// TestOntapREST_NVMeNamespaceCloneCreate pins that NVMeNamespaceCloneCreate behaves as each row expects for: cloned
+// synchronously, cloned name mismatch, accepted job succeeded, accepted job failed, backend return error.
+func TestOntapREST_NVMeNamespaceCloneCreate(t *testing.T) {
+	clonedNamespace := func(name string) func(w http.ResponseWriter, r *http.Request) {
+		return mockJSONResponse(http.StatusCreated, models.NvmeNamespaceResponse{
+			NvmeNamespaceResponseInlineRecords: []*models.NvmeNamespace{{Name: new(name)}},
+			NumRecords:                         new(int64(1)),
+		})
+	}
+
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{"ClonedSynchronously", clonedNamespace("/vol/vol1/clone"), assert.NoError},
+		{"ClonedNameMismatch", clonedNamespace("other"), assert.Error},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var posted map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, "/api/storage/namespaces", r.URL.Path,
+						"NVMeNamespaceCloneCreate must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&posted), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/.snapshot/snap1/ns1")
+			test.assertErr(t, err, "NVMeNamespaceCloneCreate must fail exactly for the failing rows")
+			assert.Equal(t, "/vol/vol1/clone", posted["name"])
+			assert.Equal(t, map[string]any{"source": map[string]any{"name": "/vol/vol1/.snapshot/snap1/ns1"}},
+				posted["clone"], "the source must be given by name only")
+			assert.NotContains(t, posted, "space", "ONTAP rejects a size for a clone")
+			assert.NotContains(t, posted, "os_type", "ONTAP rejects an OS type for a clone")
+		})
+	}
+}
+
+// TestOntapREST_NVMeNamespaceRestoreFromClone pins that NVMeNamespaceRestoreFromClone behaves as each row expects
+// for: restored synchronously, accepted job succeeded, accepted job failed, backend return error.
+func TestOntapREST_NVMeNamespaceRestoreFromClone(t *testing.T) {
+	tests := []struct {
+		name         string
+		mockFunction func(w http.ResponseWriter, r *http.Request)
+		assertErr    assert.ErrorAssertionFunc
+	}{
+		{
+			"RestoredSynchronously",
+			mockJSONResponse(http.StatusOK, models.NvmeNamespaceJobLinkResponse{}),
+			assert.NoError,
+		},
+		{"AcceptedJobSucceeded", mockS3JobAccepted(mockJobResponse), assert.NoError},
+		{"AcceptedJobFailed", mockS3JobAccepted(mockJobResponseJobStateFailure), assert.Error},
+		{"BackendReturnError", mockRestError(http.StatusBadRequest), assert.Error},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var patched map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					assert.Equal(t, "/api/storage/namespaces/ns-uuid", r.URL.Path,
+						"NVMeNamespaceRestoreFromClone must call the expected endpoint")
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&patched), "the request body must be valid JSON")
+				}
+				test.mockFunction(w, r)
+			}))
+			defer server.Close()
+			rs := newRestClient(server.Listener.Addr().String(), server.Client())
+			require.NotNil(t, rs, "the test REST client must be created")
+
+			err := rs.NVMeNamespaceRestoreFromClone(ctx, "ns-uuid", "/vol/vol1/snap")
+			test.assertErr(t, err, "NVMeNamespaceRestoreFromClone must fail exactly for the failing rows")
+			assert.Equal(t, map[string]any{
+				"clone": map[string]any{"source": map[string]any{"name": "/vol/vol1/snap"}},
+			}, patched, "only the clone source may be sent")
+		})
+	}
+
+	t.Run("NoUUID", func(t *testing.T) {
+		rs := newRestClient("127.0.0.1:0", http.DefaultClient)
+		assert.Error(t, rs.NVMeNamespaceRestoreFromClone(ctx, "", "/vol/vol1/snap"))
+	})
+}
+
 // TestOntapREST_NetworkIPInterfacesList_FollowsNextLinks pins that NetworkIPInterfacesList behaves as each row
 // expects for: multiple pages, next page without count, next page failed, backend return error.
 func TestOntapREST_NetworkIPInterfacesList_FollowsNextLinks(t *testing.T) {

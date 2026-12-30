@@ -36,6 +36,11 @@ func TestGetDriverProtocol(t *testing.T) {
 		{"SANType as FCP", config.OntapSANStorageDriverName, `{"SANType": "fcp"}`, sa.FCP, false, ""},
 		{"Empty SANType", config.OntapSANStorageDriverName, `{}`, sa.ISCSI, false, ""},
 		{"Invalid SANType", config.OntapSANStorageDriverName, `{"SANType": "invalid"}`, "", true, "unsupported SAN protocol"},
+		{"Economy SANType as NVMe", config.OntapSANEconomyStorageDriverName, `{"SANType": "NVMe"}`, sa.NVMe, false, ""},
+		{"Economy SANType as iSCSI", config.OntapSANEconomyStorageDriverName, `{"SANType": "iscsi"}`, sa.ISCSI, false, ""},
+		{"Economy empty SANType", config.OntapSANEconomyStorageDriverName, `{}`, sa.ISCSI, false, ""},
+		{"Economy SANType as FCP", config.OntapSANEconomyStorageDriverName, `{"SANType": "fcp"}`, "", true, "is not supported by driver"},
+		{"Economy invalid SANType", config.OntapSANEconomyStorageDriverName, `{"SANType": "invalid"}`, "", true, "unsupported SAN protocol"},
 		{"NAS driver no protocol", config.OntapNASStorageDriverName, `{}`, "", false, ""},
 	}
 
@@ -335,6 +340,7 @@ func TestGetEmptyStorageDriver(t *testing.T) {
 		{"SAN driver with FCP protocol", config.OntapSANStorageDriverName, sa.FCP, &SANStorageDriver{}, false},
 		{"SAN driver with NVMe protocol", config.OntapSANStorageDriverName, sa.NVMe, &NVMeStorageDriver{}, false},
 		{"SAN Economy driver", config.OntapSANEconomyStorageDriverName, "", &SANEconomyStorageDriver{}, false},
+		{"SAN Economy driver with NVMe protocol", config.OntapSANEconomyStorageDriverName, sa.NVMe, &NVMeEconomyStorageDriver{}, false},
 		{"Unknown driver name", "unknown-driver", "", nil, true},
 	}
 

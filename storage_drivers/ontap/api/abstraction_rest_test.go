@@ -372,6 +372,8 @@ func TestNVMeNamespaceGetByName(t *testing.T) {
 		Space:    Space,
 		Status:   Status,
 	}
+	createTime := strfmt.DateTime(time.Date(2026, time.December, 29, 0, 0, 0, 0, time.UTC))
+	ns.CreateTime = &createTime
 
 	// case 1: No error while getting namespace
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(ns, nil)
@@ -380,6 +382,7 @@ func TestNVMeNamespaceGetByName(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, UUID, namespace.UUID, "namespace uuid does not match")
 	assert.Equal(t, Name, namespace.Name, "namespace name does not match")
+	assert.Equal(t, "2026-12-29T00:00:00.000Z", namespace.CreateTime, "namespace create time does not match")
 
 	// case 2: error while getting namespace
 	mock.EXPECT().NVMeNamespaceGetByName(ctx, Name, gomock.Any()).Return(nil, errors.New("Error while getting namespace"))
@@ -1162,6 +1165,47 @@ func newMockOntapAPIRESTWithController(t *testing.T) (*api.OntapAPIREST, *mockap
 	oapi, err := api.NewOntapAPIRESTFromRestClientInterface(rsi)
 	assert.NoError(t, err)
 	return &oapi, rsi, ctrl
+}
+
+func TestNVMeNamespaceCloneCreate(t *testing.T) {
+	clientConfig := api.ClientConfig{
+		DebugTraceFlags: map[string]bool{"method": true},
+	}
+
+	oapi, mock := newMockOntapAPIREST(t)
+	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
+
+	// case 1: No error while cloning namespace
+	mock.EXPECT().NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns").Return(nil)
+	err := oapi.NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns")
+	assert.NoError(t, err, "failed to clone NVMe namespace")
+
+	// case 2: Error returned while cloning namespace
+	mock.EXPECT().NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns").Return(errors.New(
+		"Error while cloning namespace"))
+	err = oapi.NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns")
+	assert.ErrorContains(t, err, "Error while cloning namespace")
+	assert.False(t, errors.IsAlreadyExistsError(err))
+}
+
+func TestNVMeNamespaceRestoreFromClone(t *testing.T) {
+	clientConfig := api.ClientConfig{
+		DebugTraceFlags: map[string]bool{"method": true},
+	}
+
+	oapi, mock := newMockOntapAPIREST(t)
+	mock.EXPECT().ClientConfig().Return(clientConfig).AnyTimes()
+
+	// case 1: No error while restoring namespace
+	mock.EXPECT().NVMeNamespaceRestoreFromClone(ctx, "fakeUUID", "/vol/vol1/snap").Return(nil)
+	err := oapi.NVMeNamespaceRestoreFromClone(ctx, "fakeUUID", "/vol/vol1/snap")
+	assert.NoError(t, err, "failed to restore NVMe namespace")
+
+	// case 2: Error returned while restoring namespace
+	mock.EXPECT().NVMeNamespaceRestoreFromClone(ctx, "fakeUUID", "/vol/vol1/snap").Return(errors.New(
+		"Error while restoring namespace"))
+	err = oapi.NVMeNamespaceRestoreFromClone(ctx, "fakeUUID", "/vol/vol1/snap")
+	assert.Error(t, err)
 }
 
 func TestNVMeNamespaceSetSize(t *testing.T) {
@@ -4873,6 +4917,7 @@ func TestNVMeNamespaceSetComment(t *testing.T) {
 		"space.block_size",
 		"status.state",
 		"comment",
+		"create_time",
 	}
 
 	// Case 1: Successfully set comment
@@ -4919,6 +4964,7 @@ func TestNVMeNamespaceSetQosPolicyGroup(t *testing.T) {
 		"space.block_size",
 		"status.state",
 		"comment",
+		"create_time",
 	}
 
 	// Mock the ClientConfig method
@@ -6566,6 +6612,7 @@ var (
 	}
 	restNamespaceGetFields = []string{
 		"os_type", "location.volume.name", "space.size", "space.block_size", "status.state", "comment",
+		"create_time",
 	}
 	restVolumeListByAttrsFields = []string{
 		"aggregates", "snapshot_directory_access_enabled", "encryption.enabled", "guarantee.type",
@@ -8714,6 +8761,17 @@ func TestNVMeNamespaceCreate_TargetExistsBecomesAlreadyExistsError(t *testing.T)
 	ns := api.NVMeNamespace{Name: "fakeNS", UUID: "fakeUUID"}
 	mock.EXPECT().NVMeNamespaceCreate(ctx, ns).Return(errors.New("namespace fakeNS already exists"))
 	err = oapi.NVMeNamespaceCreate(ctx, ns)
+
+	assert.True(t, errors.IsAlreadyExistsError(err), "expected AlreadyExistsError, got %v", err)
+}
+
+func TestNVMeNamespaceCloneCreate_TargetExistsBecomesAlreadyExistsError(t *testing.T) {
+	oapi, mock := newMockOntapAPIREST(t)
+	mock.EXPECT().ClientConfig().Return(api.ClientConfig{DebugTraceFlags: map[string]bool{"method": true}}).AnyTimes()
+
+	mock.EXPECT().NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns").Return(
+		errors.New("namespace /vol/vol1/clone already exists"))
+	err := oapi.NVMeNamespaceCloneCreate(ctx, "/vol/vol1/clone", "/vol/vol1/ns")
 
 	assert.True(t, errors.IsAlreadyExistsError(err), "expected AlreadyExistsError, got %v", err)
 }

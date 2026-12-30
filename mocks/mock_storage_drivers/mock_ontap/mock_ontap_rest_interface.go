@@ -1319,6 +1319,20 @@ func (mr *MockRestClientInterfaceMockRecorder) NVMeIsNamespaceMapped(ctx, subsys
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeIsNamespaceMapped", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeIsNamespaceMapped), ctx, subsysUUID, namespaceUUID)
 }
 
+// NVMeNamespaceCloneCreate mocks base method.
+func (m *MockRestClientInterface) NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "NVMeNamespaceCloneCreate", ctx, clonePath, sourcePath)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// NVMeNamespaceCloneCreate indicates an expected call of NVMeNamespaceCloneCreate.
+func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceCloneCreate(ctx, clonePath, sourcePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceCloneCreate", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeNamespaceCloneCreate), ctx, clonePath, sourcePath)
+}
+
 // NVMeNamespaceCount mocks base method.
 func (m *MockRestClientInterface) NVMeNamespaceCount(ctx context.Context, subsysUUID string) (int64, error) {
 	m.ctrl.T.Helper()
@@ -1404,6 +1418,20 @@ func (m *MockRestClientInterface) NVMeNamespaceRename(ctx context.Context, nsUUI
 func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceRename(ctx, nsUUID, newName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceRename", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeNamespaceRename), ctx, nsUUID, newName)
+}
+
+// NVMeNamespaceRestoreFromClone mocks base method.
+func (m *MockRestClientInterface) NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "NVMeNamespaceRestoreFromClone", ctx, nsUUID, sourcePath)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// NVMeNamespaceRestoreFromClone indicates an expected call of NVMeNamespaceRestoreFromClone.
+func (mr *MockRestClientInterfaceMockRecorder) NVMeNamespaceRestoreFromClone(ctx, nsUUID, sourcePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceRestoreFromClone", reflect.TypeOf((*MockRestClientInterface)(nil).NVMeNamespaceRestoreFromClone), ctx, nsUUID, sourcePath)
 }
 
 // NVMeNamespaceSetComment mocks base method.

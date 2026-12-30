@@ -417,6 +417,10 @@ type RestClientInterface interface {
 	// NVMe Namespace operations
 	// NVMeNamespaceCreate creates NVMe namespace in the backend's SVM.
 	NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace) error
+	// NVMeNamespaceCloneCreate creates a namespace as a clone of another in the same volume or in one of its snapshots.
+	NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error
+	// NVMeNamespaceRestoreFromClone overwrites a namespace with a clone of another, keeping its UUID and subsystem map.
+	NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error
 	// NVMeNamespaceSetSize updates the namespace size to newSize.
 	NVMeNamespaceSetSize(ctx context.Context, nsUUID string, newSize int64) error
 	// NVMeNamespaceSetComment sets comment for the given namespace.

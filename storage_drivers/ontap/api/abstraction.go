@@ -274,6 +274,8 @@ type OntapAPI interface {
 	TieringPolicyValue(ctx context.Context) string
 
 	NVMeNamespaceCreate(ctx context.Context, ns NVMeNamespace) error
+	NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error
+	NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error
 	NVMeNamespaceSetSize(ctx context.Context, nsUUID string, newSize int64) error
 	NVMeNamespaceSetComment(ctx context.Context, name, comment string) error
 	NVMeNamespaceSetQosPolicyGroup(ctx context.Context, name string, qosPolicyGroup QosPolicyGroup) error

@@ -1258,6 +1258,20 @@ func (mr *MockOntapAPIMockRecorder) NVMeIsNamespaceMapped(ctx, subsysUUID, nsUUI
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeIsNamespaceMapped", reflect.TypeOf((*MockOntapAPI)(nil).NVMeIsNamespaceMapped), ctx, subsysUUID, nsUUID)
 }
 
+// NVMeNamespaceCloneCreate mocks base method.
+func (m *MockOntapAPI) NVMeNamespaceCloneCreate(ctx context.Context, clonePath, sourcePath string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "NVMeNamespaceCloneCreate", ctx, clonePath, sourcePath)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// NVMeNamespaceCloneCreate indicates an expected call of NVMeNamespaceCloneCreate.
+func (mr *MockOntapAPIMockRecorder) NVMeNamespaceCloneCreate(ctx, clonePath, sourcePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceCloneCreate", reflect.TypeOf((*MockOntapAPI)(nil).NVMeNamespaceCloneCreate), ctx, clonePath, sourcePath)
+}
+
 // NVMeNamespaceCreate mocks base method.
 func (m *MockOntapAPI) NVMeNamespaceCreate(ctx context.Context, ns api.NVMeNamespace) error {
 	m.ctrl.T.Helper()
@@ -1358,6 +1372,20 @@ func (m *MockOntapAPI) NVMeNamespaceRename(ctx context.Context, nsUUID, newName 
 func (mr *MockOntapAPIMockRecorder) NVMeNamespaceRename(ctx, nsUUID, newName any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceRename", reflect.TypeOf((*MockOntapAPI)(nil).NVMeNamespaceRename), ctx, nsUUID, newName)
+}
+
+// NVMeNamespaceRestoreFromClone mocks base method.
+func (m *MockOntapAPI) NVMeNamespaceRestoreFromClone(ctx context.Context, nsUUID, sourcePath string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "NVMeNamespaceRestoreFromClone", ctx, nsUUID, sourcePath)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// NVMeNamespaceRestoreFromClone indicates an expected call of NVMeNamespaceRestoreFromClone.
+func (mr *MockOntapAPIMockRecorder) NVMeNamespaceRestoreFromClone(ctx, nsUUID, sourcePath any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NVMeNamespaceRestoreFromClone", reflect.TypeOf((*MockOntapAPI)(nil).NVMeNamespaceRestoreFromClone), ctx, nsUUID, sourcePath)
 }
 
 // NVMeNamespaceSetComment mocks base method.

@@ -8432,6 +8432,12 @@ func TestOntapAPIZAPI_UnsupportedOperations(t *testing.T) {
 		{"NVMeNamespaceCreate", func(o api.OntapAPI) (any, error) {
 			return nil, o.NVMeNamespaceCreate(ctx, api.NVMeNamespace{Name: "/vol/vol1/ns0"})
 		}},
+		{"NVMeNamespaceCloneCreate", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceCloneCreate(ctx, "/vol/vol1/ns1", "/vol/vol1/ns0")
+		}},
+		{"NVMeNamespaceRestoreFromClone", func(o api.OntapAPI) (any, error) {
+			return nil, o.NVMeNamespaceRestoreFromClone(ctx, nsUUID, "/vol/vol1/ns1")
+		}},
 		{"NVMeNamespaceSetSize", func(o api.OntapAPI) (any, error) {
 			return nil, o.NVMeNamespaceSetSize(ctx, nsUUID, 1073741824)
 		}},

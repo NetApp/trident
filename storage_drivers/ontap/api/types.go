@@ -252,6 +252,7 @@ type NVMeNamespace struct {
 	BlockSize  int
 	State      string
 	Comment    string
+	CreateTime string
 	QosPolicy  QosPolicyGroup
 }
 
